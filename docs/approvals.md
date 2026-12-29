@@ -156,6 +156,15 @@ Slice 1 omits `process_hint` and never reads `X-UA-Process-Hint`.
 - **Ledger & `export_schema.rs`:** Add optional typed fields `provenance_source` (`Enum`), `client_name` (`Label`), `client_version` (`Label`), and `harness` (`Label`) to `agent.approval.requested` and `agent.approval.consumed` (`agent.approval.refused` also records presenting-caller provenance in the hub ledger and remains `stub_exact` in evidence exports). Because approval events live in `row.org_id`'s ledger post-`#3106`, cross-org leaks cannot occur in org bundles; in hub bundles, provenance follows the same per-org redaction policy as `requested_by`.
 - **Optional future follow-up (red tier, out of Slice 1 scope):** a per-harness policy flag (`always_ask_harnesses`) that disables `#3185` reusable passes for named harnesses (fail-closed if provenance is missing or matches the list).
 
+### 3.5 Authoritative OAuth grant binding and ledger provenance (`#3425` Slice 2)
+
+Unlike client-asserted `CallerProvenance` (§3.1), an OAuth caller's grant identity is **authoritative**: it is derived solely from the verified `oauth_grants` / `oauth_access_tokens` row at the HTTP/MCP auth boundary (`ua-server/src/auth.rs`), carried out-of-band in `OAuthCallContext` (`ua_store::ledger::scope_oauth_context`, captured onto `WriteTx`, and forwarded across `SpawnedCallScope` and background `mcp_tasks`), and never accepted from headers or tool arguments.
+
+- **Schema (`approvals.v10.oauth_grant_binding`):** Adds two nullable 64-character lowercase hex digest columns on `approvals` (`requested_by_oauth_grant_digest`, `consumed_by_oauth_grant_digest`) with SQLite `CHECK` constraints and no backfill of legacy rows.
+- **Gate and lookup matching:** `gate_via_with_policy_detail`, `park`, `matching_pending_rows`, `peek_with_oauth_grant`, `request_with_options`, and `stale_pass` all require `requested_by_oauth_grant_digest IS ?` (`= grant_digest` for OAuth callers; `IS NULL` for non-OAuth callers), composed with the requester principal pair and `policy_digest`.
+- **Legacy pre-upgrade rows:** Open pending/approved one-shot rows with `requested_by_oauth_grant_digest IS NULL` fail closed for OAuth callers (never seen, retired, or consumed; the OAuth caller parks a fresh grant-bound request) while remaining usable by non-OAuth callers only. Reusable passes inherit per-grant isolation through `CallerOwner` v2 session anchors (`ua-mcp-owner-v2` for OAuth; `ua-mcp-owner-v1` unchanged for non-OAuth).
+- **Ledger provenance and clear export:** `ua_store::ledger::append` stamps `oauth_grant_id` (`FieldType::Id`) and `oauth_client_id` (`FieldType::OAuthClientId`, accepting DCR ids and canonical CIMD `https://` document URLs only, never raw tokens or `client_name`) onto same-organization hub-written events attributed to the OAuth caller, leaving `actor` unchanged and exporting both fields in clear in `export_schema.rs`.
+
 ---
 
 ## 4. Slice plan and acceptance criteria

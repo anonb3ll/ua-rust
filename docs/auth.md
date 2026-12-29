@@ -288,6 +288,29 @@ Rules the server enforces:
   only pre-upgrade (`ua-mcp-owner-v1`) persisted OAuth MCP sessions, context
   handles, and task bindings fail closed and require a fresh `initialize`
   handshake or handle mint.
+- **Per-grant one-shot approval binding and ledger provenance (`approvals.v10.oauth_grant_binding`).**
+  Every OAuth request also carries its authoritative grant context (`org_id`,
+  `label`, `family_id`, `client_id`, and `ua-oauth-grant-v1` grant digest) into
+  `WriteTx` and across spawned background tasks:
+  - One-shot approval matching (`gate`, `peek`, `request`, `park`,
+    `matching_pending_rows`, and `stale_pass`) composes
+    `requested_by_oauth_grant_digest` with the requester principal pair and
+    `policy_digest`. Two OAuth clients sharing an `oauth_identities` label
+    cannot see, reuse, retire, or consume each other's pending, approved, or
+    denied approval rows.
+  - Legacy pre-upgrade approval rows (`requested_by_oauth_grant_digest IS NULL`)
+    are never backfilled: OAuth callers fail closed on them (parking a fresh
+    grant-bound request), while non-OAuth callers continue matching `NULL` rows
+    only and never touch OAuth-bound rows. Pre-upgrade OAuth reusable passes
+    bound to `ua-mcp-owner-v1` sessions fail closed when the session fails to
+    load; non-OAuth reusable passes are unaffected.
+  - Hub-written ledger events authored by the OAuth caller in its own
+    organization are stamped with `oauth_grant_id` (the verified `family_id`)
+    and `oauth_client_id` (the verified DCR client id or canonical CIMD
+    `https://` URL, validated by the shared `OAuthClientId` export validator;
+    never raw tokens or free-text `client_name`) without changing the `actor`
+    object shape. Both fields export in clear on structured channels while
+    `v1`–`v4` evidence vectors remain byte-for-byte unchanged.
 - **Codes** live 120 s and work once. A replayed code revokes everything the
   first exchange issued.
 - **Refresh tokens rotate** on every use. Presenting a rotated refresh token

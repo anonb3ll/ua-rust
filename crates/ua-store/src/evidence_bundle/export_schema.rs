@@ -79,6 +79,10 @@ pub enum FieldType {
     /// Optional append-only monotonic watermark (`docs/attested-computations.md` §3):
     /// exactly `{table, max_id_or_seq}`, a safe table label and a non-negative integer.
     Watermark,
+    /// Verified OAuth client identifier (`#3425` Slice 2): either a DCR
+    /// [`FieldType::Id`] string or a canonical CIMD `https://` document URL
+    /// without credentials, port, query, fragment, dot segments, or secrets.
+    OAuthClientId,
 }
 
 /// What a bundle does with a channel's rows.
@@ -114,7 +118,7 @@ const fn stub_exact(channel: &'static str) -> ChannelRule {
 
 use FieldType::{
     Actor, ActorOrLegacyLabel, Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label,
-    LabelArray, Timestamp, Watermark,
+    LabelArray, OAuthClientId, Timestamp, Watermark,
 };
 
 /// The revocation reason codes the hub writes on token and OAuth session
@@ -444,6 +448,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
                 Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
             ),
             ("policy_rule", Label),
+            ("oauth_grant_id", Id),
+            ("oauth_client_id", OAuthClientId),
             ("actor", Actor),
         ],
     ),
@@ -472,6 +478,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
                 "policy_binding_mode",
                 Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
             ),
+            ("oauth_grant_id", Id),
+            ("oauth_client_id", OAuthClientId),
             ("actor", Actor),
         ],
     ),
@@ -495,6 +503,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
                 "policy_binding_mode",
                 Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
             ),
+            ("oauth_grant_id", Id),
+            ("oauth_client_id", OAuthClientId),
             ("actor", Actor),
         ],
     ),
@@ -761,6 +771,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
                 "policy_binding_mode",
                 Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
             ),
+            ("oauth_grant_id", Id),
+            ("oauth_client_id", OAuthClientId),
             ("actor", Actor),
         ],
     ),
@@ -800,6 +812,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
                 "policy_binding_mode",
                 Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
             ),
+            ("oauth_grant_id", Id),
+            ("oauth_client_id", OAuthClientId),
             ("actor", Actor),
         ],
     ),
@@ -817,6 +831,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
                 "policy_binding_mode",
                 Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
             ),
+            ("oauth_grant_id", Id),
+            ("oauth_client_id", OAuthClientId),
             ("actor", Actor),
         ],
     ),
@@ -973,6 +989,80 @@ fn is_id_str(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
+/// Whether `s` is a valid OAuth grant family id for ledger provenance and
+/// clear evidence export (`#3425` Slice 2): strict [`is_id_str`] and free of
+/// secret-shaped patterns.
+pub fn is_oauth_grant_id(s: &str) -> bool {
+    is_id_str(s) && super::egress::find_forbidden_in_text(s).is_none()
+}
+
+/// Whether `s` is a valid OAuth client identifier for ledger provenance and
+/// clear evidence export (`#3425` Slice 2): either a strict DCR [`is_id_str`]
+/// or a canonical CIMD `https://` client metadata document URL (matching
+/// `ua-server::oauth::cimd::validate_client_id_url`, minus the runtime host
+/// allow-list), and free of secret-shaped patterns.
+pub fn is_oauth_client_id(s: &str) -> bool {
+    if super::egress::find_forbidden_in_text(s).is_some() {
+        return false;
+    }
+    is_id_str(s) || is_cimd_client_id_url(s)
+}
+
+fn is_cimd_client_id_url(s: &str) -> bool {
+    if s.len() > 2048 || !s.is_ascii() {
+        return false;
+    }
+    if s.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return false;
+    }
+    if s.contains('\\') || s.contains('%') || s.contains('?') || s.contains('#') {
+        return false;
+    }
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((authority, path_tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.ends_with('.')
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = authority.split('.').collect();
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if labels.len() < 2 || !labels.iter().all(|l| label_ok(l)) {
+        return false;
+    }
+    let Some(&tld) = labels.last() else {
+        return false;
+    };
+    let tld_ok = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
+        || (tld.starts_with("xn--") && tld.len() > 4);
+    if !tld_ok {
+        return false;
+    }
+    if path_tail.is_empty() {
+        return false;
+    }
+    if path_tail.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    path_tail
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b':' | b'-'))
+}
+
 /// Whether `s` is a known-safe label: 1..=200 characters of
 /// `[A-Za-z0-9._:@/+-]`.
 pub fn is_safe_label(s: &str) -> bool {
@@ -1032,6 +1122,19 @@ pub fn check_field(ty: FieldType, v: &Value, class: CheckpointClass) -> FieldChe
         Actor => ok(is_actor_object(v)),
         ActorOrLegacyLabel => ok(is_actor_object(v) || v.as_str().is_some_and(is_safe_label)),
         Watermark => ok(is_watermark_object(v)),
+        OAuthClientId => ok(v.as_str().is_some_and(is_oauth_client_id)),
+    }
+}
+
+/// Optional ledger-stamped OAuth provenance fields allowed on any
+/// `Disposition::Export` channel (`#3425` Slice 2). Stamped exclusively by
+/// `ua_store::ledger::append` from verified `OAuthCallContext` and validated
+/// with the same predicates at both write and export time.
+fn ledger_oauth_field_type(key: &str) -> Option<FieldType> {
+    match key {
+        "oauth_grant_id" => Some(Id),
+        "oauth_client_id" => Some(OAuthClientId),
+        _ => None,
     }
 }
 
@@ -1073,10 +1176,15 @@ pub fn schema_stub_class(channel: &str, payload: &Value, class: CheckpointClass)
     };
     let mut free_text = false;
     for (k, v) in obj {
-        let Some((_, ty)) = fields.iter().find(|(name, _)| name == k) else {
+        let Some(ty) = fields
+            .iter()
+            .find(|(name, _)| name == k)
+            .map(|(_, ty)| *ty)
+            .or_else(|| ledger_oauth_field_type(k))
+        else {
             return Some(CLASS_UNLISTED_PAYLOAD);
         };
-        match check_field(*ty, v, class) {
+        match check_field(ty, v, class) {
             FieldCheck::Ok => {}
             FieldCheck::FreeText => free_text = true,
             FieldCheck::Invalid => return Some(CLASS_UNLISTED_PAYLOAD),
@@ -1747,5 +1855,91 @@ mod tests {
             "actor": actor,
         });
         assert_eq!(schema_stub_class("agent.computation.definition_retired", &def_ret, ORG), None);
+    }
+
+    #[test]
+    fn oauth_client_id_validator_accepts_dcr_and_canonical_cimd_only() {
+        for good in [
+            "client-1",
+            "dcr_abc:123.def-4",
+            "https://clients.example.com/oauth/client.json",
+            "https://app.sub.example.org/v1/clients/codex_1/meta.json",
+            "https://xn--bcher-kva.example/oauth/meta",
+        ] {
+            assert!(is_oauth_client_id(good), "expected valid oauth_client_id: {good}");
+        }
+        for bad in [
+            "",
+            "Claude Code",
+            "client with spaces",
+            "http://clients.example.com/oauth/client.json",
+            "https://clients.example.com/",
+            "https://clients.example.com",
+            "https://clients.example.com:8443/oauth/client.json",
+            "https://user:pass@clients.example.com/oauth/client.json",
+            "https://clients.example.com/oauth/client.json?secret=1",
+            "https://clients.example.com/oauth/client.json#frag",
+            "https://127.0.0.1/oauth/client.json",
+            "https://[::1]/oauth/client.json",
+            "https://localhost/oauth/client.json",
+            "https://clients.example.com/oauth/../client.json",
+            "https://clients.example.com/oauth/./client.json",
+            "https://clients.example.com/oauth/%2e%2e/client.json",
+            "https://clients.example.com/oauth\\client.json",
+            "https://Clients.Example.com/oauth/client.json",
+            "https://clients.example.com./oauth/client.json",
+            "https://clients.example.com/oauth/client\n.json",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+        ] {
+            assert!(!is_oauth_client_id(bad), "expected invalid oauth_client_id: {bad}");
+        }
+
+        let actor = json!({"org_id": "default", "kind": "agent", "id": "agent-1"});
+        let hex64 = "a".repeat(64);
+        for client_id in ["dcr-client-1", "https://clients.example.com/oauth/meta.json"] {
+            let req_row = json!({
+                "approval_id": 7,
+                "tool": "task_add",
+                "requested_by": "remote-agent",
+                "payload_sha256": hex64,
+                "oauth_grant_id": "fam-1",
+                "oauth_client_id": client_id,
+                "actor": actor,
+            });
+            let cons_row = json!({
+                "approval_id": 7,
+                "tool": "task_add",
+                "payload_sha256": hex64,
+                "oauth_grant_id": "fam-1",
+                "oauth_client_id": client_id,
+                "actor": actor,
+            });
+            let obs_row = json!({
+                "policy_digest": hex64,
+                "policy_binding_mode": "unregistered_drift",
+                "oauth_grant_id": "fam-1",
+                "oauth_client_id": client_id,
+                "actor": actor,
+            });
+            for class in [HUB, ORG] {
+                assert_eq!(schema_stub_class("agent.approval.requested", &req_row, class), None);
+                assert_eq!(schema_stub_class("agent.approval.consumed", &cons_row, class), None);
+                assert_eq!(schema_stub_class("agent.policy.observed", &obs_row, class), None);
+            }
+        }
+        let bad_row = json!({
+            "approval_id": 7,
+            "tool": "task_add",
+            "requested_by": "remote-agent",
+            "payload_sha256": hex64,
+            "oauth_grant_id": "fam-1",
+            "oauth_client_id": "http://insecure.example.com/client.json",
+            "actor": actor,
+        });
+        assert_eq!(
+            schema_stub_class("agent.approval.requested", &bad_row, HUB),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+        assert_eq!(schema_stub_class("agent.approval.refused", &bad_row, HUB), Some(CLASS_FREE_TEXT_PAYLOAD));
     }
 }

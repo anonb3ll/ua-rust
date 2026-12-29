@@ -606,6 +606,7 @@ struct SpawnedCallScope {
     ui_session: Option<crate::people::UiSessionFence>,
     session_anchor: Option<String>,
     caller_provenance: Option<ua_core::CallerProvenance>,
+    oauth_context: Option<ua_store::ledger::OAuthCallContext>,
     wf_observer: Option<crate::families::workflows::RunIdObserver>,
     cancel_scope: Option<CancelScope>,
 }
@@ -622,6 +623,7 @@ impl SpawnedCallScope {
             ui_session: crate::people::current_ui_session(),
             session_anchor: approvals::current_verified_session_anchor(),
             caller_provenance: approvals::current_caller_provenance(),
+            oauth_context: ua_store::ledger::current_oauth_context(),
             wf_observer: crate::families::workflows::current_run_id_observer(),
             cancel_scope,
         }
@@ -631,8 +633,16 @@ impl SpawnedCallScope {
     where
         F: Future + Send,
     {
-        let Self { grant, crew, ui_session, session_anchor, caller_provenance, wf_observer, cancel_scope } =
-            self;
+        let Self {
+            grant,
+            crew,
+            ui_session,
+            session_anchor,
+            caller_provenance,
+            oauth_context,
+            wf_observer,
+            cancel_scope,
+        } = self;
         let work = Box::pin(async move {
             match crew {
                 Some(session_id) => crate::families::messaging::as_crew_delivery(session_id, fut).await,
@@ -644,13 +654,16 @@ impl SpawnedCallScope {
                 cancel_scope,
                 crate::families::workflows::scope_run_id_observer(
                     wf_observer,
-                    approvals::with_caller_provenance(
-                        caller_provenance,
-                        approvals::with_verified_session_anchor(
-                            session_anchor,
-                            crate::people::scope_ui_session(
-                                ui_session,
-                                crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                    ua_store::ledger::scope_oauth_context(
+                        oauth_context,
+                        approvals::with_caller_provenance(
+                            caller_provenance,
+                            approvals::with_verified_session_anchor(
+                                session_anchor,
+                                crate::people::scope_ui_session(
+                                    ui_session,
+                                    crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                                ),
                             ),
                         ),
                     ),

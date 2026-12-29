@@ -583,6 +583,10 @@ pub fn schema_parts() -> Vec<Part> {
     // (`policy_binding.v1`, `docs/artifact-policy-attempt-binding.md`,
     // tasks `#3416` & `#3397` S1). Additive nullable columns only.
     parts.push(policy_binding::SCHEMA.into());
+    // Authoritative OAuth grant digest binding on one-shot approvals
+    // (`approvals.v10.oauth_grant_binding`, `docs/approvals.md`, task `#3425`
+    // Slice 2). Additive nullable columns only; no backfill of legacy rows.
+    parts.push(ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.into());
     parts
 }
 

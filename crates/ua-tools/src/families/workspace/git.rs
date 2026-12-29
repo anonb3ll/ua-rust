@@ -476,7 +476,18 @@ async fn one_time_approval(
                 ))),
                 GateOutcome::Pending { approval_id } => {
                     let (kind, id) = approvals::requester_pair(tx, &caller)?;
-                    let stale = approvals::stale_pass(tx, cfg, &caller.org_id, (&caller.label, kind, id.as_deref()), MERGE_TOOL, &payload, &["task_id"])?;
+                    let oauth_grant_digest =
+                        tx.oauth_grant_digest_for(&caller.org_id, &caller.label).map(str::to_owned);
+                    let stale = approvals::stale_pass_with_oauth_grant(
+                        tx,
+                        cfg,
+                        &caller.org_id,
+                        (&caller.label, kind, id.as_deref()),
+                        oauth_grant_digest.as_deref(),
+                        MERGE_TOOL,
+                        &payload,
+                        &["task_id"],
+                    )?;
                     let Some(stale) = stale else {
                         return Ok(Err(UaError::ApprovalRequired { tool: MERGE_TOOL.into(), approval_id }));
                     };

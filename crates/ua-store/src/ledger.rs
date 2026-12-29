@@ -194,6 +194,14 @@ pub const ACTOR_MARKER_CHANNEL: &str = "identity.actor.stamped_from";
 /// The payload key [`append`] writes the actor under.
 pub const ACTOR_KEY: &str = "actor";
 
+/// The payload key [`append`] writes the verified OAuth grant family id under
+/// (`#3425` Slice 2).
+pub const OAUTH_GRANT_ID_KEY: &str = "oauth_grant_id";
+
+/// The payload key [`append`] writes the verified OAuth client id under
+/// (`#3425` Slice 2, DCR id or CIMD `https://` URL).
+pub const OAUTH_CLIENT_ID_KEY: &str = "oauth_client_id";
+
 /// Channels whose payload the client writes (`sdk.*` through
 /// `evidence_append`, `agent.log`): never stamped with an actor, and an
 /// `actor` there is never read as one.
@@ -253,6 +261,104 @@ pub async fn scope_actor<F: std::future::Future>(actor: Option<LedgerActor>, fut
 /// The actor scoped over the current task, if any.
 pub(crate) fn current_actor() -> Option<LedgerActor> {
     CALL_ACTOR.try_with(Clone::clone).ok().flatten()
+}
+
+/// Authoritative OAuth grant attribution scoped over an OAuth-authenticated
+/// request (`#3425` Slice 2). Set only at the HTTP/MCP auth boundary from a
+/// verified `AuthIdentity` (never from headers, `CallerProvenance`, or tool
+/// arguments), captured onto [`crate::WriteTx`], and forwarded across
+/// background `mcp_tasks` and `SpawnedCallScope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthCallContext {
+    pub org_id: String,
+    pub label: String,
+    pub grant_id: String,
+    pub client_id: String,
+    pub grant_digest: String,
+}
+
+impl OAuthCallContext {
+    /// Construct an authoritative OAuth call context, computing the
+    /// domain-separated `ua-oauth-grant-v1` grant digest. Returns `None` if
+    /// any required identifier is empty or whitespace-only (fail closed).
+    pub fn new(org_id: &str, label: &str, grant_id: &str, client_id: &str) -> Option<Self> {
+        let org_id = org_id.trim();
+        let label = label.trim();
+        let grant_id = grant_id.trim();
+        let client_id = client_id.trim();
+        if org_id.is_empty() || label.is_empty() || grant_id.is_empty() || client_id.is_empty() {
+            return None;
+        }
+        let grant_digest = crate::mcp_handles::oauth_grant_digest(org_id, grant_id);
+        Some(Self {
+            org_id: org_id.to_string(),
+            label: label.to_string(),
+            grant_id: grant_id.to_string(),
+            client_id: client_id.to_string(),
+            grant_digest,
+        })
+    }
+
+    /// True when this OAuth context belongs to the given caller `(org_id, label)`.
+    pub fn matches_caller(&self, org_id: &str, label: &str) -> bool {
+        self.org_id == org_id && self.label == label
+    }
+}
+
+tokio::task_local! {
+    /// Authoritative OAuth grant context of the tool call running on this task,
+    /// set by [`scope_oauth_context`].
+    static CALL_OAUTH_CONTEXT: Option<OAuthCallContext>;
+}
+
+/// Run `fut` with `ctx` as the authoritative OAuth grant context of every
+/// write transaction opened in the same task through [`crate::Db::write`] or
+/// [`crate::Db::write_async`].
+pub async fn scope_oauth_context<F: std::future::Future>(ctx: Option<OAuthCallContext>, fut: F) -> F::Output {
+    CALL_OAUTH_CONTEXT.scope(ctx, fut).await
+}
+
+/// Synchronously run `f` with `ctx` as the authoritative OAuth grant context
+/// of any [`crate::Db::write`] opened inside `f`.
+pub fn sync_scope_oauth_context<R>(ctx: Option<OAuthCallContext>, f: impl FnOnce() -> R) -> R {
+    CALL_OAUTH_CONTEXT.sync_scope(ctx, f)
+}
+
+/// The authoritative OAuth grant context scoped over the current task, if any.
+pub fn current_oauth_context() -> Option<OAuthCallContext> {
+    CALL_OAUTH_CONTEXT.try_with(Clone::clone).ok().flatten()
+}
+
+/// Stamp the transaction's authoritative OAuth grant and client ids on `input`
+/// (`#3425` Slice 2) without changing the `actor` object shape. Only stamps
+/// values accepted by `export_schema::{is_oauth_grant_id, is_oauth_client_id}`
+/// (never raw tokens or free-text `client_name`) and never stamps across
+/// organizations or on client channels.
+fn stamp_oauth(oauth: Option<&OAuthCallContext>, input: &mut EventInput) -> UaResult<()> {
+    let client = is_client_channel(&input.channel);
+    let Some(obj) = input.payload.as_object_mut() else {
+        return Ok(());
+    };
+    if !client && (obj.contains_key(OAUTH_GRANT_ID_KEY) || obj.contains_key(OAUTH_CLIENT_ID_KEY)) {
+        return Err(UaError::invalid_code(
+            "oauth_provenance_reserved",
+            "an event payload's `oauth_grant_id` and `oauth_client_id` fields are written by the \
+             ledger from the caller's verified OAuth grant, never by the event's writer",
+        ));
+    }
+    let Some(oauth) = oauth else {
+        return Ok(());
+    };
+    if client || input.originator.as_deref() != Some(oauth.label.as_str()) || input.org_id != oauth.org_id {
+        return Ok(());
+    }
+    if crate::evidence_bundle::export_schema::is_oauth_grant_id(&oauth.grant_id) {
+        obj.insert(OAUTH_GRANT_ID_KEY.to_string(), Value::String(oauth.grant_id.clone()));
+    }
+    if crate::evidence_bundle::export_schema::is_oauth_client_id(&oauth.client_id) {
+        obj.insert(OAUTH_CLIENT_ID_KEY.to_string(), Value::String(oauth.client_id.clone()));
+    }
+    Ok(())
 }
 
 /// Stamp the transaction's actor on `input` (see the module docs).
@@ -335,6 +441,7 @@ fn mark_actor_from(tx: &mut WriteTx<'_>, seq: i64) -> UaResult<()> {
     }
     // The marker is the hub's own fact: never stamped with the caller.
     let actor = tx.actor.take();
+    let oauth = tx.oauth.take();
     let out = append(
         tx,
         EventInput::new(ua_core::DEFAULT_ORG, ACTOR_MARKER_CHANNEL, serde_json::json!({ "from_seq": seq }))
@@ -342,6 +449,7 @@ fn mark_actor_from(tx: &mut WriteTx<'_>, seq: i64) -> UaResult<()> {
             .dedupe(ACTOR_MARKER_CHANNEL),
     );
     tx.actor = actor;
+    tx.oauth = oauth;
     out.map(|_| ())
 }
 
@@ -685,6 +793,7 @@ pub fn append(tx: &mut WriteTx<'_>, mut input: EventInput) -> UaResult<Option<Ev
         }
     }
     stamp_actor(tx.actor.as_ref(), &mut input)?;
+    stamp_oauth(tx.oauth.as_ref(), &mut input)?;
     let payload_str = serde_json::to_string(&input.payload)?;
     let created_at = ua_core::time::now();
     let ulid = mint_ulid(tx)?;

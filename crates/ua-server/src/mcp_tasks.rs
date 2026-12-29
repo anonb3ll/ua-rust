@@ -664,6 +664,7 @@ impl McpTaskBridge {
         let grant_bg = req.grant;
         let anchor_bg = req.session_anchor;
         let provenance_bg = req.provenance;
+        let oauth_bg = ua_store::ledger::current_oauth_context();
         let span = tracing::Span::current();
 
         let fut = async move {
@@ -681,11 +682,14 @@ impl McpTaskBridge {
                         deferred.abort().await;
                         return;
                     }
-                    let outcome = ua_tools::approvals::with_caller_provenance(
-                        provenance_bg,
-                        ua_tools::approvals::with_verified_session_anchor(
-                            anchor_bg,
-                            grant::scope(grant_bg, deferred.finish()),
+                    let outcome = ua_store::ledger::scope_oauth_context(
+                        oauth_bg,
+                        ua_tools::approvals::with_caller_provenance(
+                            provenance_bg,
+                            ua_tools::approvals::with_verified_session_anchor(
+                                anchor_bg,
+                                grant::scope(grant_bg, deferred.finish()),
+                            ),
                         ),
                     )
                     .await;
@@ -753,13 +757,16 @@ impl McpTaskBridge {
 
                     let run_fut = async move {
                         let obs_for_read = run_id_obs.clone();
-                        let outcome = ua_tools::families::workflows::scope_run_id_observer(
-                            Some(run_id_obs),
-                            ua_tools::approvals::with_caller_provenance(
-                                provenance_bg,
-                                ua_tools::approvals::with_verified_session_anchor(
-                                    anchor_bg,
-                                    grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                        let outcome = ua_store::ledger::scope_oauth_context(
+                            oauth_bg,
+                            ua_tools::families::workflows::scope_run_id_observer(
+                                Some(run_id_obs),
+                                ua_tools::approvals::with_caller_provenance(
+                                    provenance_bg,
+                                    ua_tools::approvals::with_verified_session_anchor(
+                                        anchor_bg,
+                                        grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                                    ),
                                 ),
                             ),
                         )
@@ -800,11 +807,14 @@ impl McpTaskBridge {
                     }
                 }
                 McpTaskBackingKind::InProcess => {
-                    let outcome = ua_tools::approvals::with_caller_provenance(
-                        provenance_bg,
-                        ua_tools::approvals::with_verified_session_anchor(
-                            anchor_bg,
-                            grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                    let outcome = ua_store::ledger::scope_oauth_context(
+                        oauth_bg,
+                        ua_tools::approvals::with_caller_provenance(
+                            provenance_bg,
+                            ua_tools::approvals::with_verified_session_anchor(
+                                anchor_bg,
+                                grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                            ),
                         ),
                     )
                     .await;
@@ -1033,6 +1043,7 @@ impl McpTaskBridge {
                     let org_bg = identity.org_id.clone();
                     let tid_bg = row.task_id.clone();
                     let run_id_bg = run_id.clone();
+                    let oauth_bg = ua_store::ledger::current_oauth_context();
                     let span = tracing::Span::current();
 
                     self.calls.spawn(
@@ -1040,34 +1051,40 @@ impl McpTaskBridge {
                             let _cleanup = cleanup;
                             let run_id_obs =
                                 ua_tools::families::workflows::RunIdObserver::with_initial(run_id_bg.clone());
-                            let prepared = ua_tools::approvals::with_caller_provenance(
-                                provenance.clone(),
-                                ua_tools::approvals::with_verified_session_anchor(
-                                    session_anchor.clone(),
-                                    grant::scope(grant.clone(), async {
-                                        registry
-                                            .start_deferred(
-                                                &hub,
-                                                &caller,
-                                                "workflow_run",
-                                                json!({ "name": wf_name, "run_id": run_id, "resume": true }),
-                                            )
-                                            .await
-                                    }),
+                            let prepared = ua_store::ledger::scope_oauth_context(
+                                oauth_bg.clone(),
+                                ua_tools::approvals::with_caller_provenance(
+                                    provenance.clone(),
+                                    ua_tools::approvals::with_verified_session_anchor(
+                                        session_anchor.clone(),
+                                        grant::scope(grant.clone(), async {
+                                            registry
+                                                .start_deferred(
+                                                    &hub,
+                                                    &caller,
+                                                    "workflow_run",
+                                                    json!({ "name": wf_name, "run_id": run_id, "resume": true }),
+                                                )
+                                                .await
+                                        }),
+                                    ),
                                 ),
                             )
                             .await;
                             let outcome = match prepared {
                                 Ok(deferred) => {
-                                    ua_tools::families::workflows::scope_run_id_observer(
-                                        Some(run_id_obs),
-                                        ua_tools::approvals::with_caller_provenance(
-                                            provenance,
-                                            ua_tools::approvals::with_verified_session_anchor(
-                                                session_anchor,
-                                                grant::scope(
-                                                    grant,
-                                                    deferred.finish_cancellable(cancel_token),
+                                    ua_store::ledger::scope_oauth_context(
+                                        oauth_bg,
+                                        ua_tools::families::workflows::scope_run_id_observer(
+                                            Some(run_id_obs),
+                                            ua_tools::approvals::with_caller_provenance(
+                                                provenance,
+                                                ua_tools::approvals::with_verified_session_anchor(
+                                                    session_anchor,
+                                                    grant::scope(
+                                                        grant,
+                                                        deferred.finish_cancellable(cancel_token),
+                                                    ),
                                                 ),
                                             ),
                                         ),

@@ -564,12 +564,21 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
         transport_of(req.extensions().get::<ConnectInfo<UdsPeer>>().map(|ConnectInfo(peer)| *peer));
     let session_anchor = identity.grant.as_ref().map(|g| format!("cred:{}", g.credential_id));
     let caller_provenance = provenance_from_headers(req.headers());
+    let oauth_context = match (&identity.oauth_grant_id, &identity.oauth_client_id) {
+        (Some(grant_id), Some(client_id)) => {
+            ua_store::ledger::OAuthCallContext::new(&identity.org_id, &identity.label, grant_id, client_id)
+        }
+        _ => None,
+    };
     req.extensions_mut().insert(identity);
-    ua_tools::approvals::with_caller_provenance(
-        caller_provenance,
-        ua_tools::approvals::with_verified_session_anchor(
-            session_anchor,
-            ua_tools::people::scope_ui_session(ui_fence, next.run(req)),
+    ua_store::ledger::scope_oauth_context(
+        oauth_context,
+        ua_tools::approvals::with_caller_provenance(
+            caller_provenance,
+            ua_tools::approvals::with_verified_session_anchor(
+                session_anchor,
+                ua_tools::people::scope_ui_session(ui_fence, next.run(req)),
+            ),
         ),
     )
     .await

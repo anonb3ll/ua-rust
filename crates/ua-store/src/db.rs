@@ -405,21 +405,28 @@ impl Db {
     /// The transaction carries the [`crate::ledger::LedgerActor`] scoped over
     /// the calling task, if any ([`crate::ledger::scope_actor`]).
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>) -> UaResult<T> {
-        self.write_as(crate::ledger::current_actor(), crate::approvals::current_caller_provenance(), f)
+        self.write_as(
+            crate::ledger::current_actor(),
+            crate::approvals::current_caller_provenance(),
+            crate::ledger::current_oauth_context(),
+            f,
+        )
     }
 
-    /// [`Db::write`] with an explicit actor and optional client-asserted caller
-    /// provenance: the ones [`Db::write_async`] captured on the calling task
-    /// before moving to a blocking thread.
+    /// [`Db::write`] with an explicit actor, optional client-asserted caller
+    /// provenance, and optional authoritative OAuth grant context: the ones
+    /// [`Db::write_async`] captured on the calling task before moving to a
+    /// blocking thread.
     fn write_as<T>(
         &self,
         actor: Option<crate::ledger::LedgerActor>,
         provenance: Option<ua_core::CallerProvenance>,
+        oauth: Option<crate::ledger::OAuthCallContext>,
         f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
     ) -> UaResult<T> {
         let (out, pending) = {
             let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, f)
+            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, oauth, f)
         };
         for ev in pending {
             let _ = self.inner.events.send(ev);
@@ -589,7 +596,8 @@ impl Db {
         let db = self.clone();
         let actor = crate::ledger::current_actor();
         let provenance = crate::approvals::current_caller_provenance();
-        tokio::task::spawn_blocking(move || db.write_as(actor, provenance, f))
+        let oauth = crate::ledger::current_oauth_context();
+        tokio::task::spawn_blocking(move || db.write_as(actor, provenance, oauth, f))
             .await
             .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }
@@ -634,6 +642,10 @@ pub struct WriteTx<'c> {
     /// from the calling task (`#3186` Slice 1) for recording on parked
     /// approvals and approval ledger events only.
     pub(crate) provenance: Option<ua_core::CallerProvenance>,
+    /// Authoritative OAuth grant context captured from the calling task
+    /// (`#3425` Slice 2) for one-shot approval grant binding and ledger
+    /// provenance stamping.
+    pub(crate) oauth: Option<crate::ledger::OAuthCallContext>,
     /// The stamping boundary once this transaction has looked it up or
     /// written it (`crate::ledger`, `ACTOR_MARKER_CHANNEL`), so later
     /// appends in the same transaction skip the lookup.
@@ -656,6 +668,21 @@ impl WriteTx<'_> {
     /// approval park/consume/refuse recording sites only.
     pub fn caller_provenance(&self) -> Option<&ua_core::CallerProvenance> {
         self.provenance.as_ref()
+    }
+
+    /// Authoritative OAuth grant context scoped on the task that opened this
+    /// write transaction (`#3425` Slice 2).
+    pub fn oauth_context(&self) -> Option<&crate::ledger::OAuthCallContext> {
+        self.oauth.as_ref()
+    }
+
+    /// Domain-separated `ua-oauth-grant-v1` digest when this write transaction
+    /// runs under an authoritative OAuth grant matching `(org_id, label)`.
+    pub fn oauth_grant_digest_for(&self, org_id: &str, label: &str) -> Option<&str> {
+        self.oauth
+            .as_ref()
+            .filter(|ctx| ctx.matches_caller(org_id, label))
+            .map(|ctx| ctx.grant_digest.as_str())
     }
 
     /// Run `f` inside a named SQLite savepoint of this transaction (task #3094).
@@ -715,7 +742,7 @@ pub(crate) fn write_on_connection<T>(
     conn: &mut Connection,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> UaResult<T> {
-    run_write(conn, None, None, None, f).0
+    run_write(conn, None, None, None, None, f).0
 }
 
 /// One write transaction on `conn`: the result of `f` (or of the commit)
@@ -726,6 +753,7 @@ fn run_write<T>(
     deadline: Option<&Arc<AtomicU64>>,
     actor: Option<crate::ledger::LedgerActor>,
     provenance: Option<ua_core::CallerProvenance>,
+    oauth: Option<crate::ledger::OAuthCallContext>,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> (UaResult<T>, Vec<Event>) {
     let (failure, surviving) = {
@@ -740,6 +768,7 @@ fn run_write<T>(
             surviving: Vec::new(),
             actor: actor.clone(),
             provenance,
+            oauth: oauth.clone(),
             actor_marker: None,
             savepoint_depth: 0,
             poisoned: None,
@@ -764,7 +793,7 @@ fn run_write<T>(
     if surviving.is_empty() {
         return (Err(failure), Vec::new());
     }
-    (Err(failure), record_surviving(conn, actor, surviving))
+    (Err(failure), record_surviving(conn, actor, oauth, surviving))
 }
 
 /// Append `events` in a transaction of their own, after the transaction
@@ -773,13 +802,14 @@ fn run_write<T>(
 fn record_surviving(
     conn: &mut Connection,
     actor: Option<crate::ledger::LedgerActor>,
+    oauth: Option<crate::ledger::OAuthCallContext>,
     events: Vec<EventInput>,
 ) -> Vec<Event> {
     let n = events.len();
     let recorded = (|| -> UaResult<Vec<Event>> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The same actor as the transaction that first appended them, so a
-        // surviving event is stamped as it was the first time.
+        // The same actor and OAuth context as the transaction that first
+        // appended them, so a surviving event is stamped identically.
         let mut wtx = WriteTx {
             tx,
             deadline: None,
@@ -787,6 +817,7 @@ fn record_surviving(
             surviving: Vec::new(),
             actor,
             provenance: None,
+            oauth,
             actor_marker: None,
             savepoint_depth: 0,
             poisoned: None,

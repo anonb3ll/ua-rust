@@ -527,11 +527,13 @@ pub(crate) fn approval_display(
 /// Surfaces with an approved, unconsumed apply pass for this node whose
 /// desired content is still the current render. Read-only: no approval is
 /// asked for or consumed.
+#[allow(clippy::too_many_arguments)]
 fn apply_grants(
     c: &Connection,
     hub: &Hub,
     org: &str,
     (agent, agent_id): (&str, Option<&str>),
+    oauth_grant_digest: Option<&str>,
     node: &str,
     version: &str,
     current: &BTreeMap<String, Rendered>,
@@ -551,10 +553,17 @@ fn apply_grants(
         let payload = canonical(org, node, &surface, &path, version, &r.content, &last);
         // Matched as the gate that spends it matches its requester
         // (`approvals::gate_via`; slice I7c, hub #2888): by the caller's
-        // agent id where the pass records one, by label where it does not.
-        if let Some(RequestState::Approved { approval_id }) =
-            approvals::peek(c, hub.cfg(), org, (agent, Some("agent"), agent_id), APPLY_TOOL, &payload)?
-        {
+        // agent id where the pass records one, by label where it does not,
+        // and by authoritative OAuth grant digest (`#3425` Slice 2).
+        if let Some(RequestState::Approved { approval_id }) = approvals::peek_with_oauth_grant(
+            c,
+            hub.cfg(),
+            org,
+            (agent, Some("agent"), agent_id),
+            oauth_grant_digest,
+            APPLY_TOOL,
+            &payload,
+        )? {
             grants.push(json!({
                 "proposal_id": id,
                 "surface": surface,
@@ -699,13 +708,23 @@ fn get_payload(
     hub: &Hub,
     org: &str,
     (agent, agent_id): (&str, Option<&str>),
+    oauth_grant_digest: Option<&str>,
     node: &str,
 ) -> UaResult<Value> {
     let row = owned_node(c, org, node, agent)?;
     let Some(active) = active(c, org)? else { return Ok(no_bundle()) };
     let (bundle, assigned) = effective(c, hub, org, agent, &active.bundle)?;
     let rendered = render_all(&bundle)?;
-    let grants = apply_grants(c, hub, org, (agent, agent_id), &row.node, &active.version, &rendered)?;
+    let grants = apply_grants(
+        c,
+        hub,
+        org,
+        (agent, agent_id),
+        oauth_grant_digest,
+        &row.node,
+        &active.version,
+        &rendered,
+    )?;
     let mut full = Map::new();
     let mut surfaces = Map::new();
     for (s, r) in &rendered {
@@ -1015,11 +1034,21 @@ fn grants_now(
     hub: &Hub,
     org: &str,
     (agent, agent_id): (&str, Option<&str>),
+    oauth_grant_digest: Option<&str>,
     node: &str,
 ) -> UaResult<Vec<Value>> {
     let Some(active) = active(c, org)? else { return Ok(Vec::new()) };
     let (bundle, _) = effective(c, hub, org, agent, &active.bundle)?;
-    apply_grants(c, hub, org, (agent, agent_id), node, &active.version, &render_all(&bundle)?)
+    apply_grants(
+        c,
+        hub,
+        org,
+        (agent, agent_id),
+        oauth_grant_digest,
+        node,
+        &active.version,
+        &render_all(&bundle)?,
+    )
 }
 
 /// An `applied` call, validated and with its approval payload computed.
@@ -1193,10 +1222,23 @@ async fn node_config(ctx: ToolCtx, a: NodeConfigArgs) -> UaResult<Value> {
     // The bundle, the registry skills and the proposals of a node are its
     // caller's organization's.
     let org = caller.org_id.clone();
+    let oauth_grant_digest = ua_store::ledger::current_oauth_context()
+        .filter(|ctx| ctx.matches_caller(&org, &agent))
+        .map(|ctx| ctx.grant_digest);
     let db = ctx.hub.db();
     match action {
         "get" => {
-            db.read_async(move |c| get_payload(c, &hub, &org, (&agent, agent_id.as_deref()), &a.node)).await
+            db.read_async(move |c| {
+                get_payload(
+                    c,
+                    &hub,
+                    &org,
+                    (&agent, agent_id.as_deref()),
+                    oauth_grant_digest.as_deref(),
+                    &a.node,
+                )
+            })
+            .await
         }
         "report" => {
             let (h, o, ag) = (hub.clone(), org.clone(), agent.clone());
@@ -1205,8 +1247,17 @@ async fn node_config(ctx: ToolCtx, a: NodeConfigArgs) -> UaResult<Value> {
             let h = hub.clone();
             let mut out = db.write_async(move |tx| commit_report(tx, &h, &caller, plan)).await?;
             out["apply_grants"] = json!(
-                db.read_async(move |c| grants_now(c, &hub, &org, (&agent, agent_id.as_deref()), &node))
-                    .await?
+                db.read_async(move |c| {
+                    grants_now(
+                        c,
+                        &hub,
+                        &org,
+                        (&agent, agent_id.as_deref()),
+                        oauth_grant_digest.as_deref(),
+                        &node,
+                    )
+                })
+                .await?
             );
             Ok(out)
         }

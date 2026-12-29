@@ -1731,3 +1731,148 @@ async fn oauth_f1_f2_f3_redirect_allowlist_consent_details_and_no_unauth_error_r
     assert_eq!(query_param(&location(&resp), "error").as_deref(), Some("unsupported_response_type"));
     assert_eq!(query_param(&location(&resp), "iss").as_deref(), Some(BASE));
 }
+
+#[tokio::test]
+async fn oauth_f4_slice2_http_one_shot_approval_isolation_and_ledger_provenance() {
+    let mut cfg = config();
+    cfg.oauth_profile = "developer".into();
+    cfg.profiles.insert("remote-agent".into(), "developer".into());
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.approval_tools = vec!["task_add".into()];
+    let hub = TestHub::new(cfg);
+    birth_remote_agent(&hub);
+    let cookie = hub.sign_in("operator").await;
+
+    // Issue two distinct OAuth grants for the SAME `remote-agent` identity:
+    // Client A via DCR, Client B via a second DCR grant (and verify CIMD client_id stamping too).
+    let client_a = public_client(&hub).await;
+    let code_a = authorize(&hub, &cookie, &client_a, VERIFIER, Some(BASE)).await;
+    let (st_a, tok_a) = exchange(&hub, &client_a, &code_a, VERIFIER).await;
+    assert_eq!(st_a, StatusCode::OK, "{tok_a}");
+    let bearer_a = tok_a["access_token"].as_str().unwrap().to_string();
+
+    let client_b = public_client(&hub).await;
+    let code_b = authorize(&hub, &cookie, &client_b, VERIFIER, Some(BASE)).await;
+    let (st_b, tok_b) = exchange(&hub, &client_b, &code_b, VERIFIER).await;
+    assert_eq!(st_b, StatusCode::OK, "{tok_b}");
+    let bearer_b = tok_b["access_token"].as_str().unwrap().to_string();
+
+    // Update Client B's grant row to a canonical CIMD URL so the HTTP pipeline proves
+    // end-to-end CIMD client_id ledger stamping alongside Client A's DCR client_id.
+    let cimd_id = "https://clients.example.com/oauth/client-b.json";
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE oauth_grants SET client_id = ?1 WHERE client_id = ?2", [cimd_id, &client_b])?;
+            tx.execute("UPDATE oauth_tokens SET client_id = ?1 WHERE client_id = ?2", [cimd_id, &client_b])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let payload = json!({ "tool": "task_add", "payload": { "title": "f4-slice2-http-task" } });
+    let auth_a = format!("Bearer {bearer_a}");
+    let auth_b = format!("Bearer {bearer_b}");
+
+    // 1. Client A parks a one-shot approval via `/api/approvals/request`.
+    let req_a = hub.send(post_json("/api/approvals/request", &payload, &[("authorization", &auth_a)])).await;
+    assert_eq!(req_a.status(), StatusCode::ACCEPTED);
+    let body_a = json_body(req_a).await;
+    let id_a = body_a["approval_id"].as_i64().unwrap();
+
+    // 2. Human approves Client A's request.
+    let csrf = hub.csrf(&cookie).await;
+    let approve = hub
+        .send(post_json(
+            "/api/action/approval",
+            &json!({ "id": id_a, "decision": "approve" }),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        ))
+        .await;
+    assert_eq!(approve.status(), StatusCode::OK);
+
+    // 3. Client B calls `/api/approvals/request` with the EXACT same tool+args:
+    //    must NOT see A's approved pass; must park its own pending row `id_b != id_a`.
+    let req_b = hub.send(post_json("/api/approvals/request", &payload, &[("authorization", &auth_b)])).await;
+    assert_eq!(req_b.status(), StatusCode::ACCEPTED);
+    let body_b = json_body(req_b).await;
+    let id_b = body_b["approval_id"].as_i64().unwrap();
+    assert_ne!(id_b, id_a, "grant B must not see or reuse grant A's approval");
+
+    // 4. Client B calls `/api/tools/task_add`: must return 202 ApprovalRequired referencing B's own pending row,
+    //    NOT consume A's approved pass!
+    let call_b = hub
+        .send(post_json(
+            "/api/tools/task_add",
+            &json!({ "title": "f4-slice2-http-task" }),
+            &[("authorization", &auth_b)],
+        ))
+        .await;
+    assert_eq!(call_b.status(), StatusCode::ACCEPTED, "grant B must be parked (202 ApprovalRequired)");
+    let call_b_body = json_body(call_b).await;
+    assert_eq!(call_b_body["error"], "approval_required", "{call_b_body}");
+    assert_eq!(call_b_body["approval_id"], id_b, "{call_b_body}");
+    assert_eq!(
+        hub.state.hub.db().read(|c| ua_tools::approvals::get(c, ua_core::DEFAULT_ORG, id_a)).unwrap().status,
+        "approved",
+        "grant A's pass must remain approved after grant B's call"
+    );
+
+    // 5. Client A calls `/api/tools/task_add`: succeeds and consumes `id_a`.
+    let call_a = hub
+        .send(post_json(
+            "/api/tools/task_add",
+            &json!({ "title": "f4-slice2-http-task" }),
+            &[("authorization", &auth_a)],
+        ))
+        .await;
+    assert_eq!(call_a.status(), StatusCode::OK);
+
+    // 6. Verify ledger events carry both DCR (`client_a`) and CIMD (`cimd_id`) `oauth_client_id` + `oauth_grant_id`
+    //    and pass `export_schema::schema_stub_class` in clear without stubbing.
+    let events: Vec<(String, Value)> = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT channel, payload FROM event_log \
+                 WHERE channel IN ('agent.approval.requested', 'agent.approval.consumed') ORDER BY seq ASC",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    let ch: String = r.get(0)?;
+                    let p: String = r.get(1)?;
+                    Ok((ch, serde_json::from_str::<Value>(&p).unwrap()))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+
+    let mut saw_a_req = false;
+    let mut saw_a_cons = false;
+    let mut saw_b_req = false;
+    for (ch, p) in &events {
+        assert_eq!(
+            ua_store::evidence_bundle::export_schema::schema_stub_class(
+                ch,
+                p,
+                ua_store::evidence::CheckpointClass::Hub,
+            ),
+            None,
+            "HTTP OAuth approval event must export in clear: {ch} {p}"
+        );
+        let gid = p.get("oauth_grant_id").and_then(Value::as_str);
+        let cid = p.get("oauth_client_id").and_then(Value::as_str);
+        if ch == "agent.approval.requested" && cid == Some(client_a.as_str()) && gid.is_some() {
+            saw_a_req = true;
+        }
+        if ch == "agent.approval.consumed" && cid == Some(client_a.as_str()) && gid.is_some() {
+            saw_a_cons = true;
+        }
+        if ch == "agent.approval.requested" && cid == Some(cimd_id) && gid.is_some() {
+            saw_b_req = true;
+        }
+    }
+    assert!(saw_a_req && saw_a_cons && saw_b_req, "missing HTTP OAuth ledger stamps: {events:?}");
+}
