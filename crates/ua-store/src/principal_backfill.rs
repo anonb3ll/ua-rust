@@ -1152,11 +1152,11 @@ mod tests {
         crate::schema::apply(conn, &[PART]).unwrap();
     }
 
-    fn forgotten(conn: &Connection, at: &str, label: &str) -> String {
+    fn forgotten(conn: &Connection, org: &str, at: &str, label: &str) -> String {
         conn.execute(
-            "INSERT INTO event_log (ulid, channel, payload, created_at) \
-             VALUES ('forget-' || (SELECT COUNT(*) FROM event_log), 'agent.lifecycle', ?1, ?2)",
-            (serde_json::json!({ "kind": "lifecycle.forgotten", "agent": label }).to_string(), at),
+            "INSERT INTO event_log (ulid, org_id, channel, payload, created_at) \
+             VALUES ('forget-' || (SELECT COUNT(*) FROM event_log), ?1, 'agent.lifecycle', ?2, ?3)",
+            (org, serde_json::json!({ "kind": "lifecycle.forgotten", "agent": label }).to_string(), at),
         )
         .unwrap();
         conn.query_row("SELECT ulid FROM event_log WHERE seq = last_insert_rowid()", [], |r| r.get(0))
@@ -1362,17 +1362,20 @@ mod tests {
     #[test]
     fn a_forget_and_reuse_label_reads_unknown_and_its_old_rows_stay_unbound() {
         let mut conn = base();
-        let forget = forgotten(&conn, T1, "reused-1");
+        let forget = forgotten(&conn, "default", T1, "reused-1");
         conn.execute_batch(&format!(
             "INSERT INTO agents (label, created_at) VALUES ('reused-1', '{T2}');
-             INSERT INTO agents (label, org_id, created_at) VALUES ('reused-b', '{ORG_B}', '{T2}');
+             INSERT INTO agents (label, org_id, created_at)
+             VALUES ('reused-b', '{ORG_B}', '{T2}'), ('default-only-b', '{ORG_B}', '{T2}');
              INSERT INTO tokens (agent_label, issued_at) VALUES ('reused-1', '{OLD}'), ('reused-1', '{T3}'),
                                                                 ('reused-1', NULL);
              INSERT INTO claims (agent) VALUES ('reused-1');"
         ))
         .unwrap();
-        // The other organization's row: a label-only event never explains it.
-        forgotten(&conn, T1, "reused-b");
+        // The other organization's own forget event: non-default candidates
+        // stay dangling, while a default-org forget never flags org B's agent.
+        forgotten(&conn, ORG_B, T1, "reused-b");
+        forgotten(&conn, "default", T1, "default-only-b");
         backfill(&mut conn);
 
         let seq: i64 = one(&conn, "SELECT seq FROM principal_names WHERE label = 'reused-1'");
@@ -1408,10 +1411,19 @@ mod tests {
                 ("tokens".into(), "agent_id".into(), CLASS_FORGET_REUSE.into(), 2),
             ]
         );
-        // The unpointable candidate (another organization's) keeps its start.
+        // The unpointable candidate (another organization's) keeps its start,
+        // and org B's agent whose name was forgotten only in default is untouched.
         assert_eq!(
             one::<Option<String>>(&conn, "SELECT from_at FROM principal_names WHERE label = 'reused-b'")
                 .as_deref(),
+            Some(T2)
+        );
+        assert_eq!(
+            one::<Option<String>>(
+                &conn,
+                "SELECT from_at FROM principal_names WHERE label = 'default-only-b'"
+            )
+            .as_deref(),
             Some(T2)
         );
         // No interval is appended with an unknown start again, and the markers
@@ -1745,8 +1757,8 @@ mod tests {
         // A pointable and an unpointable (dangling) forget-and-reuse candidate:
         // the first part records the marker and the dangling count, which a
         // second part must neither append to nor record again.
-        forgotten(&conn, T1, "reused-1");
-        forgotten(&conn, T1, "reused-b");
+        forgotten(&conn, "default", T1, "reused-1");
+        forgotten(&conn, ORG_B, T1, "reused-b");
         conn.execute_batch(&format!(
             "INSERT INTO agents (label, created_at) VALUES ('alpha-1', '{OLD}'), ('reused-1', '{T2}');
              INSERT INTO agents (label, org_id, created_at) VALUES ('reused-b', '{ORG_B}', '{T2}');"

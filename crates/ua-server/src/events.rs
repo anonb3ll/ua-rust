@@ -293,6 +293,9 @@ fn admit(state: &AppState, caller: &Caller, scope: &EventScope) -> Result<Admiss
     if caller.enforce_profile && !eff_resolved.allows_tool(TOOL) {
         return Err("profile_denied");
     }
+    if EventReader::new(state.hub.cfg(), &caller).check_org_filter(scope.org_id.as_deref()).is_err() {
+        return Err("org_forbidden");
+    }
     let Some(policy) = loaded_policy else { return Ok(Admission::Allowed) };
     let policy = without_throttles(&policy);
     let args = scope.admission_args();
@@ -705,7 +708,7 @@ mod tests {
     }
 
     fn cursor(state: &AppState, start: i64) -> Cursor {
-        let scope = EventScope { channels: None, channel_prefix: Some("test.keep".into()) };
+        let scope = EventScope { channels: None, channel_prefix: Some("test.keep".into()), org_id: None };
         let caller = Caller::local("local", Transport::Http);
         let mut c = Cursor::new(
             state.clone(),
@@ -743,7 +746,7 @@ mod tests {
 
     /// A live stream of `prefix` rows for `caller`, opened at seq `start`.
     fn scoped(state: &AppState, prefix: &str, auth: StreamAuth, caller: &Caller, start: i64) -> Cursor {
-        let scope = EventScope { channels: None, channel_prefix: Some(prefix.into()) };
+        let scope = EventScope { channels: None, channel_prefix: Some(prefix.into()), org_id: None };
         Cursor::new(state.clone(), scope, auth, false, state.hub.db().subscribe(), start, caller)
     }
 

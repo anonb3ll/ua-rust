@@ -144,8 +144,25 @@ impl EventReader {
     }
 
     /// The reader's organization.
-    pub(super) fn org(&self) -> &str {
+    pub fn org(&self) -> &str {
         &self.org
+    }
+
+    /// Normalize and authorize an explicit `org_id` filter for this reader.
+    ///
+    /// A hub-wide reader (`self.unrestricted`, whose `VISIBLE_EVENT` already
+    /// spans organizations) may filter by any organization id. Any other
+    /// reader may pass `None` or its own `self.org`; any other organization
+    /// id is refused with `org_forbidden` via plain string comparison with no
+    /// `orgs` table lookup (zero existence oracle).
+    pub fn check_org_filter(&self, org_id: Option<&str>) -> UaResult<Option<String>> {
+        let Some(org) = org_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if !self.unrestricted && org != self.org {
+            return Err(UaError::denied("org_forbidden", "cannot query another organization's events"));
+        }
+        Ok(Some(org.to_string()))
     }
 
     /// Project this reader's organization and `tool_calls` visibility into the
@@ -181,7 +198,8 @@ impl EventReader {
             // `agent.mailbox.*` lives in each organization's own ledger partition (#3153).
             &self.org,
             &self.unrestricted,
-            &DEFAULT_ORG,
+            // `agent.lifecycle.handoff_hook` lives in its own organization's ledger partition (#3431).
+            &self.org,
             &self.note_reader,
             // A writer sees its own write within its own organization's partition.
             &self.org,
@@ -241,6 +259,10 @@ pub struct QueryArgs {
     pub channel_prefix: Option<String>,
     /// Only events whose payload's top-level `item_id` equals this.
     pub item_id: Option<String>,
+    /// Only events of this organization. A hub-wide reader may pass any
+    /// organization id; any other caller may pass only its own organization
+    /// id (passing another organization id is refused with `org_forbidden`).
+    pub org_id: Option<String>,
 }
 
 /// Whether `s` is a ULID: 26 Crockford base32 characters, the first at most
@@ -270,19 +292,22 @@ fn parse_since(since: Option<String>) -> UaResult<(Option<String>, Option<String
 #[serde(deny_unknown_fields)]
 pub struct VerifyArgs {}
 
-/// Which channels a reader sees: the listed channels (a trailing `*` is a
-/// prefix) together with every channel that starts with the prefix.
+/// Which channels and organization a reader sees: the listed channels (a
+/// trailing `*` is a prefix) together with every channel that starts with the
+/// prefix, optionally narrowed to one organization.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventScope {
     pub channels: Option<Vec<String>>,
     pub channel_prefix: Option<String>,
+    pub org_id: Option<String>,
 }
 
 impl EventScope {
     /// Whether a live event falls in this scope. Same rule as the SQL in
     /// [`ledger::query`] (see [`EventQuery::channel_matches`]).
     pub fn matches(&self, ev: &Event) -> bool {
-        self.query(None, None, None).channel_matches(&ev.channel)
+        self.org_id.as_deref().is_none_or(|o| ev.org_id == o)
+            && self.query(None, None, None).channel_matches(&ev.channel)
     }
 
     /// The ledger query for this scope.
@@ -290,6 +315,7 @@ impl EventScope {
         EventQuery {
             channels: self.channels.clone(),
             channel_prefix: self.channel_prefix.clone(),
+            org_id: self.org_id.clone(),
             since,
             after_seq,
             limit,
@@ -318,6 +344,9 @@ impl EventScope {
         }
         if let Some(p) = &self.channel_prefix {
             args["channel_prefix"] = json!(p);
+        }
+        if let Some(o) = &self.org_id {
+            args["org_id"] = json!(o);
         }
         args
     }
@@ -353,16 +382,17 @@ pub fn register(r: &mut Registry) {
                 if after_ulid.is_some() && a.after_seq.is_some() {
                     return Err(UaError::invalid("pass either since (ULID) or after_seq, not both"));
                 }
+                let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
+                let org_id = reader.check_org_filter(a.org_id.as_deref())?;
                 let paged = after_ulid.is_some() || a.after_seq.is_some_and(|s| s > 0);
                 let with_liveness = !(a.item_id.is_some() && paged);
-                let scope = EventScope { channels: a.channels, channel_prefix: a.channel_prefix };
+                let scope = EventScope { channels: a.channels, channel_prefix: a.channel_prefix, org_id };
                 let q = EventQuery {
                     after_ulid,
                     item_id: a.item_id,
                     with_liveness,
                     ..scope.query(a.after_seq, since, a.limit)
                 };
-                let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
                 let EventPage { events, liveness } =
                     ctx.hub.db().read_async(move |c| reader.query(c, &q)).await?;
                 // A ULID-cursor page is in ULID order, so take the highest seq.
@@ -428,21 +458,26 @@ mod tests {
     fn scope_matches_like_the_query() {
         let all = EventScope::default();
         assert!(all.matches(&ev("agent.task.updated")));
-        let prefix = EventScope { channels: None, channel_prefix: Some("agent.task.".into()) };
+        let prefix = EventScope { channels: None, channel_prefix: Some("agent.task.".into()), org_id: None };
         assert!(prefix.matches(&ev("agent.task.updated")));
         assert!(!prefix.matches(&ev("agent.memory.saved")));
         let both = EventScope {
             channels: Some(vec!["agent.memory.saved".into(), "agent.node.*".into()]),
             channel_prefix: Some("agent.task.".into()),
+            org_id: None,
         };
         assert!(both.matches(&ev("agent.task.updated")), "the prefix is unioned with the list");
         assert!(both.matches(&ev("agent.memory.saved")));
         assert!(both.matches(&ev("agent.node.item")), "a trailing * is a prefix");
         assert!(!both.matches(&ev("agent.memory.deleted")));
-        let empty = EventScope { channels: Some(vec![]), channel_prefix: None };
+        let empty = EventScope { channels: Some(vec![]), channel_prefix: None, org_id: None };
         assert!(empty.matches(&ev("x")), "an empty list does not filter");
-        let star = EventScope { channels: Some(vec!["*".into()]), channel_prefix: None };
+        let star = EventScope { channels: Some(vec!["*".into()]), channel_prefix: None, org_id: None };
         assert!(star.matches(&ev("x")), "a bare * matches everything");
+        let org_scoped = EventScope { channels: None, channel_prefix: None, org_id: Some("org-b".into()) };
+        assert!(!org_scoped.matches(&ev("agent.task.updated")));
+        let org_b_ev = Event { org_id: "org-b".into(), ..ev("agent.task.updated") };
+        assert!(org_scoped.matches(&org_b_ev));
     }
 
     #[test]
