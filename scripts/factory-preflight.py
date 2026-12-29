@@ -27,6 +27,14 @@ REQUIRED = {
         "strict_policy_distinguishes_legacy_evidence_from_tampering",
         "require_proven_match_refuses_handoff_flags",
     ),
+    ("ua-verify", "attempt_trace_v5"): (
+        "t1_t9_two_attempt_hub_v5_proves_attempt_and_policy_offline_and_via_cli",
+        "t2_t4_t5_and_fenced_out_attempt_refuse_with_exit_1_mismatch",
+        "t8_org_v5_proves_attempt_trace_and_refuses_cross_org_splice",
+        "t12_operator_cited_authorship_cap_v4_freeze_and_artifact_mismatch",
+        "review_findings_forge_uncorroborated_shared_commit_windowed_and_ordering",
+        "unbound_or_absent_revision_ordering_does_not_misreport_fence_mismatch",
+    ),
     ("ua-verify", "policy_trace_v5"): (
         "v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events",
         "v5_cross_org_authorization_splice_refuses_with_mismatch",
@@ -48,22 +56,24 @@ def check_checkout(expected):
 def run_target(package, target, required):
     # Stable libtest reports success even for an empty selection. Check each
     # required name in its own target, with output capture left enabled.
+    # Supports both standalone `tests/<target>.rs` and consolidated
+    # `tests/it/<target>.rs` (`--test it -- <target>::`).
+    merged = (Path("crates") / package / "tests" / "it" / f"{target}.rs").is_file()
+    cmd = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        package,
+        "--test",
+        "it" if merged else target,
+        "--",
+    ]
+    if merged:
+        cmd.append(f"{target}::")
+    cmd.extend(["--color", "never", "--format", "pretty", "--test-threads=1"])
     result = subprocess.run(
-        [
-            "cargo",
-            "test",
-            "--locked",
-            "-p",
-            package,
-            "--test",
-            target,
-            "--",
-            "--color",
-            "never",
-            "--format",
-            "pretty",
-            "--test-threads=1",
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         text=True,
         check=False,
@@ -72,8 +82,10 @@ def run_target(package, target, required):
     if result.returncode:
         raise ValueError(f"{target}: cargo exited {result.returncode}")
     lines = result.stdout.splitlines()
+    module = f"{target}::" if merged else ""
     for name in required:
-        if lines.count(f"test {name} ... ok") != 1:
+        prefix = f"test {module}{name} ... "
+        if [line for line in lines if line.startswith(prefix)] != [prefix + "ok"]:
             raise ValueError(f"{target}: expected one passing result for {name}")
 
 

@@ -131,7 +131,7 @@ Field rules:
 The entitlement proposal requires a single canonical encoder. The bundle
 encoder now lives in `ua_verify::canonical`, with wrappers in
 `ua_store::evidence_bundle::canonical`. Before S1, revisit how to reuse it
-within the [verifier dependency rules](../crates/ua-verify/tests/boundary.rs).
+within the [verifier dependency rules](../crates/ua-verify/tests/it/boundary.rs).
 The standalone verifier must remain independent of entitlement configuration.
 Keep the strict timestamp and signature checks shared with the existing
 evidence code and test them with common vectors.

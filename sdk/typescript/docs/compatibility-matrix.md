@@ -36,7 +36,7 @@ envelope transport.
 It proves the handshake and the calls the suite makes, nothing more. Methods
 the suite does not call (for example `listRuns`, `platformObject`,
 `memorySave`, dispatch control) are covered by the mock suite and by the
-hub's own route tests (`crates/ua-server/tests/platform.rs`), not live. Nor
+hub's own route tests (`crates/ua-server/tests/it/platform.rs`), not live. Nor
 is every legacy-era capability used: elicitation, resource
 subscriptions and `roots/list` are typed for discovery
 (`HubTransport.serverCapabilities`) but not implemented end to end.

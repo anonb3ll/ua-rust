@@ -584,7 +584,7 @@ pattern as `ua-deliverables` (`crates/ua-deliverables/src/schema.rs`) and
    from `Caller.org_id` (never from tool arguments). Every index is led by
    `org_id`.
 5. **Classification and insert guard.** Both tables are added to `TENANT` in
-   `crates/ua-tools/tests/org_classification.rs` in the same PR that introduces
+   `crates/ua-tools/tests/it/org_classification.rs` in the same PR that introduces
    `graph.v1` (never to `TENANT_MISSING_ORG_ID`), so the CI insert guard
    verifies every non-test `INSERT` names `org_id`.
 6. **Organization-level ledger redaction.** Until memberships and
@@ -697,7 +697,7 @@ to operate over `graph_edges`.
 
 - **Crate:** `crates/ua-graph`, depending only on `ua-core` and `ua-store`
   (matching `ua-deliverables`, enforced by a
-  `crates/ua-graph/tests/dependencies.rs` guard test; note that `ua-memory` also
+  `crates/ua-graph/tests/it/dependencies.rs` guard test; note that `ua-memory` also
   depends on `ua-org`). All `ua_org::authz` checks (including
   operator/lifecycle-operator checks for `graph_edge_retract`) run in
   `ua-tools` (`crates/ua-tools/src/families/graph_store.rs`) before calling
@@ -906,7 +906,7 @@ Traversal algorithms (`k_hop`, bidirectional `shortest_path`, `seed_expand`
 PPR) and domain validation live in `ua-graph` and call `GraphRepo` for
 bounded, org- and visibility-filtered adjacency reads.
 
-*(Note on crate boundaries: `crates/ua-memory/tests/boundary.rs` guards which
+*(Note on crate boundaries: `crates/ua-memory/tests/it/boundary.rs` guards which
 crates may depend on `ua-memory` — today exclusively `ua-tools` — not
 `ua-memory`'s own dependencies. Placing `GraphRepo` in `ua-store` follows the
 repo-in-`ua-store` precedent so `ua-memory`, `ua-org`, and `ua-graph` all share
@@ -1081,7 +1081,7 @@ follows:
 4. **`GraphRepo` in `ua-store`:** `GraphRepo` and its SQLite implementation
    live in `ua-store` (beside `OrgRepo` and `MemoryRepo`), exposing bounded
    adjacency primitives only while `k_hop`, `shortest_path`, and `seed_expand`
-   stay in `ua-graph`. (`crates/ua-memory/tests/boundary.rs` guards which
+   stay in `ua-graph`. (`crates/ua-memory/tests/it/boundary.rs` guards which
    crates may depend on `ua-memory` — `["ua-tools"]` — not `ua-memory`'s own
    dependencies; `ua-memory` already depends on `ua-org` for `authz`.)
 
@@ -1220,7 +1220,7 @@ session profile:
      `agent.graph.node_updated` in the same write transaction;
      `graph_edge_update_weight` updates `graph_edges.weight` on live edges and
      appends `agent.graph.edge_updated` in the same write transaction. A
-     workspace source-scan guard (`crates/ua-graph/tests/update_guard.rs`)
+     workspace source-scan guard (`crates/ua-graph/tests/it/update_guard.rs`)
      enforces:
      - an explicit file allowlist (`DOMAIN_UPDATE_CALL_ALLOWLIST`, empty in C2
        slice 1; currently holding `crates/ua-graph/src/projection.rs` and
@@ -1370,7 +1370,7 @@ rows unfiltered. Skipping the predicate when the table is absent was
 considered and refused, because it reopens the disclosure the join exists to
 close. The store-level tests in `ua-graph` build a documented shape stub of
 `memory` (a dev-dependency on `ua-memory` would still be a direct call path
-that skips the registry, `crates/ua-memory/tests/boundary.rs`) and the
+that skips the registry, `crates/ua-memory/tests/it/boundary.rs`) and the
 governed-path tests in `ua-tools` run against the real memory schema; both pin
 that refusal.
 

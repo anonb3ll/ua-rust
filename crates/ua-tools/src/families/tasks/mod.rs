@@ -181,7 +181,7 @@ BEGIN SELECT RAISE(ABORT, 'task belongs to another organization'); END;
 /// B-tree. The third key is the listing's priority rank expression
 /// (`PRIORITY_RANK_SQL` in `list.rs`) written out exactly: SQLite matches an
 /// indexed expression by structure, so a different expression would leave
-/// the index unused (`tests/tasks_queue_index.rs` pins the two together).
+/// the index unused (`tests/it/tasks_queue_index.rs` pins the two together).
 /// The predicates are the two the listing always adds for the live view.
 ///
 /// `project`, `priority` and `parent_id` trail the order keys so that those

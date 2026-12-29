@@ -198,7 +198,7 @@ pub struct NewComputationVerdict<'a> {
 }
 
 /// Single org-scoped ledger append point for `agent.computation.*` events
-/// (pinned by `crates/ua-core/tests/org_guard.rs`).
+/// (pinned by `crates/ua-core/tests/it/org_guard.rs`).
 fn append_computation_event(
     tx: &mut WriteTx<'_>,
     org_id: &str,

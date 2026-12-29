@@ -55,7 +55,7 @@ Every slice preserves [design-principles.md](design-principles.md):
 - **Authority from identity (#2):** Every board entry and rotation attributes
   to the verified principal `(principal_kind, principal_id)` and records
   `actor: {org_id, kind, id}` on the ledger; never keys SQL lookups on mutable
-  agent labels (`crates/ua-store/tests/label_key_guard.rs`).
+  agent labels (`crates/ua-store/tests/it/label_key_guard.rs`).
 - **One mechanism per concern (#3):** Slice 1 reuses `ua-store`, `event_log`,
   and `session_packet`. Slice 2 extends `ua-cost` and `dispatch_run_halts`.
   Slice 3 composes `session_handoff_seal`, `session_credentials`, and
@@ -72,7 +72,7 @@ Every slice preserves [design-principles.md](design-principles.md):
 - **Fail closed (#6) & no arbitrary execution:** Deterministic write-time
   validation rejects placeholder evidence without running external commands.
   Steering rules are compiled Rust handlers, off by default per organization.
-- **SQL boundary (#7):** All SQL lives in `ua-store` (`crates/ua-store/tests/sql_guard.rs`).
+- **SQL boundary (#7):** All SQL lives in `ua-store` (`crates/ua-store/tests/it/sql_guard.rs`).
 
 ---
 

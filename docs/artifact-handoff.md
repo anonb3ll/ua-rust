@@ -18,7 +18,7 @@ At `7f735c30a2453e91e64172e7d082cdc40173b584`, run:
 
 ```sh
 cargo test --locked -p ua-server --test factory_scenario software_factory_scenario_scorecard -- --nocapture
-cargo test --locked -p ua-tools --test export_manifest a_coordinator_outside_the_handoff
+cargo test --locked -p ua-tools --test it export_manifest::a_coordinator_outside_the_handoff
 ```
 
 The second command requires this change. A green scorecard test means the
@@ -32,7 +32,7 @@ The trace still fails and auditor authorization remains unbuilt.
 - Step 5 searches a migration manifest for a message at the task and head,
   then for **any** seal on that task. A second attempt can supply that seal.
   Even unrestricted visibility would leave this false match possible.
-- The [manifest regression](../crates/ua-tools/tests/export_manifest.rs)
+- The [manifest regression](../crates/ua-tools/tests/it/export_manifest.rs)
   locates both events in the author's view. An unrelated coordinator gets
   just the ULID and stored hash of each with `redacted: true`. Preserve
   this behavior. The [evidence bundle](evidence-export.md#hash-only-stubs)

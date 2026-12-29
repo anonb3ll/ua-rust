@@ -751,7 +751,7 @@ A *core verifier* implements §1 to §9 and reports results as §9 requires.
 The reference verifier is a core verifier plus §10.
 
 `crates/ua-verify` is held to a directional leaf boundary enforced by
-`crates/ua-verify/tests/boundary.rs` with `cargo metadata`: `ua-verify`
+`crates/ua-verify/tests/it/boundary.rs` with `cargo metadata`: `ua-verify`
 depends on no workspace crate, no database, and no network stack (only on
 JSON, hashing, Ed25519, base64, hex and time crates), so it ships and
 verifies alone; `ua-store` delegates offline verification to `ua-verify`

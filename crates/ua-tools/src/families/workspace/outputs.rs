@@ -48,7 +48,7 @@ pub const RESULT_CAP_OPT_OUT_ARG: &str = "full_output";
 /// `event_log_query`), token-budgeted packets (`context_pack`,
 /// `session_packet`), exports/manifests, and mutating tools are intentionally
 /// absent. Pinned by `c2_eligible_allowlist_is_pinned_and_registered` in
-/// `crates/ua-tools/tests/tool_outputs.rs` so joining this list is a
+/// `crates/ua-tools/tests/it/tool_outputs.rs` so joining this list is a
 /// deliberate, reviewed change.
 pub const RESULT_CAP_ELIGIBLE: &[&str] = &[
     "agent_activity",

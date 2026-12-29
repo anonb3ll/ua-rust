@@ -12,8 +12,8 @@
 //! `ua.handoff.v1` receipt of one released binding until it expires or is
 //! revoked. The hub stores the operator's offline signature and never a key.
 //!
-//! All SQL for both tables lives here (`tests/sql_guard.rs`). Every query
-//! scopes to `org_id = ?1` and keys on ids only (`tests/label_key_guard.rs`);
+//! All SQL for both tables lives here (`tests/it/sql_guard.rs`). Every query
+//! scopes to `org_id = ?1` and keys on ids only (`tests/it/label_key_guard.rs`);
 //! callers compare labels in Rust.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};

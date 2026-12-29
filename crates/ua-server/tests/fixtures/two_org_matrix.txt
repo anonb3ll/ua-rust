@@ -1,5 +1,5 @@
 # The expected scorecard of the two-organization acceptance matrix
-# (crates/ua-server/tests/two_org_matrix.rs; docs/organization.md §10).
+# (crates/ua-server/tests/it/two_org_matrix.rs; docs/organization.md §10).
 #
 # One line per §10 row: <row> <check-id> <status>, status one of pass, fail,
 # not-built. The test fails when its scorecard differs from this file in any

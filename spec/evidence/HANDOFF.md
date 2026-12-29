@@ -97,4 +97,4 @@ There is no claim about readership, distributed binaries, release status,
 approval provenance or completeness. Legacy approvals split across
 organizations remain partial. Existing exports can withhold merge rows,
 so a real trace can still be unavailable. No private data is needed to
-exercise the [synthetic signed cases](../../crates/ua-verify/tests/handoff.rs).
+exercise the [synthetic signed cases](../../crates/ua-verify/tests/it/handoff.rs).

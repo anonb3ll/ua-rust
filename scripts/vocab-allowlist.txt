@@ -10,15 +10,15 @@
 # hub, and the tests and docs that pin that compatibility.
 crates/ua-core/src/profiles.rs           (alias = |\("[a-z-]+", Profile::) vocab
 crates/ua-core/src/config.rs             oauth_profile = \\"cloud-assistant\\".*chief-of-staff vocab
-crates/ua-tools/tests/config_revisions.rs  chief-of-staff|"steward"|contains\("steward"\) vocab
-crates/ua-tools/tests/gateway.rs         "profile": "steward" vocab
-crates/ua-tools/tests/policy.rs          Python hub|steward|chief-of-staff vocab
+crates/ua-tools/tests/it/config_revisions.rs  chief-of-staff|"steward"|contains\("steward"\) vocab
+crates/ua-tools/tests/it/gateway.rs         "profile": "steward" vocab
+crates/ua-tools/tests/it/policy.rs          Python hub|steward|chief-of-staff vocab
 docs/policy.md                           ^\| `[a-z-]+` \| `[a-z-]+` \|$ vocab
 
 # Shared address space (100.64.0.0/10) in the SSRF guards and their tests.
 crates/ua-server/src/oauth/cimd.rs       100\.64\.0\.0/10|"100\.100\.100\.100" private
 crates/ua-tools/src/families/web.rs      "100\.64\.0\.1" private
-crates/ua-tools/tests/web.rs             "http://100\.64\.0\.1/" private
+crates/ua-tools/tests/it/web.rs             "http://100\.64\.0\.1/" private
 crates/ua-tools/src/families/mcp/scope.rs  100\.64\.0\.0/10|"100\.64\.0\.1" private
 docs/mcp.md                              `100\.64\.0\.0/10` private
 crates/ua-ingress/src/addr.rs           100\.64\.0\.0/10|"100\.64\.0\.1"|"100\.127\.255\.255" private

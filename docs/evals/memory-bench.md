@@ -126,7 +126,7 @@ channels.
   `created_at`, `updated_at` and the captured version's `recorded_at` from
   it. The `memory_versions_capture` trigger writes SQLite's wall clock, and
   its SQL is locked in a merged schema part, so the write path restamps the
-  new version in the same transaction. `tests/clock.rs` pins save, delete,
+  new version in the same transaction. `tests/it/clock.rs` pins save, delete,
   restore, feedback, version history and both maintenance reports to fixed
   clocks. The bench sets it to `BENCH_NOW`
   (`2026-03-01T00:00:00+00:00`) and prints it as `clock` in the report. A
@@ -134,7 +134,7 @@ channels.
 - Search breaks score ties on title, then insertion order (the `memory`
   rowid), not the random note id. The lexical leg's `LIMIT` and the semantic
   leg's top-50 cut also break ties on insertion order.
-  `crates/ua-memory/tests/order.rs` checks that tied notes come back in save
+  `crates/ua-memory/tests/it/order.rs` checks that tied notes come back in save
   order (lexically, and semantically with a constant test embedder), and that
   a fixture with no ties keeps the order and scores recorded before this
   change, on a fixed clock.
@@ -511,7 +511,7 @@ run is a single head and a single machine.
 | `must_not_share` | — | 0.0000 | 0.0769 (1/13) | **0.0000** | — |
 
 Hybrid now matches lexical on every class and clears the floor in both modes.
-Two regression tests in `crates/ua-memory/tests/order.rs` pin the guard's
+Two regression tests in `crates/ua-memory/tests/it/order.rs` pin the guard's
 behaviour without needing the ONNX model:
 `exact_guard_drops_semantic_only_neighbours_for_an_identifier_token`
 (`quartz-17` drops a semantic-only neighbour) and
@@ -536,7 +536,7 @@ this set.
 (`0` of `500`), so the guard's firing path cannot execute there. The run shows
 the guard does not disturb paraphrase ranking at scale; it does not exercise
 the guard. The fixture `exact-term` class is the only measurement that fires
-it, and the unit test in `crates/ua-memory/tests/order.rs` pins the behaviour
+it, and the unit test in `crates/ua-memory/tests/it/order.rs` pins the behaviour
 without the model.
 
 ##### Reproducing the `--features embeddings` run

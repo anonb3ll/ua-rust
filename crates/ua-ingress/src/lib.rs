@@ -18,7 +18,7 @@
 //!   that sends nothing).
 //!
 //! Signature checks for inbound deliveries move here in later slices. A ratchet test
-//! (`tests/ingress_guard.rs`) counts the duplicates that are still outside
+//! (`tests/it/ingress_guard.rs`) counts the duplicates that are still outside
 //! the crate; the counts may only go down.
 //!
 //! The crate depends on `ua-core`, `ua-store` and third-party crates only.

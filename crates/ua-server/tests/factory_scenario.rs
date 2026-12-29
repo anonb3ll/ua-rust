@@ -2691,7 +2691,7 @@ fn remanifest_bundle_offline(dir: &Path, resign_manifest_with: Option<&SigningKe
 }
 
 /// The standalone verifier, built once. No workspace crate may depend on it
-/// (`crates/ua-verify/tests/boundary.rs`), so the scenario runs its binary.
+/// (`crates/ua-verify/tests/it/boundary.rs`), so the scenario runs its binary.
 fn ua_verify_bin() -> &'static Path {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {

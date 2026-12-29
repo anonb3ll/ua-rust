@@ -12,7 +12,7 @@ readme.workspace = true
 
 # Depends on ua-core and ua-store only, never on the tool registry or ua-org.
 # Only ua-tools depends on this crate: it registers the governed graph tools
-# and runs ua-org::authz checks before calling here (tests/dependencies.rs).
+# and runs ua-org::authz checks before calling here (tests/it/dependencies.rs).
 [dependencies]
 ua-core.workspace = true
 ua-store.workspace = true

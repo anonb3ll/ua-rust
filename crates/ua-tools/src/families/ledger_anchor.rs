@@ -5,7 +5,7 @@
 //! pass strictly through [`ua_ingress::Outbound::pinned`] under
 //! [`ua_ingress::policy::LEDGER_ANCHOR`]. This is the sole consumer file
 //! outside `ua-ingress` allowed to name `LEDGER_ANCHOR`
-//! (`crates/ua-ingress/tests/ingress_guard.rs`).
+//! (`crates/ua-ingress/tests/it/ingress_guard.rs`).
 //!
 //! # Guarantees
 //! - **Hashes only leave the box**: `POST` serializes [`AnchorRecord`] alone

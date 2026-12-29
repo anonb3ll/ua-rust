@@ -173,7 +173,7 @@ for redacted `sdk.*` ledger rows whose channel passes `FieldType::Label`:
   **`.read_only()`**). No `action` parameter (standalone tool; does not widen
   `export_data`).
   - Added to the pinned `READ_ONLY` set in
-    `crates/ua-tools/tests/read_only_audit.rs`. `"export"` is not in
+    `crates/ua-tools/tests/it/read_only_audit.rs`. `"export"` is not in
     `WRITE_VERBS` (`read_only_audit.rs:142-192`) and the tool has no `action`
     argument, so no `VERB_EXCEPTIONS` or `ACTION_EXCEPTIONS` entry is needed.
 - **Arguments:**
@@ -320,15 +320,15 @@ In `crates/ua-server/tests/factory_scenario.rs`:
 
 - `crates/ua-tools/src/families/github/authz.rs` (4 per-org event migrations + comment update)
 - `crates/ua-tools/src/families/continuity/workflow.rs` (5 per-org event migrations, dropping `ledger_text` nulling and `review_ready`'s `if org == DEFAULT_ORG` `checks` nulling)
-- `crates/ua-core/tests/org_guard.rs` (move `github/authz.rs` and `continuity/workflow.rs` from `LEGACY_DEFAULT_EVENT_FILES` to `EVENT_ORG_ALLOWED`)
+- `crates/ua-core/tests/it/org_guard.rs` (move `github/authz.rs` and `continuity/workflow.rs` from `LEGACY_DEFAULT_EVENT_FILES` to `EVENT_ORG_ALLOWED`)
 - `crates/ua-store/src/evidence_bundle/export_schema.rs` (4 typed `Export` channel rules, each accepting the ledger-stamped `actor: Actor` field)
 - `crates/ua-store/src/evidence_bundle/export.rs` & `verify.rs` (read-only org-window bundle export helper with `INLINE_BUNDLE_MAX_BYTES = 2 MiB`, `checkpoint_id` class/org + frozen-snapshot handling, `sdk.*` metadata-only `EvidenceRow` + verifier cross-check)
 - `crates/ua-tools/src/families/evidence.rs` (`evidence_bundle_export` `.read_only()` tool gated by `require_org_operator(..., OrgRole::Auditor, &caller.org_id)`)
 - `crates/ua-core/src/profiles.json` (`OPERATOR_ALLOWED_TOOLS` addition; omitted from `DEVELOPER_DENIED_TOOLS`, `REVIEWER_DENIED_TOOLS`, and `PUBLIC_ALLOWED_TOOLS` so `Developer ⊇ Reviewer` holds and authority is enforced by the handler)
-- `crates/ua-tools/tests/read_only_audit.rs` (add `"evidence_bundle_export"` to pinned `READ_ONLY` list; passes write-verb and no-`action` checks with zero exceptions)
+- `crates/ua-tools/tests/it/read_only_audit.rs` (add `"evidence_bundle_export"` to pinned `READ_ONLY` list; passes write-verb and no-`action` checks with zero exceptions)
 - `crates/ua-org/src/authz.rs` (only if any helper signature adjustment is needed; `require_org_operator` + `OrgRole::Auditor` already exist)
 - `crates/ua-server/Cargo.toml` (`ed25519-dalek` dev-dep if not already present), `crates/ua-server/tests/factory_scenario.rs`, `crates/ua-server/tests/fixtures/factory_scenario.txt`
-- New/updated tests & docs: `crates/ua-store/tests/evidence_bundle.rs`, `crates/ua-tools/tests/evidence.rs`, workflow/github-authz tenant tests, `docs/organization.md`, `docs/evidence-export.md`.
+- New/updated tests & docs: `crates/ua-store/tests/it/evidence_bundle.rs`, `crates/ua-tools/tests/it/evidence.rs`, workflow/github-authz tenant tests, `docs/organization.md`, `docs/evidence-export.md`.
 
 ## 7. Red-tier approval checklist (required before code)
 

@@ -325,13 +325,13 @@ credential-transport rules as every other outbound integration in `ua-rust`.
   or `grpc-tonic` features on `opentelemetry-otlp`. This keeps `reqwest`,
   `tonic`, and any other third-party HTTP/gRPC client out of the non-`ua-ingress`
   dependency graph so the two-way egress ratchets in
-  `crates/ua-ingress/tests/ingress_guard.rs` (`ALLOWED_EGRESS_DEPS`,
+  `crates/ua-ingress/tests/it/ingress_guard.rs` (`ALLOWED_EGRESS_DEPS`,
   `ALLOWED_TRANSITIVE_EGRESS`, and source-level client checks) stay green
   without adding exemptions.
 
 ### Crate placement
 
-`crates/ua-ingress/tests/dependencies.rs` enforces that only `ua-tools` and
+`crates/ua-ingress/tests/it/dependencies.rs` enforces that only `ua-tools` and
 `ua-server` may depend on `ua-ingress` (`ua-cli` and `ua-core` cannot). The
 OTLP exporter and `Outbound`-backed `HttpClient` therefore live in `ua-server`
 (for example, `crates/ua-server/src/telemetry.rs`), which:
@@ -352,7 +352,7 @@ Add `pub const OTLP_EXPORTER: Policy` in `crates/ua-ingress/src/policy.rs`,
 placed in `ua_ingress::policy::RELAXED` (never in public `POLICIES`, so
 `Outbound::named` and `policy::lookup` refuse it) and registered with its single
 consumer file in `EXCEPTION_POLICIES` in
-`crates/ua-ingress/tests/ingress_guard.rs`:
+`crates/ua-ingress/tests/it/ingress_guard.rs`:
 
 | Field | Value | Rationale |
 |---|---|---|

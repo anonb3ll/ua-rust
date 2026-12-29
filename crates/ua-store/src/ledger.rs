@@ -378,7 +378,7 @@ fn stamp_actor(actor: Option<&LedgerActor>, input: &mut EventInput) -> UaResult<
     // A writer never supplies `actor` on a hub-written channel, in any form: the
     // ledger stamps the caller's verified principal there, and a pre-existing key
     // of any type would suppress that stamp. The static guard in
-    // `tests/actor_key_guard.rs` catches literal keys; this catches every other
+    // `tests/it/actor_key_guard.rs` catches literal keys; this catches every other
     // shape, including one assembled at runtime. A human-readable label belongs in
     // `actor_label`, which the ledger leaves alone.
     if !client && obj.contains_key(ACTOR_KEY) {

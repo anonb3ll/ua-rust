@@ -4,7 +4,7 @@
 //!
 //! Only non-secret cryptographic caller digests (`owner_key`,
 //! `principal_digest`) are persisted — never cleartext principal labels,
-//! bearer tokens, or raw secrets (`tests/label_key_guard.rs`). Every row is
+//! bearer tokens, or raw secrets (`tests/it/label_key_guard.rs`). Every row is
 //! tenant-scoped via `org_id REFERENCES orgs(id)` and protected by the
 //! generated triggers in [`TENANT_PART`].
 

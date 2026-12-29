@@ -938,7 +938,7 @@ pub fn label_at(
     at: &str,
 ) -> anyhow::Result<LabelAt> {
     // The name is compared here, not in SQL: the label-key ratchet
-    // (`tests/label_key_guard.rs`) counts every bound label predicate, and
+    // (`tests/it/label_key_guard.rs`) counts every bound label predicate, and
     // this reader adds none. `principal_names.label` is `NOCASE`, which
     // folds ASCII only, as `eq_ignore_ascii_case` does.
     let mut stmt = conn.prepare(
