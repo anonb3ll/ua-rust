@@ -674,9 +674,11 @@ impl SpawnedCallScope {
     }
 }
 
-/// Scope `actor` and (only when present) `oauth_ctx` on the heap so adding
-/// OAuth ledger attribution adds zero inline stack frame depth to recursive
-/// `Registry::start_deferred` / `DeferredCall::finish*` / workflow calls.
+/// Scope `actor` and `oauth_ctx` on the heap so ledger attribution adds no
+/// inline stack frame depth to recursive `Registry::start_deferred` /
+/// `DeferredCall::finish*` / workflow calls. A caller without OAuth scopes an
+/// explicit `None`, so a call nested in another caller's OAuth scope never
+/// inherits that grant.
 async fn scope_caller_ledger<F, T>(
     actor: Option<ua_store::ledger::LedgerActor>,
     oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
@@ -686,16 +688,11 @@ where
     F: Future<Output = T>,
 {
     let boxed = Box::pin(fut);
-    match oauth_ctx {
-        Some(ctx) => {
-            Box::pin(ua_store::ledger::scope_grant_attribution(
-                Some(ctx),
-                ua_store::ledger::scope_actor(actor, boxed),
-            ))
-            .await
-        }
-        None => ua_store::ledger::scope_actor(actor, boxed).await,
-    }
+    Box::pin(ua_store::ledger::scope_grant_attribution(
+        oauth_ctx,
+        ua_store::ledger::scope_actor(actor, boxed),
+    ))
+    .await
 }
 
 impl DeferredCall {
@@ -851,7 +848,7 @@ impl DeferredCall {
             }
         };
 
-        let oauth_ctx = approvals::oauth_context_for_caller(&caller).ok().flatten();
+        let oauth_ctx = approvals::oauth_context_for_caller(&caller)?;
         let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
         record_span_outcome(&span, &result);
         result
@@ -1105,7 +1102,10 @@ impl DeferredCall {
             }
         };
 
-        let oauth_ctx = approvals::oauth_context_for_caller(&caller).ok().flatten();
+        let oauth_ctx = match approvals::oauth_context_for_caller(&caller) {
+            Ok(ctx) => ctx,
+            Err(e) => return Some(Err(e)),
+        };
         let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
         match &result {
             Some(res) => record_span_outcome(&span, res),
