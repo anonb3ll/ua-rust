@@ -110,12 +110,12 @@ pub enum EvidenceCmd {
         /// Output directory for the bundle (must not exist or must be empty).
         #[arg(long)]
         out: PathBuf,
-        /// Bundle format (`v3` default; `v4` opt-in for RFC 8785 JCS + offline
-        /// DSSE/in-toto signing).
+        /// Bundle format. Use `--format v5` for recorded policy bindings.
+        /// Both v4 and v5 use RFC 8785 JCS and offline DSSE/in-toto signing.
         #[arg(long, default_value = "v3")]
         format: String,
         /// Opt-in RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
-        /// `ua.evidence.merkle.v1`). Requires `--format v4`.
+        /// `ua.evidence.merkle.v1`). Requires `--format v4` or `--format v5`.
         #[arg(long, default_value_t = false)]
         merkle: bool,
         /// Optional exclusive start global `seq` for incremental `hub` exports.
@@ -148,8 +148,8 @@ pub enum EvidenceCmd {
         checkpoint_file: Option<PathBuf>,
         /// Exported evidence bundle directory to sign offline. Recomputes
         /// `manifest.json`'s digest and verifies every file hash before
-        /// writing `manifest.sig` (or `--out`). Mutually exclusive with
-        /// `--checkpoint-file`.
+        /// writing `attestation.dsse.json` for v4/v5 or `manifest.sig` for
+        /// earlier formats. Mutually exclusive with `--checkpoint-file`.
         #[arg(long, conflicts_with = "checkpoint_file")]
         bundle: Option<PathBuf>,
         /// The JSON reply of `handoff_receipt_grant`. Recomputes the
@@ -161,8 +161,8 @@ pub enum EvidenceCmd {
         /// display its head and verify continuity before signing the new one.
         #[arg(long)]
         prev_checkpoint: Option<PathBuf>,
-        /// Write the signature hex to this file (for `--checkpoint-file`,
-        /// defaults to stdout; for `--bundle`, defaults to `<bundle>/manifest.sig`).
+        /// Override the output path. Checkpoint signatures default to stdout.
+        /// Bundle signatures or DSSE envelopes default to the bundle directory.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -218,11 +218,11 @@ pub enum EvidenceCmd {
         /// `--anchor-key`, which pins the checkpoint signing key.
         #[arg(long = "git-anchor-key")]
         git_anchor_keys: Vec<String>,
-        /// For `--bundle` (`v4` Merkle bundles): verifier-pinned prior RFC 6962
+        /// For `--bundle` (v4/v5 Merkle bundles): verifier-pinned prior RFC 6962
         /// Merkle tree size. Requires `--pinned-merkle-root`.
         #[arg(long, requires = "pinned_merkle_root")]
         pinned_merkle_size: Option<u64>,
-        /// For `--bundle` (`v4` Merkle bundles): verifier-pinned prior RFC 6962
+        /// For `--bundle` (v4/v5 Merkle bundles): verifier-pinned prior RFC 6962
         /// Merkle root hash (64 lowercase hex). Requires `--pinned-merkle-size`.
         #[arg(long, requires = "pinned_merkle_size")]
         pinned_merkle_root: Option<String>,
@@ -1095,7 +1095,7 @@ pub fn run_key_export_pem(
 /// database. Recomputes `manifest.json`'s digest, refuses symlinks/path
 /// traversal/oversized files, verifies every hashed file listed in
 /// `manifest.files`, displays summary fields on stderr, and writes
-/// `manifest.sig` (for `v1`–`v3`) or `attestation.dsse.json` (for `v4`), or
+/// `manifest.sig` (for `v1`–`v3`) or `attestation.dsse.json` (for v4/v5), or
 /// `--out`.
 pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -> anyhow::Result<()> {
     let root_meta = std::fs::symlink_metadata(bundle_dir)
