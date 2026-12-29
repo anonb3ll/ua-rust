@@ -221,6 +221,14 @@ fn paced_schedule_window_and_completion_bucketing() {
         .filter(|&t| in_measure_window(t, measure_from, measure_until))
         .count();
     assert_eq!(measured_ticks, 20);
+    assert!(parse_run(s(&["--rate-per-org", "1e20"])).is_err());
+    for offset in [0, 50, 450, 5001, 15000] {
+        let first = origin + Duration::from_millis(offset);
+        let ticks = scheduled_ticks_until(first, interval, measure_until)
+            .filter(|t| *t >= measure_from)
+            .count() as u64;
+        assert_eq!(bench_mixed::planned_offers(first, interval, measure_from, measure_until), ticks);
+    }
 
     // Scheduled latency includes queue wait; completion_bucket buckets by completion time.
     let scheduled = measure_from;
@@ -563,6 +571,7 @@ fn achieved_calls_per_s_counts_only_in_window_completions_at_all_levels() {
         assert_eq!(section["offered_calls_per_s"], 1.0, "{label} offered_calls_per_s");
         assert_eq!(section["calls"], 10, "{label} calls must include drain completions");
         assert_eq!(section["completed_in_window"], 5, "{label} completed_in_window");
+        assert_eq!(section["useful_in_window"], 5, "{label} drain must not improve useful rate");
         assert_eq!(
             section["calls_per_s"], 0.5,
             "{label} calls_per_s must report half the offered rate when half finish in drain"
@@ -640,6 +649,14 @@ async fn paced_multi_org_and_s3_burst_run_end_to_end_in_process() {
     assert!(phase["roles"]["victim"]["offered_calls"].as_u64().unwrap_or(0) > 0);
     assert!(phase["roles"]["burster"]["calls"].as_u64().unwrap_or(0) > 0);
     assert_eq!(phase["by_org"].as_object().unwrap().len(), 3);
+    for row in phase["by_org"].as_object().unwrap().values() {
+        assert_eq!(
+            row["offered_calls"].as_u64().unwrap(),
+            row["calls"].as_u64().unwrap() + row["dropped_schedule_ticks"].as_u64().unwrap()
+        );
+        assert_eq!(row["capacity_refused"], 0);
+        assert_eq!(row["denied"], row["expected_denials"]);
+    }
     assert_eq!(phase["sse"]["open_errors"].as_array().unwrap().len(), 0);
     assert_eq!(phase["sse"]["disconnects"], 0);
 
@@ -847,4 +864,154 @@ async fn early_server_sse_close_increments_disconnects() {
     assert!(rec.open_error.is_none());
     assert_eq!(rec.events, 1);
     assert_eq!(rec.disconnects, 1, "early server EOF must count as a disconnect");
+}
+
+#[test]
+fn fast_refusals_preserve_response_counts_without_fulfilling_work() {
+    use axum::http::StatusCode;
+    use bench_mixed::{classify_http_response, registry_outcome};
+    let refused =
+        classify_http_response(StatusCode::TOO_MANY_REQUESTS, br#"{"error":"organization_limited"}"#);
+    assert_eq!(refused, Outcome::Capacity("organization_limited".into()));
+    assert_eq!(registry_outcome(&Err(ua_core::UaError::denied("organization_limited", "full"))), refused);
+    assert!(matches!(classify_http_response(StatusCode::BAD_GATEWAY, b""), Outcome::Error(_)));
+    let mut rec = Recorder::default();
+    for (org, outcome) in [("peer", Outcome::Ok), ("starved", refused)] {
+        rec.add_offered(org, 100, 0);
+        for _ in 0..95 {
+            rec.record_full(
+                org,
+                Op::HttpApiBoard,
+                Duration::from_millis(2),
+                Duration::ZERO,
+                Some(0),
+                outcome.clone(),
+            );
+        }
+        for _ in 0..5 {
+            rec.record_full(
+                org,
+                Op::RegTaskAddRestricted,
+                Duration::ZERO,
+                Duration::ZERO,
+                Some(0),
+                Outcome::Denied("policy_deny".into()),
+            );
+        }
+        let row = summarize_org_group(&[org.into()], &rec.by_org, &[], 10.0, Some(OrgRole::Victim));
+        let useful = if org == "peer" { 95 } else { 0 };
+        assert_eq!(row["calls_per_s"], 10.0);
+        assert_eq!(row["useful_in_window"], useful);
+        assert_eq!(row["fulfilled_in_window"], useful + 5);
+        assert_eq!(row["outcomes_by_op"]["http.api.board"]["fulfilled_in_window"], useful);
+        assert_eq!(row["capacity_refused"], 95 - useful);
+        assert_eq!(row["outcomes_by_op"]["http.api.board"]["capacity_refused"], 95 - useful);
+        assert_eq!(row["expected_denials"], 5);
+        assert_eq!(row["errors"], 0);
+    }
+    let role = summarize_org_group(
+        &["peer".into(), "starved".into()],
+        &rec.by_org,
+        &[],
+        10.0,
+        Some(OrgRole::Victim),
+    );
+    assert_eq!(role["offered_calls"], 200);
+    assert_eq!(role["useful_per_s"], 9.5);
+    assert_eq!(role["capacity_refused"], 95);
+    assert_eq!(role["fulfilled_in_window"], 105);
+}
+
+#[test]
+fn writes_require_success_in_the_bucket_and_stream_refusals_stay_visible() {
+    let mut rec = Recorder::default();
+    rec.add_offered("busy", 8, 1);
+    for (idx, op, outcome) in [
+        (Some(0), Op::RegTaskAdd, Outcome::Ok),
+        (Some(0), Op::HttpTaskCreate, Outcome::Ok),
+        (Some(1), Op::RegMemorySave, Outcome::Capacity("writes".into())),
+        (Some(1), Op::HttpTaskCreate, Outcome::Error("transport".into())),
+        (Some(1), Op::RegTaskAddRestricted, Outcome::Ok),
+        (Some(1), Op::RegMemorySaveRestricted, Outcome::Denied("policy_unavailable".into())),
+        (None, Op::RegTaskAdd, Outcome::Ok),
+    ] {
+        let mut worker = Recorder::default();
+        worker.record_full("busy", op, Duration::ZERO, Duration::ZERO, idx, outcome);
+        rec.merge(worker);
+    }
+    let streams = [None, Some("429"), Some("403"), Some("transport")]
+        .map(|err| StreamRec { open_error: err.map(str::to_owned), ..Default::default() });
+    let row = summarize_org_group(
+        &["busy".into()],
+        &rec.by_org,
+        &streams.iter().collect::<Vec<_>>(),
+        60.0,
+        Some(OrgRole::Burster),
+    );
+    assert_eq!(row["writes_in_window_by_bucket"], json!({"0":2}));
+    assert_eq!(row["offered_calls"], 8);
+    assert_eq!(row["dropped_schedule_ticks"], 1);
+    assert_eq!(row["calls"], 7);
+    assert_eq!(row["completed_in_window"], 6);
+    assert_eq!(row["useful_in_window"], 2);
+    assert_eq!(row["fulfilled_in_window"], 2);
+    assert_eq!(row["unexpected_successes"], 1);
+    assert_eq!(row["expected_denials"], 0);
+    assert_eq!(row["errors"], 1);
+    for key in ["opened", "capacity_refused", "denied", "failed"] {
+        assert_eq!(row["sse"][key], 1);
+    }
+}
+
+#[tokio::test]
+async fn capacity_on_board_and_stream_setup_is_counted_once_without_retry() {
+    use axum::http::{StatusCode, header::RETRY_AFTER};
+    use bench_mixed::{OpCtx, Rng, registry_outcome, run_op, subscriber_local};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Synthetic transport contract. The registry currently supports a structured
+    // denial, so exercise that path too without enabling an admission controller.
+    let refusal = Outcome::Capacity("organization_limited".into());
+    let details = json!({"resource":"requests", "retry_after_seconds":2});
+    let error = ua_core::UaError::denied_with_details("organization_limited", "busy", details);
+    assert_eq!(registry_outcome(&Err(error)), refusal);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let app = Router::new().fallback(move || async move {
+        seen.fetch_add(1, Ordering::Relaxed);
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, "2")],
+            axum::Json(json!({"error":"organization_limited","resource":"requests","retry_after_seconds":2})),
+        )
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let local = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ctx = OpCtx::External { client: client.clone(), base_url: base_url.clone() };
+    let who = build_identities(2).remove(0);
+    let result = run_op(&ctx, &who, Op::HttpApiBoard, 0, 0, &mut Rng::new(1)).await;
+    let now = Instant::now();
+    let external = subscriber_external(
+        client,
+        base_url,
+        who.clone(),
+        now,
+        now + Duration::from_secs(2),
+        CancellationToken::new(),
+    )
+    .await;
+    let internal = subscriber_local(local, who, 0, 1, CancellationToken::new()).await;
+    server.abort();
+    assert_eq!(result, refusal);
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+    let group =
+        summarize_org_group(&[DEFAULT_ORG.into()], &BTreeMap::new(), &[&internal, &external], 1.0, None);
+    assert_eq!(group["sse"]["capacity_refused"], 2);
+    assert_eq!(group["sse"]["opened"], 0);
+    assert_eq!(group["sse"]["failed"], 0);
+    assert_eq!(group["calls"], 0);
 }
