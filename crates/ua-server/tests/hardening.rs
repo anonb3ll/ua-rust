@@ -98,6 +98,7 @@ async fn streams_share_mailbox_visibility_for_replayed_and_live_messages() {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let send = async |recipient: &str| {
             hub.state
@@ -143,6 +144,7 @@ async fn streams_hide_committed_handoff_rows_from_outsiders() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let call = async |who: &Caller, tool: &str, args: Value| -> Value {
         hub.state.registry.call(&hub.state.hub, who, tool, args).await.unwrap()
@@ -670,6 +672,7 @@ async fn approval_detail_agrees_with_the_resolve_check() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let id =
         match hub.state.registry.call(&hub.state.hub, &builder, "task_add", json!({ "title": "x" })).await {
@@ -1016,6 +1019,7 @@ async fn the_github_webhook_authenticates_by_signature_and_refuses_replays() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     reg.call(
         &hub.state.hub,

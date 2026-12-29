@@ -12039,6 +12039,7 @@ async fn stamped_actors_export_in_clear_and_verify() {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(id.into()),
+        oauth: None,
     };
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
@@ -12932,6 +12933,7 @@ async fn mixed_history_bundle_exports_and_verifies_legacy_string_and_stamped_act
         org_id: "default".into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(agent_id.into()),
+        oauth: None,
     };
     let actor = LedgerActor::of(&bound_caller);
     assert!(actor.is_some());

@@ -27,6 +27,7 @@ fn caller(label: &str, kind: ActorKind) -> Caller {
         transport: Transport::Mcp,
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

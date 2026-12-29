@@ -97,6 +97,7 @@ fn caller(org: &str, label: &str, principal: Option<&str>) -> Caller {
         org_id: org.into(),
         principal_kind: principal.map(|_| PrincipalKind::Agent),
         principal_id: principal.map(str::to_string),
+        oauth: None,
     }
 }
 

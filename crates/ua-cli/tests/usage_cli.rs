@@ -115,6 +115,7 @@ async fn ua_usage_hook_posts_harness_reported_usage_without_double_counting_stop
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let task_id = state
         .registry
@@ -372,6 +373,7 @@ async fn ua_usage_hook_retries_network_errors_and_settles_non_retryable_refusals
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let rollup =
         state.registry.call(&hub, &op, "cost_rollup", json!({ "group_by": "session" })).await.unwrap();

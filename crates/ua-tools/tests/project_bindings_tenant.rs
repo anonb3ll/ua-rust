@@ -47,6 +47,7 @@ fn agent(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -61,6 +62,7 @@ fn human(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -845,6 +847,7 @@ async fn org_b_active_owner_binds_unbinds_and_authorizes_without_cross_org_leak(
         org_id: org.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(uid.into()),
+        oauth: None,
     };
     let b_owner = person_in(ORG_B, "kestrel-b-owner", &owner_uid);
     let b_admin = person_in(ORG_B, "kestrel-b-admin", &admin_uid);
@@ -1043,6 +1046,7 @@ async fn org_owner_dispatch_operator_in_tx_recheck_refuses_demoted_and_suspended
         org_id: ORG_B.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(uid.into()),
+        oauth: None,
     };
     let b_owner = person_in("kestrel-b-owner", &owner_uid);
     let b_admin = person_in("kestrel-b-admin", &admin_uid);
@@ -1056,6 +1060,7 @@ async fn org_owner_dispatch_operator_in_tx_recheck_refuses_demoted_and_suspended
         org_id: ORG_B.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let task1 = reg

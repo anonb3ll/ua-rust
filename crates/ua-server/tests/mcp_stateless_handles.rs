@@ -509,6 +509,7 @@ async fn tool_opt_in_via_profile_activate_and_unverified_or_uas_refused() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     builtin_registry()
         .call(&hub, &human, "approval_resolve", json!({ "id": v["approval_id"], "decision": "approve" }))
@@ -650,6 +651,7 @@ async fn hdl_reusable_approval_pass_works_and_revokes_immediately_on_session_end
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let resolved = builtin_registry()
         .call(
@@ -737,6 +739,7 @@ async fn hdl_reusable_approval_pass_works_and_revokes_immediately_on_session_end
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(ua_core::PrincipalKind::Agent),
         principal_id: Some(agent_id),
+        oauth: None,
     };
     let err = ua_tools::approvals::with_verified_session_anchor(
         Some(anchor.clone()),

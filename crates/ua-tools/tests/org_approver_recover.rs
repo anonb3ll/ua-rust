@@ -35,6 +35,7 @@ fn hub_owner(hub: &Hub) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(uid),
+        oauth: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn person_caller(hub: &Hub, org_id: &str, label: &str, user_id: &str) -> Caller 
         org_id: org_id.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user_id.into()),
+        oauth: None,
     }
 }
 
@@ -382,6 +384,7 @@ async fn org_approver_recover_enforces_authority_narrowing_and_lockout_only() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let ho_in_b = Caller { org_id: "org-locked".into(), ..ho.clone() };
     let recover_args =

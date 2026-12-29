@@ -31,6 +31,7 @@ fn person(org: &str, label: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(PERSON.into()),
+        oauth: None,
     }
 }
 

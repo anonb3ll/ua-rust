@@ -168,6 +168,7 @@ async fn ui_activity_prefixes_foreign_org_originator_only() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let b_caller = Caller { org_id: ORG_B.into(), ..a_caller.clone() };
     h.state.registry.call(&h.state.hub, &a_caller, "agent_heartbeat", json!({})).await.unwrap();

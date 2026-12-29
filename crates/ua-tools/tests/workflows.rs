@@ -84,6 +84,7 @@ fn agent(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1133,6 +1134,7 @@ async fn langgraph_authority_binds_principal_id_on_start_and_resume_refuses_unve
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let e_anon_start = h.err(&anon, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
     assert_eq!(e_anon_start.reason_code(), Some("identity_required"), "{e_anon_start:?}");

@@ -25,6 +25,7 @@ fn caller(label: &str, kind: ActorKind) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -141,6 +142,7 @@ impl H {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         grant::scope(Some(Arc::new(v.grant.clone())), self.reg.call(&self.hub, &c, tool, args)).await
     }

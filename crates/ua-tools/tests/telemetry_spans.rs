@@ -117,6 +117,7 @@ fn agent_caller(label: &str, id: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(id.into()),
+        oauth: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn human_caller(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some("usr_TEST_HUMAN_ID".into()),
+        oauth: None,
     }
 }
 
@@ -261,6 +263,7 @@ async fn human_caller_label_is_omitted_from_genai_agent_name() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: Some("orphan_ID_MUST_NOT_EMIT".into()),
+        oauth: None,
     };
     reg.call(&hub, &no_kind, "ping_tool", json!({})).await.unwrap();
 
@@ -286,6 +289,7 @@ async fn human_caller_label_is_omitted_from_genai_agent_name() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::System),
         principal_id: Some("sys_01VERIFIED_SYSTEM".into()),
+        oauth: None,
     };
     reg.call(&hub, &sys, "ping_tool", json!({})).await.unwrap();
 
@@ -357,6 +361,7 @@ async fn approval_pending_denied_and_pass_record_approval_ids_and_bounded_error_
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     reg.call(&hub, &bare_agent, "agent_heartbeat", json!({})).await.unwrap();
     let agent_id: String = hub
