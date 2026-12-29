@@ -28,7 +28,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::work::MissingPage;
+use super::MissingPage;
 use super::{Outcome, PageCtx, Ui, clip, int, list, non_empty, outcome, pretty, redirect, render, text};
 
 const MAX_ENTITY_EPISODE_LOOKUPS: usize = 32;

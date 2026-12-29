@@ -110,9 +110,6 @@ export function WorkPage({ search, onSearch }: Props) {
           >
             Board
           </button>
-          <a className="btn no-underline" href="/ui/work">
-            Classic view
-          </a>
         </div>
       </div>
 

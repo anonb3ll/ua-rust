@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::UaError;
 
-use super::work::MissingPage;
+use super::MissingPage;
 use super::{PageCtx, Ui, int, list, non_empty, render, text};
 
 /// Runs one list page reads (the tool's page size, 1-500).

@@ -4,10 +4,10 @@
 //! its SSE extension, and the static files are embedded with memory-serve.
 //! Every read and write goes through [`ua_tools::Registry::call`] with the
 //! request's caller (transport `ui`), so profiles, policy, the approval gate
-//! and the ledger apply exactly as they do for MCP. Two reads have no tool
-//! yet and use a read-only query: one task row (task detail) and the ledger's
-//! highest sequence number (activity backfill); both check the caller's
-//! profile allows the matching list tool first.
+//! and the ledger apply exactly as they do for MCP. One read has no tool yet
+//! and uses a read-only query: the ledger's highest sequence number (activity
+//! backfill), which checks that the caller's profile allows `event_log_query`
+//! first.
 //!
 //! State-changing requests need the CSRF token ([`csrf`]). Actions answer
 //! with `303 See Other` back to the page plus a fixed flash code; a refused
@@ -23,10 +23,11 @@ mod kg;
 mod memory;
 mod runs;
 mod spa;
-mod work;
 
 use std::collections::HashMap;
 
+use askama::Template;
+use askama_web::WebTemplate;
 use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query};
 use axum::http::request::Parts;
@@ -51,14 +52,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/app/{*path}", get(spa::page))
         .route("/ui/inbox", get(redirect_inbox))
         .route("/ui/approvals/{id}", get(redirect_approval_detail))
-        .route("/ui/work", get(work::board))
-        .route("/ui/tasks", post(work::create))
-        .route("/ui/tasks/{id}", get(work::detail))
-        .route("/ui/tasks/{id}/update", post(work::update))
-        .route("/ui/tasks/{id}/note", post(work::note))
-        .route("/ui/tasks/{id}/comments", post(work::comment))
-        .route("/ui/tasks/{id}/dependencies", post(work::dependency_add))
-        .route("/ui/tasks/{id}/dependencies/{dep}/remove", post(work::dependency_remove))
+        .route("/ui/work", get(redirect_work))
+        .route("/ui/tasks/{id}", get(redirect_task_detail))
         .route("/ui/plans", get(coord::plans))
         .route("/ui/plans/{id}", get(coord::plan))
         .route("/ui/delegations/{id}", get(coord::delegation))
@@ -96,6 +91,37 @@ async fn redirect_approval_detail(Path(id): Path<i64>, uri: Uri) -> Response {
         _ => format!("/ui/app/approvals/{id}"),
     };
     (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+async fn redirect_work(uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/work?{q}"),
+        _ => "/ui/app/work".to_string(),
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+async fn redirect_task_detail(Path(id): Path<i64>, uri: Uri) -> Response {
+    let extra: Vec<&str> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("task=") && *part != "task")
+        .collect();
+    let loc = if extra.is_empty() {
+        format!("/ui/app/work?task={id}")
+    } else {
+        format!("/ui/app/work?task={id}&{}", extra.join("&"))
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "ui/missing.html")]
+pub struct MissingPage {
+    pub page: PageCtx,
+    pub what: String,
+    pub back: &'static str,
 }
 
 /// What the shared layout needs on every page.
