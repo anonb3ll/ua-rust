@@ -685,7 +685,7 @@ impl McpTaskBridge {
                         provenance_bg,
                         ua_tools::approvals::with_verified_session_anchor(
                             anchor_bg,
-                            grant::scope(grant_bg, deferred.finish()),
+                            grant::scope(grant_bg, Box::pin(deferred.finish())),
                         ),
                     )
                     .await;
@@ -759,7 +759,10 @@ impl McpTaskBridge {
                                 provenance_bg,
                                 ua_tools::approvals::with_verified_session_anchor(
                                     anchor_bg,
-                                    grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                                    grant::scope(
+                                        grant_bg,
+                                        Box::pin(deferred.finish_cancellable(cancel_token)),
+                                    ),
                                 ),
                             ),
                         )
@@ -804,7 +807,7 @@ impl McpTaskBridge {
                         provenance_bg,
                         ua_tools::approvals::with_verified_session_anchor(
                             anchor_bg,
-                            grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                            grant::scope(grant_bg, Box::pin(deferred.finish_cancellable(cancel_token))),
                         ),
                     )
                     .await;
@@ -1067,7 +1070,7 @@ impl McpTaskBridge {
                                                 session_anchor,
                                                 grant::scope(
                                                     grant,
-                                                    deferred.finish_cancellable(cancel_token),
+                                                    Box::pin(deferred.finish_cancellable(cancel_token)),
                                                 ),
                                             ),
                                         ),
@@ -1335,20 +1338,23 @@ impl McpTaskBridge {
                 let rid_wf = row.backing_id.clone();
                 let actor_label = caller.label.clone();
                 let now_owned = self.hub.cfg().clock.now();
-                let outcome = ua_store::ledger::scope_actor(
-                    ua_store::ledger::LedgerActor::of(&caller),
-                    self.hub.db().write_async(move |tx| {
-                        mcp_tasks::cancel_workflow_task_with_event(
-                            tx,
-                            &org_wf,
-                            &tid_wf,
-                            rid_wf.as_deref(),
-                            Some("task cancelled"),
-                            &now_owned,
-                            &actor_label,
-                            operator_override,
-                        )
-                    }),
+                let outcome = ua_store::ledger::scope_grant_attribution(
+                    crate::auth::oauth_context_for(identity),
+                    ua_store::ledger::scope_actor(
+                        ua_store::ledger::LedgerActor::of(&caller),
+                        self.hub.db().write_async(move |tx| {
+                            mcp_tasks::cancel_workflow_task_with_event(
+                                tx,
+                                &org_wf,
+                                &tid_wf,
+                                rid_wf.as_deref(),
+                                Some("task cancelled"),
+                                &now_owned,
+                                &actor_label,
+                                operator_override,
+                            )
+                        }),
+                    ),
                 )
                 .await
                 .map_err(|e| ErrorData::internal_error(format!("workflow cancellation failed: {e}"), None))?;
@@ -1378,20 +1384,23 @@ impl McpTaskBridge {
         let tid_owned = row.task_id.clone();
         let actor_label = caller.label.clone();
         let now_owned = self.hub.cfg().clock.now();
-        let transitioned = ua_store::ledger::scope_actor(
-            ua_store::ledger::LedgerActor::of(&caller),
-            self.hub.db().write_async(move |tx| {
-                mcp_tasks::transition_cancelled_with_event(
-                    tx,
-                    &org_owned,
-                    &tid_owned,
-                    Some(cancel_status_message),
-                    &now_owned,
-                    &actor_label,
-                    operator_override,
-                    record_event_if_already_cancelled,
-                )
-            }),
+        let transitioned = ua_store::ledger::scope_grant_attribution(
+            crate::auth::oauth_context_for(identity),
+            ua_store::ledger::scope_actor(
+                ua_store::ledger::LedgerActor::of(&caller),
+                self.hub.db().write_async(move |tx| {
+                    mcp_tasks::transition_cancelled_with_event(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        Some(cancel_status_message),
+                        &now_owned,
+                        &actor_label,
+                        operator_override,
+                        record_event_if_already_cancelled,
+                    )
+                }),
+            ),
         )
         .await
         .map_err(|e| ErrorData::internal_error(format!("task cancel failed: {e}"), None))?;
@@ -2653,6 +2662,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let now = "2026-12-27T10:00:00+00:00";
@@ -2801,6 +2811,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let now = "2026-12-27T10:00:00+00:00";
@@ -2903,6 +2914,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let now = "2026-12-27T10:00:00+00:00";
@@ -3324,6 +3336,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: Some(PrincipalKind::Agent),
             principal_id: Some("ag-target".into()),
+            oauth: None,
         };
 
         let outcome = bridge

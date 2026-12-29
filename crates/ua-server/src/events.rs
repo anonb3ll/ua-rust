@@ -1144,6 +1144,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let c = scoped(&state, "agent.", local_auth(), &viewer, 0);
         append(&state, "agent.message.sent");
@@ -1229,6 +1230,7 @@ mod tests {
             org_id: "org-b".into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let scope = EventScope::default();
         assert_eq!(admit(&state, &org_caller, &scope), Ok(Admission::Allowed));
@@ -1311,6 +1313,7 @@ mod tests {
             org_id: "org-a".into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let org_b_op = Caller { label: "ops-b".into(), org_id: "org-b".into(), ..org_a_op.clone() };
         let hub_admin = Caller::local("local", Transport::Http);
@@ -1420,6 +1423,7 @@ mod tests {
             org_id: "org-a".into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let org_b_op = Caller { label: "ops-b".into(), org_id: "org-b".into(), ..org_a_op.clone() };
 

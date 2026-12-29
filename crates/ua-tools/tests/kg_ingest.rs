@@ -83,6 +83,7 @@ fn human() -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some("u-operator".into()),
+        oauth: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn agent(label: &str, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

@@ -29,6 +29,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -409,6 +410,7 @@ async fn non_default_org_owner_and_admin_manage_their_own_registry_without_touch
         org_id: "org-b".into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(uid.into()),
+        oauth: None,
     };
     let b_owner = b_person("b-owner", b_owner_id);
     let b_admin = b_person("b-admin", b_admin_id);

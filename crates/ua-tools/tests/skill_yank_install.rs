@@ -140,6 +140,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1399,6 +1400,7 @@ async fn publish_staging_requires_fs_read_profile_and_workspace_reads_use_openat
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let e_op = h
         .reg_call(

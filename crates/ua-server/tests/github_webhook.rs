@@ -374,6 +374,7 @@ async fn row_16_org_b_owner_sets_webhook_secret_and_a_signed_delivery_is_401() {
         org_id: "org-b".into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user_id.into()),
+        oauth: None,
     };
 
     // A non-admin member of B is still refused `operator_only`.

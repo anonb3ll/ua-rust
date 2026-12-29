@@ -34,6 +34,7 @@ fn caller(label: &str, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn human() -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -543,6 +545,7 @@ async fn peer_cannot_steer_note_into_task_pack_via_task_evidence_ref() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let t = h.task(&owner, "Falconfake release").await;
@@ -1283,6 +1286,7 @@ async fn workbench_hides_a_pair_with_a_hidden_side_and_refuses_a_non_owner() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(op_id),
+        oauth: None,
     };
     let added = h.ok(&op, "org_member_add", json!({ "name": "member-pack", "role": "member" })).await;
     let member_id = added["user_id"].as_str().unwrap().to_string();

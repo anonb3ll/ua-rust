@@ -42,6 +42,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Calle
         org_id: org_id.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1089,6 +1090,7 @@ async fn non_default_org_graph_writes_and_retractions_admit_verified_user_member
         org_id: org.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(uid.into()),
+        oauth: None,
     };
     let b_owner = person_in("org-b", "kestrel-owner-b", &owner_uid);
     let b_admin = person_in("org-b", "kestrel-admin-b", &admin_uid);

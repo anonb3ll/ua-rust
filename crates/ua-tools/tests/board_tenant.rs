@@ -48,6 +48,7 @@ fn agent(label: &str, org: &str, id: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(id.into()),
+        oauth: None,
     }
 }
 

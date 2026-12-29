@@ -959,6 +959,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let err = reg
             .call(
@@ -1245,6 +1246,7 @@ mod tests {
             org_id: ORG_B.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let approve_in_org = |hub: &Hub, id: i64| {
             let now = ua_core::time::now();

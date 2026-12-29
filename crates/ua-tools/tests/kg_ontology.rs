@@ -24,6 +24,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Calle
         org_id: org_id.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -672,6 +673,7 @@ fn person_in(org: &str, label: &str, user_id: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(user_id.into()),
+        oauth: None,
     }
 }
 

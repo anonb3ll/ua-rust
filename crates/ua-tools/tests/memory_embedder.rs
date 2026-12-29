@@ -38,6 +38,7 @@ fn agent(label: &str, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn human(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -2092,6 +2094,7 @@ async fn org_settings_update_toggles_remote_embedder_on_and_back_off() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let op = human("operator");
     let approver = human("lead");

@@ -252,6 +252,7 @@ fn lead_caller(org_id: &str) -> Caller {
         org_id: org_id.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

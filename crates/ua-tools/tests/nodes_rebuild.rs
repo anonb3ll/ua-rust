@@ -487,6 +487,7 @@ async fn two_organizations_register_the_same_node_name_and_each_keeps_one_spelli
             org_id: org.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         reg.call(&h.hub, &who, "node_register", json!({ "node": node, "facts": { "os": os } })).await
     };

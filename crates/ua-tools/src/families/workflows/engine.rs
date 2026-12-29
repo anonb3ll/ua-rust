@@ -2894,6 +2894,7 @@ steps:
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let count =
             |sql: &'static str| hub.db().read(move |c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?));
@@ -3147,6 +3148,7 @@ steps:
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let op = Caller {
             label: "owner".into(),
@@ -3158,6 +3160,7 @@ steps:
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         // 1. Per-iteration approval binding: identical substituted args on iter 0 and iter 1
@@ -3288,6 +3291,7 @@ steps:
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let cancel = tokio_util::sync::CancellationToken::new();
