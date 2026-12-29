@@ -186,6 +186,26 @@ CREATE TABLE IF NOT EXISTS code_view_unparsed (
 pub const UNPARSED_TENANT_PART: crate::Procedure =
     crate::org::tenant_part("organization.v1.tools.code_v5", &["code_view_unparsed"]);
 
+/// `code.v7.partial`: whether a blob leaves out parts of its file that have a
+/// syntax error. Kept on the blob, so every view that shares it knows.
+pub const PARTIAL_SCHEMA: crate::Procedure =
+    crate::Procedure { name: "code.v7.partial", version: 1, standalone: false, run: partial, args: &[] };
+
+const PARTIAL_COLUMN: &str = "ALTER TABLE code_blobs ADD COLUMN partial INTEGER NOT NULL DEFAULT 0";
+
+fn partial(conn: &Connection, _args: &'static [&'static str]) -> anyhow::Result<String> {
+    // Adding a column is not idempotent, and a crashed start runs this again.
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('code_blobs') WHERE name = 'partial'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_column == 0 {
+        conn.execute_batch(PARTIAL_COLUMN)?;
+    }
+    Ok(format!("{PARTIAL_COLUMN};\n"))
+}
+
 /// Reason code of a [`refresh`] that lost a race: the view or a blob it was
 /// computed from changed. Nothing was written; scan again.
 pub const REASON_VIEW_MOVED: &str = "code_view_moved";
@@ -298,6 +318,8 @@ pub struct ParsedBlob {
     pub calls_truncated: bool,
     pub contracts: Vec<ContractRow>,
     pub contracts_truncated: bool,
+    /// Parts with a syntax error were left out.
+    pub partial: bool,
 }
 
 /// The files `view` maps under `prefix`, with the extractor version of each.
@@ -332,6 +354,8 @@ pub struct FileStat {
     pub ctime_ns: i64,
     pub content_sha256: String,
     pub extractor_version: i64,
+    /// The rows leave out parts of the file with a syntax error.
+    pub partial: bool,
 }
 
 /// The files of `view` under `prefix` whose contents could not be parsed, with
@@ -344,7 +368,7 @@ pub fn unparsed_files(
 ) -> UaResult<HashMap<String, FileStat>> {
     stats(
         conn,
-        "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, f.content_sha256, f.extractor_version \
+        "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, f.content_sha256, f.extractor_version, 0 \
          FROM code_view_unparsed f",
         (org_id, view, prefix),
     )
@@ -359,7 +383,8 @@ pub fn file_stats(
 ) -> UaResult<HashMap<String, FileStat>> {
     stats(
         conn,
-        "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, b.content_sha256, b.extractor_version \
+        "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, b.content_sha256, b.extractor_version, \
+                b.partial \
          FROM code_view_files f JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id",
         (org_id, view, prefix),
     )
@@ -379,6 +404,7 @@ fn stats(
             ctime_ns: r.get(3)?,
             content_sha256: r.get(4)?,
             extractor_version: r.get(5)?,
+            partial: r.get(6)?,
         };
         Ok((r.get(0)?, stat))
     })?;
@@ -534,13 +560,14 @@ fn store_blob(tx: &WriteTx<'_>, org_id: &str, version: i64, b: &ParsedBlob, agai
         .prepare_cached(
             "INSERT INTO code_blobs (org_id, repo, repo_path, language, content_sha256, extractor_version,
              symbols_count, refs_count, calls_count, refs_truncated, calls_truncated,
-             contracts_truncated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             contracts_truncated, partial)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(org_id, repo, repo_path, language, content_sha256, extractor_version) DO UPDATE SET
                  symbols_count = excluded.symbols_count, refs_count = excluded.refs_count,
                  calls_count = excluded.calls_count, refs_truncated = excluded.refs_truncated,
                  calls_truncated = excluded.calls_truncated,
-                 contracts_truncated = excluded.contracts_truncated
+                 contracts_truncated = excluded.contracts_truncated,
+                 partial = excluded.partial
              RETURNING id",
         )?
         .query_row(
@@ -557,6 +584,7 @@ fn store_blob(tx: &WriteTx<'_>, org_id: &str, version: i64, b: &ParsedBlob, agai
                 b.refs_truncated,
                 b.calls_truncated,
                 b.contracts_truncated,
+                b.partial,
             ],
             |r| r.get(0),
         )?;

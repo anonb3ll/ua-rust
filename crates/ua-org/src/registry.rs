@@ -673,9 +673,9 @@ pub fn active_decider_holders(c: &Connection, org: &str) -> UaResult<Vec<(OrgRol
 }
 
 /// Whether at least one active holder in `holders` holds a role in `roles`
-/// whose resolved profile (explicit valid membership profile if set, else the
-/// role ladder under `allowed`) allows `approval_resolve` under `(org_defs,
-/// corrupt)` (tasks `#3456`, `#3458`).
+/// whose resolved profile or live narrow approval capability (`#3457`) allows
+/// `approval_resolve` under `(allowed, org_defs, corrupt)` (tasks `#3456`,
+/// `#3457`, `#3458`).
 pub fn has_decider_with_defs(
     catalog: &ua_core::ProfileCatalog,
     org: &str,
@@ -690,21 +690,18 @@ pub fn has_decider_with_defs(
         if !roles.iter().any(|r| r == role.as_str()) {
             return false;
         }
-        let profile = match explicit_profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => match Profile::parse_org_assignable_id(raw) {
-                Ok(explicit)
-                    if explicit.org_assignable()
-                        && allowed.iter().any(|a| {
-                            Profile::parse_org_assignable_id(a.trim()).is_ok_and(|a| a == explicit)
-                        }) =>
-                {
-                    explicit
-                }
-                _ => crate::people::role_profile(*role, allowed),
-            },
-            None => crate::people::role_profile(*role, allowed),
-        };
-        overlaid.resolve_for_org(org, &profile).is_some_and(|p| p.allows_tool("approval_resolve"))
+        let access = crate::people::person_access_from_membership(
+            *role,
+            explicit_profile.as_deref(),
+            org,
+            allowed,
+            roles,
+            &overlaid,
+        );
+        access.narrow_approval_resolve
+            || overlaid
+                .resolve_for_org(org, &access.profile)
+                .is_some_and(|p| p.allows_tool("approval_resolve"))
     })
 }
 

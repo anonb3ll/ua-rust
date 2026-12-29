@@ -39,7 +39,7 @@ pub(crate) async fn needs_you(ctx: ToolCtx, a: NeedsYouArgs) -> UaResult<Value> 
     if !(1..=LIMIT_MAX).contains(&limit) {
         return Err(UaError::invalid(format!("limit must be 1 to {LIMIT_MAX}")));
     }
-    let resolves = ctx.hub.allows_tool(&ctx.caller, "approval_resolve");
+    let resolves = ctx.allows_tool("approval_resolve");
     let (caller, cfg) = (ctx.caller.clone(), ctx.hub.cfg().clone());
     ctx.hub
         .db()

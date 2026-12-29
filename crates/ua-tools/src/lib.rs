@@ -594,6 +594,9 @@ pub fn schema_parts() -> Vec<Part> {
     // (`approvals.v10.oauth_grant_binding`, `docs/approvals.md`, task `#3425`
     // Slice 2). Additive nullable columns only; no backfill of legacy rows.
     parts.push(ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.into());
+    // Files indexed without the parts that have a syntax error
+    // (`code.v7.partial`, `docs/code-intelligence.md`, task #3459). One column.
+    parts.push(families::code::V7_SCHEMA.into());
     parts
 }
 

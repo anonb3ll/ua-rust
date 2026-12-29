@@ -115,8 +115,9 @@ Version 2 adds:
   reports all three counts. Parsing and deleting rows for one file is guarded
   against mass removal across the indexed scope (the whole workspace or prefix),
   so moving or deleting one large file does not trip the fail-safe; a file
-  with a syntax error keeps its last successfully indexed rows and is reported
-  as degraded instead of being treated as deleted.
+  that cannot be parsed keeps its last successfully indexed rows and is reported
+  as degraded instead of being treated as deleted. A file with a few small syntax
+  errors is indexed without them and named in `freshness` as `partial`.
 - **Answers that say how sure they are.** `fs_reference_candidates` returns the
   index facts that limit it (`index`), the row count before its limit (`total`,
   `truncated`), the result files edited or removed since they were indexed
@@ -326,7 +327,7 @@ and removing the base strands them.
 | `code_views` | organization, workspace, view root, `revision`, last refresh and its result |
 | `code_view_files` | view, path, blob, size, modification and change time |
 | `code_view_unparsed` | view and path of a file that could not be parsed, its content hash, extractor version, size and times |
-| `code_blobs` | the blob key, its row counts and truncation flags |
+| `code_blobs` | the blob key, its row counts, truncation flags and whether parts with a syntax error were left out |
 | `code_blob_symbols`, `code_blob_refs`, `code_blob_calls`, `code_blob_imports`, `code_blob_contracts` | the rows of one blob |
 
 - **What a view is.** The workspace is one view and holds everything its walk
@@ -379,8 +380,8 @@ Blobs that no view maps are deleted in the same transaction.
 **Upgrade.** `code.v4.views` creates the tables and
 `organization.v1.tools.code_v4` their tenant triggers. `code.v5.unparsed` and
 `organization.v1.tools.code_v5` add `code_view_unparsed`, `code.v6.contracts`
-and `organization.v1.tools.code_v6` add `code_blob_contracts`. The older tables are
-dropped, not converted: their rows are derived and lack the repository. The
+and `organization.v1.tools.code_v6` add `code_blob_contracts`. `code.v7.partial` adds the
+column `code_blobs.partial`. The older tables are dropped, not converted: their rows are derived and lack the repository. The
 parts that create the older tables stay in the schema history, which only
 grows, so a new database creates those tables and drops them again. Until
 `fs_index_symbols` has run once per workspace, answers say `nothing_indexed`
@@ -399,6 +400,8 @@ compares the files its question covers with the index and returns `freshness`:
 | `paths` | up to 20 of them; left out when `max_tokens` is set |
 | `unparsed` | only when not 0: files whose contents the index could not parse. Their symbols are missing, or are those of the last contents that did parse |
 | `unparsed_paths` | up to 20 of them; left out when `max_tokens` is set |
+| `partial` | only when not 0: files indexed without the parts that have a syntax error. A symbol or call missing there is unknown, not absent |
+| `partial_paths` | up to 20 of them; left out when `max_tokens` is set |
 | `read_now` | only when not 0: files that differ from the index and were read for this answer, so it reflects them. They are not in the counts above |
 | `read_now_paths` | up to 20 of them; left out when `max_tokens` is set |
 | `reason` | only when there is something to add: `time_budget`, `file_budget`, `index_moved`, `nothing_indexed`, `older_extractor` |
@@ -421,6 +424,14 @@ never starts a refresh.
   answer can be `current`. Another refresh would not help; other contents, a
   new extractor or `force` are tried again. A file with older rows in the index
   is in `changed` as well, because those rows no longer match it.
+- **Files that parse in part.** One bad line, or valid code the grammar does
+  not know, should not hide a whole file. When a file has at most 10 syntax
+  errors that together cover at most 1% of it, the index holds everything
+  outside them and marks the contents (`code_blobs.partial`). A file with more,
+  or where the parser had to add a missing token such as a closing brace,
+  counts as one that does not parse: what follows could be in the wrong place.
+  Comparing two versions of a file (`fs_change_impact`, the code history) and
+  reading an edited file for an answer (`read_now`) still need a clean parse.
 - **Budget.** At most 20,000 files and two seconds. On a desktop, 20,000 small files on
   a warm cache took 0.3 seconds when their times matched and 0.9 seconds when
   every one had to be read (optimized build). A check that runs out reports what it found, never `current`.

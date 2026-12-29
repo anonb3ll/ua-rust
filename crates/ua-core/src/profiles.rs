@@ -608,6 +608,15 @@ impl ResolvedProfile {
         self.effective_tools.contains(tool)
     }
 
+    /// Return a cloned ephemeral profile with one extra standalone tool allowed
+    /// (task `#3457`: narrow `approval_resolve`-only capability for non-owner
+    /// approvers without widening to any other tool or manager action).
+    pub fn with_extra_tool(&self, tool: &str) -> Self {
+        let mut out = self.clone();
+        out.effective_tools.insert(tool.to_string());
+        out
+    }
+
     pub fn allows_action(&self, tool: &str, action: &str, universe: &ToolUniverse) -> bool {
         if !self.allows_tool(tool) {
             return false;

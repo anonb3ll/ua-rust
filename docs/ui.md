@@ -43,8 +43,8 @@ are instructions for the assistants, not a policy enforcement mechanism.
 |---|---|---|
 | Needs you | `/ui/app/approvals`, `/ui/app/approvals/{id}` | The queue of approvals, questions and tasks that wait for the signed-in person (`coordination_manage` `needs_you`; questions are answered in place), then the React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, what a pending `task_delete` would remove and what the requester says it is doing, separate attestation receipt strip, and live SSE updates. |
 | Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
-| Plans | `/ui/plans`, `/ui/plans/{id}` | Plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. |
-| Delegation | `/ui/delegations/{id}` | One delegation's fields and spec. |
+| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | React plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
+| Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
 | Agents | `/ui/agents` | The roster with liveness and live sessions. |
 | Messages | `/ui/messages` | Messages, filtered by recipient and unread. |
 | Runs | `/ui/runs`, `/ui/runs/{id}` | Runs from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. |
@@ -143,9 +143,9 @@ UI prints JSON.
   `plan_list`, `delegate_list`, `plan_get`, and `delegation_manage` with
   URL-synced status filters, independent panel refusal alerts, distinct 403 vs
   404 error states, client-side positive-integer validation for delegation ids,
-  and recursive secret-key redaction in delegation details (classic
-  `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` remain available
-  as fallback).
+  and recursive secret-key redaction in delegation details (legacy
+  `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found`
+  to them preserving query strings).
 - **Agents** (`/ui/app/agents`): read-only agent roster and open sessions from
   `agent_list` and `session_list` with independent panel refusal alerts,
   liveness and live-session chips, and task links (classic `/ui/agents` remains
@@ -207,11 +207,13 @@ UI prints JSON.
   `/ui/kg/review`, and `/ui/kg/graph` remain available as fallback).
 
 Every Control Center navigation screen now has a React view under `/ui/app`;
-classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, and `/ui/tasks/{id}`
-answer `302 Found` to their `/ui/app` views; classic `/ui/plans`,
-`/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/agents`, `/ui/messages`,
-`/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`,
-`/ui/memory/{id}`, `/ui/computations`, `/ui/computations/{id}`,
+classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
+`/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found` to
+their `/ui/app` views (or `200 OK` with `HX-Redirect` and `Vary: HX-Request`
+when requested with `HX-Request: true`, so htmx-boosted links from remaining
+classic pages perform a full page load of the React app); classic `/ui/agents`,
+`/ui/messages`, `/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`,
+`/ui/memory`, `/ui/memory/{id}`, `/ui/computations`, `/ui/computations/{id}`,
 `/ui/activity`, `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, and
 `/ui/kg/graph` remain available as fallbacks until retired.
 

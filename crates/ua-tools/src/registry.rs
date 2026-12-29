@@ -618,10 +618,16 @@ impl SpawnedCallScope {
     }
 
     fn capture_with_cancel(cancel_scope: Option<CancelScope>) -> Self {
+        // Spawned / deferred calls never inherit the ephemeral `#3457`
+        // narrow `approval_resolve` browser-session capability.
+        let ui_session = crate::people::current_ui_session().map(|mut fence| {
+            fence.narrow_approval_resolve = false;
+            fence
+        });
         Self {
             grant: crate::grant::current(),
             crew: crate::families::messaging::current_crew_delivery(),
-            ui_session: crate::people::current_ui_session(),
+            ui_session,
             session_anchor: approvals::current_verified_session_anchor(),
             caller_provenance: approvals::current_caller_provenance(),
             oauth_context: ua_store::ledger::current_oauth_context(),
@@ -1151,6 +1157,27 @@ pub fn resolve_effective_with_catalog(
     };
     let mut eff_caller = caller.clone();
     let mut eff_resolved = caller_res.clone();
+
+    // Task `#3457` (Option A): verified non-default person browser sessions
+    // whose live role is in `approval_roles` (without widening to
+    // `LEAD_EXTRA_TOOLS`) get ephemeral `approval_resolve` only. Always reads
+    // the precomputed `UiSessionFence` with zero DB queries: a missing fence
+    // answers false (never falls back to DB), spawned calls strip the flag,
+    // and session credentials (`grant`) and OAuth callers (`caller.oauth`) are
+    // always excluded.
+    if caller.enforce_profile
+        && ua_org::authz::person(caller)
+        && caller.org_id != ua_core::DEFAULT_ORG
+        && caller.oauth.is_none()
+        && crate::grant::current().is_none()
+        && !eff_resolved.allows_tool("approval_resolve")
+        && let Some((ua_core::PrincipalKind::User, user_id)) = caller.principal()
+        && crate::people::current_ui_session().is_some_and(|fence| {
+            fence.narrow_approval_resolve && fence.org_id == caller.org_id && fence.user_id == user_id
+        })
+    {
+        eff_resolved = eff_resolved.with_extra_tool("approval_resolve");
+    }
 
     if caller.enforce_profile
         && ua_org::authz::agent(caller)
@@ -3565,5 +3592,110 @@ mod family_org_guards {
             .unwrap_err();
         assert!(e.to_string().contains("unknown organization"), "{e:?}");
         assert_eq!(count(&hub, &format!("SELECT COUNT(*) FROM tasks WHERE org_id = '{GHOST}'")), 0);
+    }
+
+    #[tokio::test]
+    async fn spawned_scope_and_session_grant_strip_narrow_approval_resolve() {
+        let hub = Hub::in_memory(Config::for_home(std::env::temp_dir())).unwrap();
+        // Seed an active org-b member in approval_roles so that a missing-fence
+        // caller cannot succeed even when the database says the member is eligible.
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, approval_roles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', '[\"approver\",\"developer\"]', '[\"org_owner\",\"member\"]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO users (id, status, bootstrap, created_at) \
+                     VALUES ('u-member', 'active', 0, '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                     VALUES ('org-b', 'u-member', 'b-member', 'member', 'operator', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let fence = crate::people::UiSessionFence {
+            id_hash: "sess-1".into(),
+            generation: 1,
+            user_id: "u-member".into(),
+            org_id: "org-b".into(),
+            narrow_approval_resolve: true,
+        };
+        let caller = Caller {
+            label: "b-member".into(),
+            kind: ActorKind::Person,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: "org-b".into(),
+            principal_kind: Some(ua_core::PrincipalKind::User),
+            principal_id: Some("u-member".into()),
+            oauth: None,
+        };
+        let ui_caller = Caller { transport: Transport::Ui, ..caller.clone() };
+
+        // 0. Without a `UI_SESSION` fence (neither HTTP nor UI transport),
+        //    `resolve_effective_with_catalog` must fail closed without reading DB.
+        assert!(
+            !hub.allows_tool(&caller, "approval_resolve"),
+            "missing UI_SESSION fence must refuse on Transport::Http"
+        );
+        assert!(
+            !hub.allows_tool(&ui_caller, "approval_resolve"),
+            "missing UI_SESSION fence must refuse on Transport::Ui"
+        );
+
+        crate::people::scope_ui_session(Some(fence), async {
+            // 1. Live browser session scope grants ephemeral `approval_resolve`
+            //    only — other `DEVELOPER_DENIED_TOOLS` stay denied.
+            assert!(hub.allows_tool(&caller, "approval_resolve"));
+            for denied in
+                ["profile_definition_list", "dispatch_kill_switch", "budget_override_revoke", "routine_add"]
+            {
+                assert!(!hub.allows_tool(&caller, denied), "must not widen to {denied}");
+            }
+
+            // 2. Spawned / deferred call scope strips `narrow_approval_resolve`.
+            let scope = super::SpawnedCallScope::capture();
+            let spawned_allows =
+                scope.run(None, async { hub.allows_tool(&caller, "approval_resolve") }).await;
+            assert!(!spawned_allows, "spawned call must not inherit narrow_approval_resolve");
+
+            // 3. A `uas_` session credential (`SessionGrant`) never receives it
+            //    even if a UI session fence were somehow in scope.
+            let grant = std::sync::Arc::new(crate::grant::SessionGrant {
+                tools: std::collections::BTreeSet::new(),
+                credential_id: "0123456789abcdef".into(),
+                binding: crate::grant::GrantBinding::NodeItem { item_id: "item-1".into() },
+                task_id: None,
+            });
+            let grant_allows =
+                crate::grant::scope(Some(grant), async { hub.allows_tool(&caller, "approval_resolve") })
+                    .await;
+            assert!(!grant_allows, "session grant must never receive narrow_approval_resolve");
+
+            // 4. An OAuth caller (`caller.oauth.is_some()`) never receives it
+            //    even if a future OAuth flow bound a `PrincipalKind::User` and
+            //    a UI session fence were somehow in scope.
+            let oauth_caller = Caller {
+                oauth: Some(Box::new(ua_core::CallerOAuth {
+                    grant_id: "fam-1".into(),
+                    grant_digest: "0".repeat(64),
+                    client_id: "cli-1".into(),
+                })),
+                ..caller.clone()
+            };
+            assert!(
+                !hub.allows_tool(&oauth_caller, "approval_resolve"),
+                "OAuth caller must never receive narrow_approval_resolve"
+            );
+        })
+        .await;
     }
 }

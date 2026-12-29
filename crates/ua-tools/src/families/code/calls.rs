@@ -15,8 +15,9 @@ use super::lang::Lang;
 /// Raised whenever extraction of any kind changes, so unchanged files
 /// are read again. 2: a use of a name on its own declaring line is a
 /// reference, not part of the definition (#3296). 3: routes and environment
-/// names (#3289).
-pub(super) const EXTRACTOR_VERSION: i64 = 3;
+/// names (#3289). 4: files with a small syntax error are read around it
+/// (#3459).
+pub(super) const EXTRACTOR_VERSION: i64 = 4;
 /// Most call sites kept for one file.
 pub(super) const MAX_CALLS_PER_FILE: usize = 20_000;
 const MAX_WALK_DEPTH: usize = 512;
@@ -122,13 +123,14 @@ struct Walker<'a> {
     out: FileCalls,
 }
 
+/// The named children of `n`, without those that are syntax errors.
 pub(super) fn children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
     // Most nodes are leaves, and a cursor is not free.
     if n.named_child_count() == 0 {
         return Vec::new();
     }
     let mut c = n.walk();
-    n.named_children(&mut c).collect()
+    n.named_children(&mut c).filter(|c| !c.is_error()).collect()
 }
 
 /// A Rust function or module behind `#[test]` or `#[cfg(test)]`.

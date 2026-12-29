@@ -508,6 +508,9 @@ fn freshness(states: &[(String, Value)]) -> Value {
     if sum("unparsed") > 0 {
         out["unparsed"] = json!(sum("unparsed"));
     }
+    if sum("partial") > 0 {
+        out["partial"] = json!(sum("partial"));
+    }
     if let Some(reason) = states.iter().find_map(|(_, v)| v["reason"].as_str()) {
         out["reason"] = json!(reason);
     }

@@ -1144,6 +1144,21 @@ fn approval_roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
     decode_profiles(&raw)
 }
 
+/// Read both `allowed_profiles` and `approval_roles` for `org_id` in one
+/// primary-key lookup (task `#3457`: keeps per-request person resolution to a
+/// single `orgs` row read).
+pub fn approval_policy_lists(c: &Connection, org_id: &str) -> UaResult<(Vec<String>, Vec<String>)> {
+    let raw: Option<(String, String)> = c
+        .query_row("SELECT allowed_profiles, approval_roles FROM orgs WHERE id = ?1", [org_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((allowed_raw, roles_raw)) = raw else {
+        return Err(UaError::not_found(format!("unknown organization {org_id}")));
+    };
+    Ok((decode_profiles(&allowed_raw)?, decode_profiles(&roles_raw)?))
+}
+
 fn approval_reusable_pass_tools_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
     let raw: Option<String> = c
         .query_row("SELECT approval_reusable_pass_tools FROM orgs WHERE id = ?1", [org_id], |r| r.get(0))
