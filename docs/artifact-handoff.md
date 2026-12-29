@@ -32,7 +32,7 @@ The trace still fails and auditor authorization remains unbuilt.
 - Step 5 searches a migration manifest for a message at the task and head,
   then for **any** seal on that task. A second attempt can supply that seal.
   Even unrestricted visibility would leave this false match possible.
-- The [manifest regression](../crates/ua-tools/tests/export_manifest.rs)
+- The [manifest regression](../crates/ua-tools/tests/it/export_manifest.rs)
   locates both events in the author's view. An unrelated coordinator gets
   just the ULID and stored hash of each with `redacted: true`. Preserve
   this behavior. The [evidence bundle](evidence-export.md#hash-only-stubs)
