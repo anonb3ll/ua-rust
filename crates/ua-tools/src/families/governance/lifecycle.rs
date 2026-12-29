@@ -93,11 +93,13 @@
 //! only `{agent_id, org_id, changed, retired or forgotten, hub_recovery}`. It
 //! also reaches a row another organization keeps for a label hub
 //! configuration has since reserved; that row's own credentials are refused
-//! meanwhile, and it holds nothing up in the default organization. Events
-//! about another organization's agent carry no label, reason or actor
-//! (`ORG-EVENT-DEFAULT`, through `agents::emit`), cross-org hub recovery records `"system"` in the
-//! target organization's `agent_lifecycle.actor` and `imposed_by` (and on
-//! side-effect cancellations/revocations), and emits a matching
+//! meanwhile, and it holds nothing up in the default organization. Same-org
+//! lifecycle events write to the agent's own organization ledger with the
+//! caller's real actor and originator. Cross-org hub recovery writes the target
+//! `agent.lifecycle` event to the target organization's own ledger with
+//! `"system"` in `originator`, `agent_lifecycle.actor`, and `imposed_by` (and
+//! redacted `reason`/`owner`, with no default-org operator text, and `"system"`
+//! on side-effect cancellations/revocations), and emits a matching
 //! `agent.governance.hub_recovery` audit event in the default organization
 //! carrying the actor, target `org_id` and `agent_id`, verb, and target
 //! `event_ulid` with no target-organization content.

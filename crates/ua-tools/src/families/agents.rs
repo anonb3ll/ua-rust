@@ -2125,7 +2125,11 @@ pub(crate) async fn check_session_owed(
             .collect();
         let items = serde_json::to_string(&json!([&message_ids, &task_ids])).unwrap_or_default();
         let digest = hex::encode(Sha256::digest(items.as_bytes()));
-        let dedupe_key = format!("session-owed-turn:{}:{}:{}", caller.org_id, session.id, &digest[..16]);
+        let dedupe_key = if caller.org_id == ua_core::DEFAULT_ORG {
+            format!("session-owed-turn:{}:{}", session.id, &digest[..16])
+        } else {
+            format!("session-owed-turn:{}:{}:{}", caller.org_id, session.id, &digest[..16])
+        };
 
         let org = caller.org_id.clone();
         let originator = caller.label.clone();

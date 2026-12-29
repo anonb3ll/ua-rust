@@ -223,7 +223,21 @@ async fn agent_activity_metrics_snapshot_and_agents_family_attribute_org_b_witho
     )
     .await;
 
-    // Trigger `agent.session.owed.turn` in org-b via a claimed `doing` task.
+    // Trigger `agent.session.owed.turn` in BOTH orgs via claimed `doing` tasks so we
+    // verify `default` keeps its legacy dedupe_key byte-for-byte while `org-b` org-scopes it.
+    let a_task = ok(&reg, &hub, &a_builder, "task_add", json!({ "title": "default owed task" })).await;
+    let a_tid = a_task["id"].as_i64().unwrap();
+    ok(&reg, &hub, &a_builder, "task_claim", json!({ "id": a_tid, "session_id": a_sid })).await;
+    let a_owed = ok(
+        &reg,
+        &hub,
+        &a_builder,
+        "coordination_manage",
+        json!({ "action": "session_owed_check", "params": { "session_id": a_sid } }),
+    )
+    .await;
+    assert!(a_owed["count"].as_i64().unwrap_or(0) >= 1, "{a_owed}");
+
     let b_task = ok(&reg, &hub, &b_builder, "task_add", json!({ "title": "org-b owed task" })).await;
     let b_tid = b_task["id"].as_i64().unwrap();
     ok(&reg, &hub, &b_builder, "task_claim", json!({ "id": b_tid, "session_id": b_sid })).await;
@@ -296,7 +310,21 @@ async fn agent_activity_metrics_snapshot_and_agents_family_attribute_org_b_witho
         .find(|(ch, _, _)| ch == "agent.session.owed.turn")
         .and_then(|(_, _, dk)| dk.as_deref())
         .expect("org-b owed-turn dedupe_key");
-    assert!(owed_dedupe.starts_with("session-owed-turn:org-b:"), "{owed_dedupe}");
+    assert!(owed_dedupe.starts_with(&format!("session-owed-turn:org-b:{b_sid}:")), "{owed_dedupe}");
+    let default_owed_dedupe: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT dedupe_key FROM event_log WHERE org_id = ?1 AND channel = 'agent.session.owed.turn' LIMIT 1",
+                [DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        default_owed_dedupe.starts_with(&format!("session-owed-turn:{a_sid}:")),
+        "default org must keep legacy owed-turn dedupe key: {default_owed_dedupe}"
+    );
 
     // `agent_activity` as hub-wide reader filters cleanly by `org_id`.
     let act_b = ok(
