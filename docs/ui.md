@@ -53,7 +53,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Memory | `/ui/app/memory`, `/ui/app/memory/{id}` | React memory note search and detail view. Legacy `/ui/memory` and `/ui/memory/{id}` answer `302 Found` to them preserving query strings. |
 | Knowledge Graph | `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph` | Local and global search (`kg_search`), entity detail and world-time timeline, governed review queue for proposed facts, `same_as` merges, contradictions and draft ontology publication (`kg_fact_review`, `kg_entity_merge`, `kg_ontology_publish`), and bounded inline-SVG `kg_path` / `graph_traverse` graph views. |
 | Computations | `/ui/computations`, `/ui/computations/{id}` | Attested computation list and detail views (`computation_list`, `computation_get`) with explicit attestation gates (`Attested`, `Stale definition`, `Unattested`, and failure refusal banners that hide unverified headline figures), plus CSRF-protected `POST /ui/computations/{id}/verify` (`computation_verify`). |
-| Activity | `/ui/activity` | The event ledger as a live feed (server-sent events), filtered by channel prefix. The hash-chain check (`event_log_verify`, which recomputes every entry) runs only when asked: the Verify the hash chain button (`?verify=1`). |
+| Activity | `/ui/app/activity` | React live event ledger over `/api/events/stream`, filtered by channel prefix, prefixing foreign-organization originators as `org/name`, with on-demand `event_log_verify`. Legacy `/ui/activity` answers `302 Found` to `/ui/app/activity` (preserving `channel_prefix` and stripping `verify`); `/ui/activity/stream` is retired. |
 
 Every read and write runs a registered tool through the same call wrapper as
 MCP and the JSON API, as the request's caller with transport `ui`. Profiles,
@@ -96,8 +96,8 @@ agent activity, performance and evidence reports still see the view. MCP
 and `/api/tools/{name}` calls are never inside a page scope: each records
 one row.
 
-The live feeds (`/ui/activity/stream`, and `/api/events/stream` for JSON
-clients) open with one `event_log_query` call as the caller, so a profile or
+The live feed (`/api/events/stream` for JSON clients and the React Activity
+page) opens with one `event_log_query` call as the caller, so a profile or
 policy that refuses that tool refuses the stream with the same status. Every
 row, live or replayed, passes the same channel filter the tool applies. A
 reconnect sends `Last-Event-ID` (the ledger seq) and gets the rows it missed
@@ -189,9 +189,10 @@ UI prints JSON.
   `ReadableStream` SSE parser handling arbitrary dynamic channel names
   (including untrusted-data labels on `sdk.*` rows, `gap` banners, bounded
   `Last-Event-ID` reconnects, and terminal cache clearing on HTTP `401` or
-  `auth_revoked`), channel-prefix presets, and explicit click-only hash-chain
-  verification via `event_log_verify` (classic `/ui/activity` remains
-  available as fallback).
+  `auth_revoked`), channel-prefix presets, foreign-organization `org/name`
+  originator prefixing, and explicit click-only hash-chain verification via
+  `event_log_verify` (legacy `/ui/activity` answers `302 Found` preserving
+  `channel_prefix` and stripping `verify`; `/ui/activity/stream` is retired).
 - **Knowledge Graph** (`/ui/app/kg`, `/ui/app/kg/entities/{id}`,
   `/ui/app/kg/review`, `/ui/app/kg/graph`): local and global search
   (`kg_search`) with bounded episode evidence lookups, empty-query vocabulary
@@ -209,13 +210,13 @@ UI prints JSON.
 
 Every Control Center navigation screen now has a React view under `/ui/app`;
 classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
-`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/memory`, and
-`/ui/memory/{id}` answer `302 Found` to their `/ui/app` views (or `200 OK`
-with `HX-Redirect` and `Vary: HX-Request` when requested with
-`HX-Request: true`, so htmx-boosted links from remaining classic pages perform
-a full page load of the React app); classic `/ui/agents`, `/ui/messages`,
-`/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/computations`,
-`/ui/computations/{id}`, `/ui/activity`, `/ui/kg`, `/ui/kg/entities/{id}`,
+`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/memory`,
+`/ui/memory/{id}`, and `/ui/activity` answer `302 Found` to their `/ui/app`
+views (or `200 OK` with `HX-Redirect` and `Vary: HX-Request` when requested
+with `HX-Request: true`, so htmx-boosted links from remaining classic pages
+perform a full page load of the React app); classic `/ui/agents`,
+`/ui/messages`, `/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`,
+`/ui/computations`, `/ui/computations/{id}`, `/ui/kg`, `/ui/kg/entities/{id}`,
 `/ui/kg/review`, and `/ui/kg/graph` remain available as fallbacks until
 retired.
 

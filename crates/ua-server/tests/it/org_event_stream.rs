@@ -1,4 +1,4 @@
-//! HTTP `/api/events/stream?org_id=...` and `/ui/activity` tests for `#3431` Part B.
+//! HTTP `/api/events/stream?org_id=...` and `/ui/activity` redirect + backfill tests for `#3431` Part B.
 
 use crate::common;
 
@@ -13,7 +13,7 @@ use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, identity::Transpo
 use ua_store::{EventInput, ledger};
 use ua_tools::Hub;
 
-use common::{TestHub, get, json_body, text_body};
+use common::{TestHub, get, json_body};
 
 const OP_TOKEN: &str = "op-stream-test-token-0001-abcdef";
 const DEFAULT_DEV_TOKEN: &str = "dev-stream-test-token-0002-abcdef";
@@ -175,9 +175,43 @@ async fn ui_activity_prefixes_foreign_org_originator_only() {
     h.state.registry.call(&h.state.hub, &b_caller, "agent_heartbeat", json!({})).await.unwrap();
 
     let resp = h.send(get("/ui/activity?channel_prefix=agent.agent.registered", None, Some(OP_TOKEN))).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = text_body(resp).await;
-    assert!(html.contains("by org-b/worker-2 "), "expected prefixed foreign org originator: {html}");
-    assert!(html.contains("by worker-2 "), "expected unprefixed same-org originator: {html}");
-    assert!(!html.contains("by default/worker-2"), "same-org originator must not be prefixed: {html}");
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()[axum::http::header::LOCATION],
+        "/ui/app/activity?channel_prefix=agent.agent.registered"
+    );
+
+    // React Activity backfills via `event_log_query` and prefixes rows where `org_id != viewer_org`.
+    let op_caller = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Ui,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+        oauth: None,
+    };
+    let q = h
+        .state
+        .registry
+        .call(
+            &h.state.hub,
+            &op_caller,
+            "event_log_query",
+            json!({ "channel_prefix": "agent.agent.registered", "limit": 50 }),
+        )
+        .await
+        .unwrap();
+    let events = q["events"].as_array().expect("events array");
+    assert!(
+        events.iter().any(|e| e["org_id"] == ORG_B && e["originator"] == "worker-2"),
+        "expected foreign-org row with org_id and originator for React Activity prefixing: {q}"
+    );
+    assert!(
+        events.iter().any(|e| e["org_id"] == DEFAULT_ORG && e["originator"] == "worker-2"),
+        "expected default-org row with org_id and originator: {q}"
+    );
 }

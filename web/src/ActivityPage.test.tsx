@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   ACTIVITY_CHANNEL_PRESETS,
   connectActivityStream,
+  formatActivityOriginator,
   parseActivitySearch,
   SseParser,
   validateActivitySearch,
@@ -535,3 +536,74 @@ it("never opens a second stream or shows rows when auth_revoked arrives on an op
     cleanup();
   }
 }, 20_000);
+
+it("prefixes foreign-organization originators in backfill and live SSE without Classic view link", async () => {
+  expect(formatActivityOriginator("default", "default", "worker-2")).toBe("worker-2");
+  expect(formatActivityOriginator("default", "org-b", "worker-2")).toBe("org-b/worker-2");
+  expect(formatActivityOriginator("default", "org-b", "")).toBe("org-b");
+  expect(formatActivityOriginator("org-b", "org-b", "worker-2")).toBe("worker-2");
+  expect(formatActivityOriginator("org-b", "default", "worker-2")).toBe("default/worker-2");
+
+  backfillResp = () => [
+    200,
+    {
+      events: [
+        {
+          seq: 20,
+          org_id: "default",
+          channel: "agent.agent.registered",
+          originator: "worker-2",
+          created_at: "2026-12-29T10:00:00Z",
+          payload: { label: "worker-2" },
+        },
+        {
+          seq: 21,
+          org_id: "org-b",
+          channel: "agent.agent.registered",
+          originator: "worker-2",
+          created_at: "2026-12-29T10:01:00Z",
+          payload: { label: "worker-2" },
+        },
+        {
+          seq: 22,
+          org_id: "org-b",
+          channel: "agent.org.event",
+          originator: "",
+          created_at: "2026-12-29T10:02:00Z",
+          payload: {},
+        },
+      ],
+      seq_cursor: 22,
+    },
+  ];
+
+  renderActivity("/activity");
+
+  await waitFor(() => expect(document.getElementById("ev-22")).not.toBeNull());
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
+
+  const row20 = document.getElementById("ev-20")!;
+  const row21 = document.getElementById("ev-21")!;
+  const row22 = document.getElementById("ev-22")!;
+  expect(row20.textContent).toContain("by worker-2 ");
+  expect(row20.textContent).not.toContain("by default/worker-2");
+  expect(row21.textContent).toContain("by org-b/worker-2 ");
+  expect(row22.textContent).toContain("by org-b ");
+
+  await waitFor(() => expect(activeStreams.length).toBe(1));
+  await act(async () => {
+    activeStreams[0]!.push(
+      `event: agent.agent.registered\nid: 23\ndata: ${JSON.stringify({
+        seq: 23,
+        org_id: "org-c",
+        channel: "agent.agent.registered",
+        originator: "worker-3",
+        created_at: "2026-12-29T10:03:00Z",
+        payload: {},
+      })}\n\n`,
+    );
+  });
+
+  await waitFor(() => expect(document.getElementById("ev-23")).not.toBeNull());
+  expect(document.getElementById("ev-23")!.textContent).toContain("by org-c/worker-3 ");
+});

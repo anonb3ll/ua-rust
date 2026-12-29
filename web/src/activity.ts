@@ -14,7 +14,7 @@ export const ACTIVITY_MAX_VISIBLE = 500;
 const MAX_PREFIX_CHARS = 120;
 const PAYLOAD_CLIP_CHARS = 400;
 
-/** Matches `PRESETS` in `crates/ua-server/src/ui/activity.rs`. */
+/** Channel prefix presets for the activity filter datalist. */
 export const ACTIVITY_CHANNEL_PRESETS = [
   "agent.task.",
   "agent.approval.",
@@ -38,6 +38,7 @@ export interface ActivityTrust {
 
 export interface ActivityEventRow {
   seq: number;
+  org_id: string;
   channel: string;
   originator: string;
   created_at: string;
@@ -76,6 +77,7 @@ export type ActivityStreamState =
 
 interface RawEventRow {
   seq?: unknown;
+  org_id?: unknown;
   channel?: unknown;
   originator?: unknown;
   created_at?: unknown;
@@ -144,6 +146,7 @@ export function toActivityEventRow(raw: RawEventRow, fallbackChannel = ""): Acti
   const trustNote = trustObj ? asText(trustObj.note) : "";
   return {
     seq,
+    org_id: asText(raw.org_id),
     channel,
     originator: asText(raw.originator),
     created_at: asText(raw.created_at),
@@ -151,6 +154,22 @@ export function toActivityEventRow(raw: RawEventRow, fallbackChannel = ""): Acti
     untrusted,
     trust_note: trustNote,
   };
+}
+
+/**
+ * Prefix an event's originator with its organization id when the event comes
+ * from an organization other than the viewer's own, matching classic activity
+ * formatting (`org/name` or bare `org` when originator is empty).
+ */
+export function formatActivityOriginator(
+  viewerOrg: string,
+  eventOrg: string,
+  originator: string,
+): string {
+  if (eventOrg && eventOrg !== viewerOrg) {
+    return originator ? `${eventOrg}/${originator}` : eventOrg;
+  }
+  return originator;
 }
 
 export function formatGapRange(gap: ActivityGapInfo): string {
