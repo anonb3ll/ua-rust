@@ -6,7 +6,9 @@ move onto ua-rust dispatch ([dispatch.md](dispatch.md), [nodes.md](nodes.md)),
 and the Python executor daemon is retired at the switch. ua-rust gets no
 compatibility slice for the Python daemon's `run_history` or `failure_pair_*`
 actions. This document designs the one piece that is still missing: a way to
-run approved work **unattended** without weakening the approval rule.
+run approved work **unattended** without weakening the approval rule. It also
+proposes a second kind of grant, for a lead agent that starts other agents
+([Lead grants](#lead-grants)).
 
 This is a change to an approval gate, so it is red tier. The owner reads this
 design, and later the diff, before anything merges.
@@ -165,7 +167,8 @@ grant check passes only when all of these hold:
    repository's checkout roots, never elsewhere.
 5. The per-grant and per-agent limits have room ([Limits](#limits)).
 6. The caller is the grant's agent or the hub's picker (below). Another
-   agent cannot spend someone else's grant.
+   agent cannot spend someone else's grant. (A [lead grant](#lead-grants)
+   replaces this check.)
 
 ### The check at start (the fence)
 
@@ -274,6 +277,175 @@ Until the amendment is adopted and the assertion flow is built,
 slices 1-3 can land **inert**: the grant table stays empty, and a
 `grant_id` names nothing a run could spend.
 
+## Lead grants
+
+**Proposed extension, not built.** The grant above lets one executor agent
+have approved tasks run as itself. It does not let one agent start others,
+which is what a lead needs to split a goal across several workers. The owner
+has chosen the direction: a standing grant with limits, instead of an
+approval per batch or per run. This section is the design to review.
+
+A **lead grant** is a verified human's standing authorization for one named
+lead agent to start runs as other named agents, on one goal, within count,
+spend and time limits, until it expires or is revoked. The human approves
+once with a passkey. The lead then starts, stops and replaces its workers
+without a person in between.
+
+Everything above applies to a lead grant unless this section says otherwise:
+ids instead of names, the binding conditions, the two checks, the recording,
+the consecutive-failure suspension and the D1 amendment.
+
+### What one approval allows
+
+This is the part to read closely, because it is wider than an executor grant.
+
+- **Approved by the human:** the goal, the lead, each worker agent and what
+  it runs on, the repositories, and every limit.
+- **Written by the lead, and read by no human first:** the work order each
+  worker gets.
+- **Not enforced:** that a work order stays on the goal. The hub limits who
+  runs, where, how many, for how long and at what cost. It cannot judge
+  whether the text fits the goal. It records the exact text, so it can be
+  checked afterwards.
+- **Not granted:** anything a worker could not already do. Each worker keeps
+  its own profile, and every other gate (merges, prod actions, policy
+  approvals) still asks a human.
+
+### Fields that differ
+
+| Field | Meaning |
+|---|---|
+| `kind` | `executor` (the grant above) or `lead`. |
+| `lead_agent_id` | The only agent that may spend the grant. Replaces `agent_id`. |
+| `goal_task_id`, `goal_digest` | The goal: one open task spawned from an approved work-proposal item, and its contract digest. A lead grant covers only delegations whose child task is below it. |
+| `workers` | 1 to 8 entries of `{agent_id, harness, launch_digest}` or `{agent_id, node_id, backend, launch_digest}`. Each agent runs only on its own entry's target. The lead cannot be one of them, nor can a person. |
+| `repo_bindings` | As above. The goal's project must be in it. |
+| `max_runs` | Runs started over the grant's whole life, retries included. Default 10, at most 40. Replaces `max_runs_per_day`. |
+| `max_concurrent` | Default 4, at most 8. |
+| `max_spend_microusd` | Required, with no default. See [Spend](#spend). |
+| `run_reserve_microusd` | Required and above zero: what an unpriced run counts as. |
+| `max_run_s` | The longest one run may take. Default 3,600. A worker whose harness has a longer `timeout_s` is refused when the grant is issued. |
+| `expires_at` | Default 8 hours, at most 24. Shorter than an executor grant because the lead writes the work orders. |
+
+`payload_sha256` covers all of these, so the passkey assertion signs them. A
+lead grant has no `lanes`, and the picker ignores it: only the lead spends it.
+
+**The per-agent ceilings still apply** (20 runs a day and 1 at a time). Three
+workers at once therefore means three worker agents, which also keeps their
+mail, claims and history apart. A lead has at most one lead grant that is
+`active` or `suspended` (`lead_grant_exists`), so a second one cannot raise
+its limits.
+
+### Starting a worker
+
+1. The lead calls `delegate` with the goal, or a task below it, as
+   `parent_task_id`. This already creates the child task and stores the work
+   order on the delegation row.
+2. The lead calls `dispatch_task` with that child task, the worker as `agent`
+   and the `grant_id`.
+
+The second call replaces check 6 of [the check at dispatch](#the-check-at-dispatch)
+and adds to the others. It passes only when:
+
+- The caller is `lead_agent_id`, using its own credential. A
+  [run credential](dispatch.md#the-run-credential) is always refused
+  (`grant_run_credential`).
+- The delegation was created by the lead, is addressed to the worker and is
+  still open.
+- The child task is below `goal_task_id` in the same organization, the goal
+  is still open, and its contract still matches `goal_digest`.
+- The resolved `workdir` is under a bound repository's roots and no other
+  live run is using it (`workdir_in_use`). Two workers never share a checkout.
+- `max_runs`, `max_concurrent` and the spend limit have room.
+
+The contract check moves from the child task to the goal, and
+`dispatch-ready` is not required of the child. Every one of these is checked
+again [at start](#the-check-at-start-the-fence).
+
+**The prompt.** `prompt` stays refused. The hub builds it from two stored
+texts: the goal's contract block, then the `task_spec` on the delegation row,
+marked as written by the lead. It never reads the child task's notes, which
+others can edit. The run records the SHA-256 of both, and the receipt shows
+which human approved the goal and which agent wrote the order.
+
+### Workers starting workers
+
+Not in this version: the depth is always 1. A worker's run credential cannot
+spend a grant, and a grant names one lead. For the same reason a lead that
+was itself started by `dispatch_task` cannot spend one. A lead is a session
+with the agent's own credential, on any machine.
+
+### Spend
+
+Spend is computed as the [cost ledger](cost-ledger.md#62-committed-spend-calculation)
+does for a budget, over the runs that carry this `grant_id`:
+
+- A start is refused (`grant_spend_limit`) when the committed amount plus one
+  reserve would pass `max_spend_microusd`.
+- When recorded spend crosses the limit, the hub halts the grant's live runs
+  with the existing run-scoped halt and suspends the grant.
+
+Budgets in `policy.yaml` apply as well, and the stricter one wins. Three
+limits of the number itself, which the approval page has to state:
+
+- A run on a subscription account counts as zero dollars. For those, only
+  `max_runs`, `max_concurrent` and time limit the use.
+- Spend that nobody reports is not seen, beyond the reserve per run.
+- A halt takes effect at the next lease renewal or node heartbeat, so a run
+  can spend a little past the limit.
+
+The lead's own session is not counted, because it is not a run of the grant.
+
+### Time
+
+After `expires_at` nothing starts. A run already started may finish within
+its own timeout, so the last work ends at most `max_run_s` after expiry.
+
+### Steering and stopping
+
+- **The lead stops its own workers.** `dispatch_cancel` also admits the lead
+  of the run's grant, and stays open to it after the grant has expired or
+  been revoked. A slot is free again only once the stop is `confirmed`.
+- **The lead hears how each run ended.** When a granted run closes, the hub
+  sends the lead one message with the run, its task, its outcome and its
+  failure class, in the same transaction. This covers a worker that died and
+  never reported. The message counts as a trigger for
+  [idle-session wakes](nodes.md#idle-session-wakes); their consent rules and
+  budget do not change.
+- **Questions and corrections.** A worker's run credential gains two calls,
+  both confined to its own run: send a message to its lead, and read messages
+  from its lead. It can reach nobody else.
+- **The human stops everything.** `dispatch_grant_revoke` takes `stop_runs`.
+  With it, the grant's live runs are cancelled too. Without it they finish,
+  as for an executor grant. The kill switch works as before.
+
+A child task whose runs under the grant failed three times in a row is
+refused (`grant_task_exhausted`), so one bad task cannot use up the grant.
+The grant's own counter still suspends it after three failures in a row
+across all tasks.
+
+### What gets recorded
+
+Each run carries `grant_id`, the lead's agent id, the goal task, the
+delegation and the two digests. From one grant, `dispatch_grant_list` gives
+the lead, its workers, what each was told, how each ended, and the runs and
+spend used against the limits. `agent.dispatch.grant.spent` carries the same
+ids, never the text.
+
+### Acceptance test
+
+On the shadow hub, with one lead grant and no human act after it is issued
+(the wake grant for the lead's session is given beforehand):
+
+1. A lead splits one goal into three tasks for three workers, on at least two
+   different harnesses, each in its own checkout.
+2. One worker asks a question and continues after the lead's answer.
+3. One worker is killed. The lead hears of it and starts a replacement run.
+4. All three outcomes reach the lead, and the lead reports on the goal.
+5. A run over the count limit, one over the spend limit, one with an agent
+   the grant does not name and one after revocation are each refused, with no
+   process started.
+
 ## Build slices
 
 1. **Grants, inert.** The schema, `dispatch_grant_list` and
@@ -302,6 +474,26 @@ slices 1-3 can land **inert**: the grant table stays empty, and a
 5. **Harness and node configs** on the shadow hub, then the end-to-end run
    on both machines.
 
+Lead grants follow slice 2, each step inert until slice 4:
+
+- **L1. Fields and issue rules.** `kind`, the fields above and every refusal
+  at issue. No new way to start a run.
+- **L2. Spending.** The lead's `dispatch_task`, the hub-built prompt, the
+  spend and count limits at both checks, and `workdir_in_use`. The negative
+  tests assert no launch: another agent, a run credential, an unnamed worker,
+  a worker on another entry's target, a task outside the goal, a delegation
+  the lead did not write, a closed or changed goal, two workers in one
+  checkout, two starts racing for the last slot, and the same ids presented
+  from a second organization.
+- **L3. Outcomes and stopping.** The message on every closed run, the lead's
+  `dispatch_cancel`, and `stop_runs`.
+- **L4. Questions.** The two confined calls on the run credential.
+- **L5. The acceptance test** on the shadow hub, after slice 4.
+
+Creating a checkout per worker automatically is a separate piece of work.
+Until it exists the lead makes one with `git_worktree_add` and records it on
+the child task.
+
 Slices 1-3 can land behind `dispatch_picker_enabled = false` and the
 refusing issue tool. With no grant issued, nothing changes.
 
@@ -321,3 +513,14 @@ Needed from the owner:
 1. Adopt the [D1 amendment](#d1-for-grants), or change it. Nothing past
    slice 3 is built until this is decided.
 2. Confirm or change the three defaults above.
+
+For [lead grants](#lead-grants), the direction (a standing grant with limits)
+is decided. Still needed from the owner:
+
+3. **Who writes the work orders.** The design lets the lead write them under
+   an approved goal. The stricter choice is that a worker may only be given a
+   work-proposal item a human approved. That keeps the contract-only rule
+   whole, but the lead then waits for a person whenever the plan changes.
+4. **The limits.** 10 runs, 4 at once, 1 hour a run and 8 hours in total by
+   default; 40 runs, 8 at once and 24 hours at most; a spend limit set by
+   hand each time.
