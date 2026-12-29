@@ -1630,3 +1630,61 @@ async fn spaced_policy_rule_name_exports_approval_requested_in_clear() {
         "agent.approval.requested for spaced rule 'Release review' must export in clear"
     );
 }
+
+/// Item 21: a drifted policy file that only refuses calls (both without and with
+/// a reservation-needing rule) MUST still record exactly one `agent.policy.observed`
+/// event with that digest on the first denied call, and still one after a second.
+#[tokio::test]
+async fn denied_calls_under_drifted_policy_record_observed_digest_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let reg = builtin_registry();
+    let dev = agent_caller("builder-1");
+
+    for (tag, policy_yaml) in [
+        ("deny-no-reserve", "rules:\n  - {name: deny_tasks, type: tool, tool: \"task_*\", action: deny}\n"),
+        (
+            "deny-with-reserve",
+            "rules:\n  - {name: deny_tasks, type: tool, tool: \"task_*\", action: deny}\n  - {name: cap_other, type: rate_limit, tool: \"memory_save\", max_calls: 5, window_seconds: 60, action: deny}\n",
+        ),
+    ] {
+        let policy_path = tmp.path().join(format!("policy-{tag}.yaml"));
+        std::fs::write(&policy_path, policy_yaml).unwrap();
+        let expected_sha = ua_tools::policy_binding::policy_text_sha256(policy_yaml).unwrap();
+
+        let hub = make_hub(&tmp.path().join(format!("h-{tag}")), &ws, Some(policy_path), false);
+        let err1 = reg.call(&hub, &dev, "task_add", json!({ "title": "denied-1" })).await.unwrap_err();
+        assert_eq!(err1.reason_code(), Some("policy_deny"), "{tag} first call: {err1:?}");
+
+        let obs_after_1: Vec<String> = hub
+            .db()
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT payload FROM event_log WHERE channel = 'agent.policy.observed' ORDER BY seq",
+                )?;
+                let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(obs_after_1.len(), 1, "{tag}: expected 1 observed event after 1st deny: {obs_after_1:?}");
+        let p: Value = serde_json::from_str(&obs_after_1[0]).unwrap();
+        assert_eq!(p["policy_digest"].as_str(), Some(expected_sha.as_str()), "{tag}: {p}");
+        assert_eq!(p["policy_binding_mode"].as_str(), Some("unregistered_drift"), "{tag}: {p}");
+
+        let err2 = reg.call(&hub, &dev, "task_add", json!({ "title": "denied-2" })).await.unwrap_err();
+        assert_eq!(err2.reason_code(), Some("policy_deny"), "{tag} second call: {err2:?}");
+
+        let count_after_2: i64 = hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.policy.observed'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(count_after_2, 1, "{tag}: expected still 1 observed event after 2nd deny");
+    }
+}

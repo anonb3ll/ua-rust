@@ -1969,20 +1969,20 @@ impl Registry {
                     let res = hub_owned.db().write(move |tx| {
                         let snap =
                             crate::policy_binding::resolve_for_loaded(tx, &cfg_owned, Some(&policy_doc_sha))?;
+                        crate::policy_binding::observe_in_tx(tx, &snap)?;
                         if !capture_exempt
                             && let Err(err) =
                                 crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
                         {
-                            return Ok(Err(policy::Refusal { error: err, rule: String::new() }));
+                            return Ok(Err((policy::Refusal { error: err, rule: String::new() }, None)));
                         }
                         match eval(tx) {
                             Ok(v) => {
-                                crate::policy_binding::observe_in_tx(tx, &snap)?;
                                 let id =
                                     reserve_call(tx, &c, &n, rec.as_deref(), Some(&snap), v.2.as_deref())?;
                                 Ok(Ok((v, snap, id)))
                             }
-                            Err(r) => Ok(Err(r)),
+                            Err(r) => Ok(Err((r, None))),
                         }
                     });
                     res.map(|inner| {
@@ -2007,21 +2007,33 @@ impl Registry {
                             && let Err(err) =
                                 crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
                         {
-                            return Ok(Err(policy::Refusal { error: err, rule: String::new() }));
+                            return Ok(Err((
+                                policy::Refusal { error: err, rule: String::new() },
+                                Some(Box::new(snap)),
+                            )));
                         }
-                        Ok(eval(c2).map(|v| {
-                            let mut guard = ReservationGuard::new(hub_empty, org_empty, None);
-                            guard.set_policy(Some(snap), v.2.clone());
-                            (v, guard)
-                        }))
+                        Ok(match eval(c2) {
+                            Ok(v) => {
+                                let mut guard = ReservationGuard::new(hub_empty, org_empty, None);
+                                guard.set_policy(Some(snap), v.2.clone());
+                                Ok((v, guard))
+                            }
+                            Err(r) => Err((r, Some(Box::new(snap)))),
+                        })
                     })
                     .await
             }
             .unwrap_or_else(|e| {
-                Err(policy::Refusal {
-                    error: UaError::denied("policy_unavailable", format!("policy gate failed closed: {e}")),
-                    rule: String::new(),
-                })
+                Err((
+                    policy::Refusal {
+                        error: UaError::denied(
+                            "policy_unavailable",
+                            format!("policy gate failed closed: {e}"),
+                        ),
+                        rule: String::new(),
+                    },
+                    None,
+                ))
             });
             match verdict {
                 Ok(((door, own, rule), guard)) => {
@@ -2033,11 +2045,20 @@ impl Registry {
                     policy_gated = matches!(door, Verdict::RequireApproval(_));
                     route_policy_gated = matches!(own, Verdict::RequireApproval(_));
                 }
-                Err(refusal) => {
+                Err((refusal, refused_snap)) => {
                     if let Some(span) = span.filter(|_| !refusal.rule.is_empty()) {
                         span.record("ua.policy.rule", refusal.rule.as_str());
                     }
-                    record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule).await;
+                    record_decision_routed_with_policy(
+                        hub,
+                        &caller,
+                        name,
+                        routed,
+                        &refusal.error,
+                        &refusal.rule,
+                        refused_snap.as_deref(),
+                    )
+                    .await;
                     return Err(refusal.error);
                 }
             }
@@ -2468,6 +2489,18 @@ pub(crate) async fn record_decision_routed(
     err: &UaError,
     rule: &str,
 ) {
+    record_decision_routed_with_policy(hub, caller, tool, action_tool, err, rule, None).await;
+}
+
+async fn record_decision_routed_with_policy(
+    hub: &Hub,
+    caller: &Caller,
+    tool: &str,
+    action_tool: Option<&str>,
+    err: &UaError,
+    rule: &str,
+    policy_snap: Option<&crate::policy_binding::PolicySnapshot>,
+) {
     let reason_code = match err {
         UaError::Denied { reason_code, .. } => reason_code.clone(),
         other => other.code().to_string(),
@@ -2490,9 +2523,13 @@ pub(crate) async fn record_decision_routed(
     // the default organization's (a non-default org's refusals must stay
     // readable by that org and hidden from `default`).
     let org_id = caller.org_id.clone();
+    let policy_snap = policy_snap.cloned();
     let res = hub
         .db()
         .write_async(move |tx| {
+            if let Some(ref snap) = policy_snap {
+                crate::policy_binding::observe_in_tx(tx, snap)?;
+            }
             ledger::append(tx, EventInput::new(&org_id, "agent.gateway.decision", payload).by(originator))?;
             Ok(())
         })

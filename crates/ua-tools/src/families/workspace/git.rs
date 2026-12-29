@@ -654,7 +654,8 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
             .hub
             .db()
             .write_async(move |tx| {
-                let auth = authz::covering(tx, &cfg, &org3, auth_id, id, repo.as_deref(), &h, &who)?;
+                let (auth, checked_policy) =
+                    authz::covering(tx, &cfg, &org3, auth_id, id, repo.as_deref(), &h, &who)?;
                 if in_flight && status != "done" && !authz::allows_in_flight(&auth) {
                     let err = UaError::denied(
                         "policy_authorization_mismatch",
@@ -669,7 +670,7 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
                 if dry {
                     Ok(None)
                 } else {
-                    authz::consume(tx, &cfg, &org3, &auth, auth_id, id, &h, &who).map(Some)
+                    authz::consume(tx, &org3, &auth, &checked_policy, auth_id, id, &h, &who).map(Some)
                 }
             })
             .await?;

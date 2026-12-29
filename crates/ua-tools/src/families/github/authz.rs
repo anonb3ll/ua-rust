@@ -421,6 +421,10 @@ async fn revoke(ctx: ToolCtx, a: RevokeArgs) -> UaResult<Value> {
 /// `task_id` in `repo` for `caller`. Returns the row. A refusal is ledgered
 /// (`agent.approval.refused`, kept even when the caller's transaction then
 /// rolls back) before its error is returned.
+/// Find the active, unexpired, matching authorization `auth_id` for a merge of
+/// `head` on `task_id` in `repo`, returning the row alongside the exact live
+/// [`PolicySnapshot`] verified against it so [`consume`] stamps the verified
+/// policy without re-reading disk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn covering(
     tx: &mut WriteTx<'_>,
@@ -431,7 +435,7 @@ pub(crate) fn covering(
     repo: Option<&str>,
     head: &str,
     caller: &str,
-) -> UaResult<Map<String, Value>> {
+) -> UaResult<(Map<String, Value>, crate::policy_binding::PolicySnapshot)> {
     let mismatch = |why: String| UaError::denied("policy_authorization_mismatch", why);
     let presented = binding(task_id, repo, head);
     let presented_sha = binding_sha256(&presented);
@@ -537,7 +541,7 @@ pub(crate) fn covering(
         );
         return Err(refuse(tx, org, caller, r, err));
     }
-    Ok(row)
+    Ok((row, live_policy))
 }
 
 /// Ledger the refusal of a merge under authorization `auth_id` that the
@@ -569,21 +573,22 @@ pub(crate) fn allows_in_flight(row: &Map<String, Value>) -> bool {
 }
 
 /// Spend authorization `auth_id` for a merge of exactly `head` (inside the
-/// caller's write). Returns `(consumed_at, merge_policy_metadata)` where
-/// `consumed_at` is the stamp [`restore`] fences on.
+/// caller's write), stamping the `live_policy` snapshot already verified by
+/// [`covering`] without re-reading the policy file from disk. Returns
+/// `(consumed_at, merge_policy_metadata)` where `consumed_at` is the stamp
+/// [`restore`] fences on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn consume(
     tx: &mut WriteTx<'_>,
-    cfg: &Config,
     org: &str,
     auth: &Map<String, Value>,
+    live_policy: &crate::policy_binding::PolicySnapshot,
     auth_id: i64,
     task_id: i64,
     head: &str,
     caller: &str,
 ) -> UaResult<(String, Option<crate::policy_binding::PolicySnapshot>)> {
     let now = crate::families::continuity::now_micros();
-    let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
     let recorded_sha = str_field(auth, "policy_document_sha256").map(str::to_string);
     let n = tx.execute(
         "UPDATE policy_authorizations SET status = 'consumed', consumed_at = ?2, consumed_by = ?3, \
@@ -610,8 +615,8 @@ pub(crate) fn consume(
         "payload_sha256": binding_sha256(&row_binding(auth)),
     });
     let spent_snap = if recorded_sha.is_some() {
-        crate::policy_binding::put_event_fields(&mut ev, &live_policy);
-        Some(live_policy)
+        crate::policy_binding::put_event_fields(&mut ev, live_policy);
+        Some(live_policy.clone())
     } else {
         // Historical row recorded before policy_binding.v1 (only free-text policy_ref).
         ev["policy_binding_mode"] = json!(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly.as_str());
@@ -688,4 +693,111 @@ pub fn register(r: &mut Registry) {
         .family("approvals")
         .read_only(),
     );
+}
+
+#[cfg(test)]
+mod consume_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn consume_uses_checked_snapshot_even_if_policy_file_changes_after_covering() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        let policy_a = "rules:\n  - {name: allow_a, type: tool, tool: \"*\", action: allow}\n";
+        let policy_b = "rules:\n  - {name: allow_b, type: tool, tool: \"*\", action: allow}\n";
+        std::fs::write(&policy_path, policy_a).unwrap();
+        let sha_a = crate::policy_binding::policy_text_sha256(policy_a).unwrap();
+        let sha_b = crate::policy_binding::policy_text_sha256(policy_b).unwrap();
+        assert_ne!(sha_a, sha_b);
+
+        let mut cfg = Config::for_home(dir.path().join("home"));
+        cfg.policy_file = Some(policy_path.clone());
+        cfg.human_identities = vec!["operator".into()];
+        let hub = crate::Hub::in_memory(cfg.clone()).unwrap();
+        crate::people::bootstrap(&hub).unwrap();
+
+        let head = "1111111111111111111111111111111111111111";
+        let (task_id, auth_id): (i64, i64) = hub
+            .db()
+            .write(|tx| {
+                let now = ua_core::time::now();
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, \
+                     raw, raw_sha256, diff, created_at) \
+                     VALUES ('policy', 1, 'capture', 'operator', '{}', ?1, '', ?1, '', ?2)",
+                    params![&sha_a, &now],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks (org_id, title, status, priority, project, created_at, updated_at) \
+                     VALUES ('default', 'snap-test', 'done', 'med', 'default', ?1, ?1)",
+                    params![&now],
+                )?;
+                let tid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO policy_authorizations (org_id, repo, head_sha, task_id, policy_ref, \
+                     authorized_by, status, created_at, expires_at, allow_in_flight, \
+                     policy_revision, policy_document_sha256, policy_binding_mode) \
+                     VALUES ('default', 'acme/widget', ?1, ?2, 'rel-a', 'operator', 'active', ?3, \
+                     '2099-01-01T00:00:00+00:00', 0, 1, ?4, 'config_revision')",
+                    params![head, tid, &now, &sha_a],
+                )?;
+                Ok((tid, tx.last_insert_rowid()))
+            })
+            .unwrap();
+
+        let spent = hub
+            .db()
+            .write(|tx| {
+                let (auth_row, checked_snap) =
+                    covering(tx, &cfg, "default", auth_id, task_id, Some("acme/widget"), head, "reviewer-1")?;
+                assert_eq!(checked_snap.digest, sha_a);
+                assert_eq!(checked_snap.revision, Some(1));
+                assert_eq!(checked_snap.mode, crate::policy_binding::PolicyBindingMode::ConfigRevision);
+
+                // Edit the policy file on disk between covering() and consume().
+                std::fs::write(&policy_path, policy_b).unwrap();
+                crate::policy::invalidate(&policy_path);
+
+                let (_, spent_snap) =
+                    consume(tx, "default", &auth_row, &checked_snap, auth_id, task_id, head, "reviewer-1")?;
+                Ok(spent_snap)
+            })
+            .unwrap()
+            .expect("spent policy snapshot");
+
+        assert_eq!(spent.digest, sha_a, "consume must return checked snapshot A, not newly edited B");
+        assert_eq!(spent.revision, Some(1));
+        assert_eq!(spent.mode, crate::policy_binding::PolicyBindingMode::ConfigRevision);
+
+        let (col_sha, col_rev, col_mode, ev_payload): (
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            String,
+        ) = hub
+            .db()
+            .read(|c| {
+                let cols: (Option<String>, Option<i64>, Option<String>) = c.query_row(
+                    "SELECT consumed_policy_document_sha256, consumed_policy_revision, \
+                     consumed_policy_binding_mode FROM policy_authorizations WHERE id = ?1",
+                    [auth_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let payload: String = c.query_row(
+                    "SELECT payload FROM event_log WHERE channel = 'agent.github.policy_authorization.consumed' \
+                     ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((cols.0, cols.1, cols.2, payload))
+            })
+            .unwrap();
+        assert_eq!(col_sha.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(col_rev, Some(1));
+        assert_eq!(col_mode.as_deref(), Some("config_revision"));
+        let ev: Value = serde_json::from_str(&ev_payload).unwrap();
+        assert_eq!(ev["policy_document_sha256"].as_str(), Some(sha_a.as_str()));
+        assert_eq!(ev["policy_revision"].as_i64(), Some(1));
+        assert_eq!(ev["policy_binding_mode"].as_str(), Some("config_revision"));
+    }
 }
