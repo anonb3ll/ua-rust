@@ -10,18 +10,28 @@ import sys
 
 
 REQUIRED = {
-    "factory_effect_sink": (
+    ("ua-server", "factory_effect_sink"): (
         "lost_reply_then_resume_returns_the_original_receipt",
         "changing_revision_refuses_but_changing_key_exposes_a_second_effect",
         "concurrent_calls_share_one_winner",
         "refuses_reinitialization_bad_inputs_and_incomplete_evidence",
         "missing_winning_call_invalidates_the_report",
     ),
-    "factory_scenario": (
+    ("ua-server", "factory_scenario"): (
         "software_factory_scenario_scorecard",
         "two_org_software_factory_scorecard_parity",
         "interrupted_worker_replays_one_effect",
         "principals::factory_principals_and_visibility",
+    ),
+    ("ua-verify", "cli"): (
+        "strict_policy_distinguishes_legacy_evidence_from_tampering",
+        "require_proven_match_refuses_handoff_flags",
+    ),
+    ("ua-verify", "policy_trace_v5"): (
+        "v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events",
+        "v5_cross_org_authorization_splice_refuses_with_mismatch",
+        "v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion",
+        "v5_unverified_authorship_caps_policy_trace_at_hub_assertion_but_keeps_mismatch",
     ),
 }
 SCORECARD = Path("crates/ua-server/tests/fixtures/factory_scenario.txt")
@@ -35,7 +45,7 @@ def check_checkout(expected):
         raise ValueError("use a clean checkout and write reports outside it")
 
 
-def run_target(target, required):
+def run_target(package, target, required):
     # Stable libtest reports success even for an empty selection. Check each
     # required name in its own target, with output capture left enabled.
     result = subprocess.run(
@@ -44,7 +54,7 @@ def run_target(target, required):
             "test",
             "--locked",
             "-p",
-            "ua-server",
+            package,
             "--test",
             target,
             "--",
@@ -75,9 +85,11 @@ def main():
         parser.error("supply the full lowercase commit ID")
     try:
         check_checkout(revision)
-        for target, required in REQUIRED.items():
-            run_target(target, required)
+        passed = {}
+        for (package, target), required in REQUIRED.items():
+            run_target(package, target, required)
             check_checkout(revision)
+            passed[target] = required
         outstanding = {}
         for line in SCORECARD.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -92,7 +104,7 @@ def main():
         json.dumps(
             {
                 "hub_revision": revision,
-                "passed_required_tests": REQUIRED,
+                "passed_required_tests": passed,
                 "scorecard_outstanding": outstanding,
                 "two_harness_acceptance": "not_evaluated",
             },

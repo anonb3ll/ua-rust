@@ -3,7 +3,8 @@
 Use this procedure to collect evidence for the
 [acceptance scenario](software-factory.md#first-end-to-end-acceptance-scenario).
 The fixture tests are runnable today. Full acceptance still depends on team
-and task access controls and independent policy and attempt verification.
+and task access controls and proof of the policy and exact run attempt
+for the reviewed release.
 Record an unmet prerequisite as blocked. Never substitute a production hub,
 a customer repository or a real release target.
 
@@ -35,6 +36,10 @@ exercise the runner itself without building Rust.
   HTTP clients. Two share an organization and a task. Only the author can
   read its private note. The control organization has its own positive
   results. A checkout missing this fixture cannot pass preflight.
+- The standalone verifier's `cli` tests distinguish an inconclusive legacy
+  bundle from a damaged file and a usage error. Its `policy_trace_v5` tests
+  check a signed hub bundle, policy edits, missing events, a cross-organization
+  splice and the limits of organization exports and unverified authorship.
 
 Read `scorecard_outstanding` even on exit 0. The tests compare observed
 behavior with a [checked-in baseline](software-factory-status.md).
@@ -97,29 +102,48 @@ of hidden content or existence, including through counts or links.
 
 ## 4. Verify offline and record the verdict
 
-An authorized operator prepares the hub checkpoint and export using
-`ua evidence checkpoint`, offline `ua evidence sign --checkpoint-file`,
-`ua evidence attach`, `ua evidence export --checkpoint … --out …` and offline
-`ua evidence sign --bundle`. Keep signing keys offline. An organization
-export or a grant for a detached handoff receipt cannot authorize a hub
-export. Use only synthetic data in both organizations.
-
-An independent reader works in a clean directory or on another machine
-with the exported bundle and separately pinned public trust material.
+An authorized operator creates a checkpoint with `ua evidence checkpoint`,
+signs it offline with `ua evidence sign --checkpoint-file` and attaches the
+signature with `ua evidence attach`. Export a **hub** bundle explicitly in
+v5 format. The default v3 export lacks recorded policy bindings.
 
 ```sh
-ua-verify "$bundle_dir" --trust-file "$independent_trust" --json
+ua evidence export --checkpoint "$checkpoint_id" --format v5 --out "$bundle_dir"
 ```
 
-Record JSON, exit status, authorship, warnings and unchecked claims. Exit 0
-covers only the reported checks. Exit 1 means refusal. Exit 2 means
-inconclusive and includes usage errors. The
-[policy and attempt design](artifact-policy-attempt-binding.md) describes
-v5 and `--require-proven-match`. A verifier limited to v1–v4 cannot establish
-those traces. Check `ua-verify --help` first. An unsupported flag produces a
-usage error and cannot count as a successful tamper check. Score policy
-and attempt separately. A verified policy alone leaves the run attempt
-unproven. A detached receipt confirms what the hub attests.
+Sign the export offline with `ua evidence sign --bundle`. Keep signing keys
+offline. An organization export or a detached receipt grant cannot authorize
+a hub export. Use only synthetic data in both organizations.
+
+An independent reader works in a clean directory or on another machine
+with the signed bundle and separately pinned public trust material. Record
+the verifier build, confirm the strict flag appears in its help and save
+stdout, stderr and exit status separately.
+
+```sh
+ua-verify --version
+ua-verify --help
+ua-verify "$bundle_dir" --trust-file "$independent_trust" --require-proven-match --json
+```
+
+Compare the checkpoint, reviewed commit and artifact with the independent
+release record. Inspect authorship, warnings and unchecked claims. For the
+[policy trace](artifact-policy-attempt-binding.md), require exit 0,
+`policy_trace.result` of `proven-match`, `independently_verified` true and
+the expected policy revision and document SHA-256. A successful check of a
+different release cannot satisfy this row.
+
+- Exit 1 means refusal. Check the specific reason for each negative control.
+- Exit 2 is inconclusive. A v1–v4 bundle yields `missing-legacy` under strict
+  verification. An organization bundle withholds the policy document and
+  can provide at most a `hub-assertion`. Neither proves the policy.
+- A usage error or unreadable trust file can also exit 2. Without a JSON
+  verdict, stop and correct the setup. Never count this as tamper detection.
+  Verify detached receipts separately, without the strict flag.
+
+Score the run attempt separately. Leave it blocked until independent
+evidence ties the reviewed artifact to the exact resumed run, attempt
+and fence. A policy match or a detached hub attestation alone cannot do so.
 
 Keep the genuine bundle intact. Test one change per copy, including an
 altered artifact or head, substituted attempt, edited policy, missing row,
