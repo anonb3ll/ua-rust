@@ -171,7 +171,6 @@ pub fn evaluate_policy_trace(
         }
         Class::Org => events.first().and_then(|e| e.org_seq) == Some(1),
     };
-    let any_redacted = events.iter().any(|e| e.redacted);
 
     let timeline = PolicyTimeline::build(events, revisions);
     let mut config_events: BTreeMap<i64, (usize, String)> = BTreeMap::new();
@@ -246,9 +245,8 @@ pub fn evaluate_policy_trace(
             task_matches && str_field(p, "head").is_some_and(|h| h.eq_ignore_ascii_case(&art.sha256))
         });
         let Some((_, _, mp)) = matching_merge else {
-            return cannot_prove_or_mismatch(
-                starts_at_genesis,
-                any_redacted,
+            return PolicyTraceReport::new(
+                TraceResult::Mismatch,
                 "artifact_policy_binding_mismatch",
                 art.recorded_policy_revision,
                 art.recorded_policy_document_sha256.clone(),

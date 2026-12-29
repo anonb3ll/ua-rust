@@ -991,21 +991,39 @@ optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
   the verifier checks against `agent.git.merged`.
 - **Offline `policy_trace` (emitted by default on `v5`; `v1`–`v3` verdict JSON
   unchanged without `--require-proven-match`):** Resolves to a closed
-  four-state enum:
+  four-state enum. The canonical `policy_document_sha256` digest is the
+  identity: revision numbers may differ across lifecycle events when the
+  canonical policy document is identical (for example, a comment-only capture
+  or a rollback to an identical policy document, or capturing an uncaptured
+  policy between request and consume).
   - `proven-match` (`independently_verified: true`): `v5` `hub` bundle where
-    `agent.git.merged`, its referenced authorization/approval events,
-    `agent.config.revision`, `PolicyTimeline`, and the clear `document` in
-    `policy/revisions.json` all agree and `sha256(hub_canonical(document))`
-    recomputes to `policy_document_sha256`.
-  - `hub-assertion` (`independently_verified: false`): digests agree, but the
-    bundle is an `org` bundle withholding `PolicyRevisionRecord.document`
-    (`org_bundle_policy_withheld`), the merge ran under `unregistered_drift`
-    or `unregistered_builtin`, or the merge is forge-reported
-    (`forge_merge_assertion`).
+    `agent.git.merged` and its referenced authorization/approval events agree
+    on `policy_document_sha256`, `PolicyTimeline` confirms a captured policy
+    revision with that exact canonical digest was in force at both decision
+    and spend (including when decision and spend carry different revision
+    numbers whose canonical documents share the same digest), and the clear
+    `document` in `policy/revisions.json` recomputes to
+    `policy_document_sha256`.
+  - `hub-assertion` (`independently_verified: false`): digests agree, but
+    independent proof is unavailable because (a) the bundle is an `org` bundle
+    withholding `PolicyRevisionRecord.document`
+    (`org_bundle_policy_withheld`), (b) any lifecycle step ran under
+    `unregistered_drift` or `unregistered_builtin` (including an approval
+    requested under `unregistered_drift` before the identical policy file was
+    captured), (c) the merge is forge-reported (`forge_merge_assertion`),
+    (d) a corroborating lifecycle or `agent.config.revision` event sits
+    outside an incremental/windowed bundle's range starting after genesis
+    (`outside_bundle_window`), or (e) a redacted hash-only stub precedes the
+    merge so the verifier cannot distinguish a redacted corroborating event
+    from an omitted one (`redacted_corroborating_event`).
   - `mismatch` (`independently_verified: false`, always exits `1`): digest
-    recomputation fails, recorded/consumed/merge digests disagree, required
-    corroborating ledger events are missing, revision was not in force at
-    decision/spend, or a cross-org / wrong-head splice occurred.
+    recomputation fails, recorded/consumed/merge digests disagree, an
+    `artifacts/index.json` entry carrying `recorded_policy_*` fields has no
+    matching clear `agent.git.merged` row or disagrees with it
+    (`artifact_policy_binding_mismatch`, never softened), required
+    corroborating ledger events are missing inside a full-range unredacted
+    bundle, a revision with a different digest was in force at decision/spend,
+    or a cross-org / wrong-head splice occurred.
   - `missing-legacy` (`independently_verified: false`): historical
     `legacy_label_only` / unbound merge, no released artifact, or a `v1`–`v4`
     time-inferred bundle (`inferred_pre_v5_bundle`).

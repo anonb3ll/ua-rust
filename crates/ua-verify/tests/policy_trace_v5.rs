@@ -1238,3 +1238,169 @@ fn v5_windowed_and_redacted_bundles_report_cannot_prove_not_mismatch() {
     );
     assert!(!red_strict.ok && red_strict.exit_code == 2);
 }
+
+/// Unmatched `recorded_policy_*` artifact in a windowed or redacted bundle must
+/// ALWAYS refuse with `mismatch` (exit `1`) and must NEVER mask a genuine
+/// `policy_digest_mismatch` on another merge in the same bundle.
+#[test]
+fn v5_unmatched_artifact_in_windowed_and_redacted_bundles_refuses_and_cannot_mask_mismatch() {
+    let sk = SigningKey::from_bytes(&[0x94; 32]);
+    let key_id = "k-v5-unmatched-art";
+    let trust = fixture_trust(key_id, &sk);
+
+    let doc_v1 = json!({
+        "version": 1,
+        "enabled": true,
+        "rules": [{ "name": "allow_all", "type": "tool", "tool": "*", "action": "allow" }]
+    });
+    let doc_v1_str = to_hub_canonical_string(&doc_v1);
+    let doc_v1_sha = sha256_hex(doc_v1_str.as_bytes());
+    let wrong_sha = "f".repeat(64);
+    let head = "5".repeat(40);
+    let commit = "6".repeat(40);
+    let payload_sha = "b".repeat(64);
+
+    let ev1 = make_event(
+        1,
+        "agent.config.revision",
+        json!({
+            "schema": 1, "kind": "policy", "revision": 1, "action": "capture", "actor": "operator",
+            "document_sha256": doc_v1_sha, "raw_sha256": doc_v1_sha,
+        }),
+        "operator",
+        ua_verify::canonical::GENESIS,
+    );
+    let ev2 = make_event(
+        2,
+        "agent.github.policy_authorization.recorded",
+        json!({
+            "authorization_id": 44, "repo": "acme/widget", "head_sha": head, "task_id": 4,
+            "policy_ref": "release-policy-1", "expires_at": "2026-12-29T00:00:00Z",
+            "allow_in_flight": false, "payload_sha256": payload_sha,
+            "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+        }),
+        "operator",
+        ev1.entry_hash.as_deref().unwrap(),
+    );
+    // Consumed with `doc_v1_sha`, but merge claims `wrong_sha` (a real policy_digest_mismatch!).
+    let ev3 = make_event(
+        3,
+        "agent.github.policy_authorization.consumed",
+        json!({
+            "authorization_id": 44, "task_id": 4, "head_sha": head, "tool": "git_merge_task",
+            "payload_sha256": payload_sha,
+            "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+        }),
+        "builder-1",
+        ev2.entry_hash.as_deref().unwrap(),
+    );
+    let ev4 = make_event(
+        4,
+        "agent.git.merged",
+        json!({
+            "task_id": 4, "branch": "feat/bad", "head": head, "target": "main", "commit_hash": commit,
+            "policy_authorization_id": 44,
+            "policy_revision": 1, "policy_document_sha256": wrong_sha, "policy_binding_mode": "config_revision",
+        }),
+        "builder-1",
+        ev3.entry_hash.as_deref().unwrap(),
+    );
+    let rev1 = PolicyRevision {
+        id: Some(1),
+        kind: "policy".into(),
+        revision: 1,
+        action: "capture".into(),
+        actor: "operator".into(),
+        document: Some(doc_v1_str),
+        document_sha256: doc_v1_sha.clone(),
+        raw_sha256: sha256_hex(b""),
+        sod_tools: Vec::new(),
+        approval_id: None,
+        event_ulid: Some(ev1.ulid.clone()),
+        created_at: ev1.created_at.clone(),
+    };
+    let unmatched_art = ArtifactEntry {
+        id: "deliverable:999".into(),
+        revision: 1,
+        revision_id: 999,
+        sha256: "0".repeat(40),
+        size: 12,
+        media_type: "application/vnd.ua.git-commit".into(),
+        task_id: 999,
+        run_id: None,
+        attempt: None,
+        policy_revision: Some(1),
+        approval_id: None,
+        release_status: "unreleased".into(),
+        recorded_at: ev4.created_at.clone(),
+        recorded_policy_revision: Some(1),
+        recorded_policy_document_sha256: Some(doc_v1_sha),
+        recorded_policy_binding_mode: Some("config_revision".into()),
+        recorded_policy_authorization_id: Some(44),
+        recorded_approval_id: None,
+    };
+
+    // 1. Windowed bundle (seq 3..=4) with unmatched artifact + mismatched merge -> MUST exit 1 (`mismatch`).
+    let win_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(
+        win_dir.path(),
+        &sk,
+        key_id,
+        Class::Hub,
+        &[ev3.clone(), ev4.clone()],
+        std::slice::from_ref(&rev1),
+        std::slice::from_ref(&unmatched_art),
+    );
+    let mut win_trust = trust.clone();
+    win_trust.pinned_hub = Some(ua_verify::PinnedHub { seq: 2, hash: ev2.entry_hash.clone().unwrap() });
+    let win_v = verify_bundle(win_dir.path(), &win_trust);
+    assert!(
+        !win_v.ok && win_v.exit_code == 1,
+        "windowed bundle with unmatched artifact + mismatched merge must exit 1: {win_v:?}"
+    );
+    assert_eq!(win_v.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::Mismatch));
+
+    // 2. Redacted bundle (seq 2 redacted stub) with unmatched artifact + mismatched merge -> MUST exit 1 (`mismatch`).
+    let mut ev2_stub = ev2;
+    ev2_stub.channel = ua_verify::model::REDACTED_CHANNEL.into();
+    ev2_stub.payload = String::new();
+    ev2_stub.originator = None;
+    ev2_stub.redacted = true;
+    ev2_stub.redacted_class = Some("unlisted_payload".into());
+    let red_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(
+        red_dir.path(),
+        &sk,
+        key_id,
+        Class::Hub,
+        &[ev1, ev2_stub, ev3, ev4],
+        &[rev1],
+        &[unmatched_art],
+    );
+    let mut withheld = Withheld::default();
+    withheld.classes.insert("unlisted_payload".into(), 1);
+    withheld.total = 1;
+    let withheld_bytes = to_jcs_bytes(&withheld).unwrap();
+    std::fs::write(red_dir.path().join("withheld.json"), &withheld_bytes).unwrap();
+    let mut m: Manifest =
+        serde_json::from_slice(&std::fs::read(red_dir.path().join("manifest.json")).unwrap()).unwrap();
+    m.counts.redacted_events = 1;
+    m.counts.withheld_total = 1;
+    m.files.insert("withheld.json".into(), sha256_hex(&withheld_bytes));
+    m.digest = m.compute_digest().unwrap();
+    let m_bytes = to_jcs_bytes(&m).unwrap();
+    std::fs::write(red_dir.path().join("manifest.json"), &m_bytes).unwrap();
+    let cp_file: CheckpointFile =
+        serde_json::from_slice(&std::fs::read(red_dir.path().join("ledger/checkpoint.json")).unwrap())
+            .unwrap();
+    let stmt = build_v4_statement(&m, &m_bytes, &cp_file, DEFAULT_UA_V5_PREDICATE_TYPE).unwrap();
+    let env = sign_dsse_ed25519(&sk, key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &to_jcs_bytes(&stmt).unwrap());
+    std::fs::write(red_dir.path().join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+
+    let red_v = verify_bundle(red_dir.path(), &trust);
+    assert!(
+        !red_v.ok && red_v.exit_code == 1,
+        "redacted bundle with unmatched artifact + mismatched merge must exit 1: {red_v:?}"
+    );
+    assert_eq!(red_v.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::Mismatch));
+}
