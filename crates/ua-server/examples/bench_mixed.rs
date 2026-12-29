@@ -582,6 +582,13 @@ pub(crate) fn completion_bucket(
     Some(completed.saturating_duration_since(measure_from).as_secs() / bucket_s.max(1))
 }
 
+/// Count the planned ticks without walking the schedule before dispatch.
+/// Subtracting the half-open warmup count preserves the staggered start.
+pub(crate) fn planned_offers(first: Instant, interval: Duration, from: Instant, until: Instant) -> u64 {
+    let before = |end: Instant| end.saturating_duration_since(first).as_nanos().div_ceil(interval.as_nanos());
+    (before(until) - before(from)) as u64
+}
+
 /// Deterministic iterator of scheduled tick instants strictly inside
 /// `[first_tick, measure_until)` (half-open, so a tick landing at exactly
 /// `measure_until` is never emitted or counted).
@@ -608,12 +615,16 @@ pub(crate) fn scheduled_ticks_until(
 pub(crate) enum Outcome {
     Ok,
     Denied(String),
+    Capacity(String),
     Error(String),
 }
 
-fn registry_outcome(r: &UaResult<Value>) -> Outcome {
+pub(crate) fn registry_outcome(r: &UaResult<Value>) -> Outcome {
     match r {
         Ok(_) => Outcome::Ok,
+        Err(e) if e.code() == "organization_limited" || e.reason_code() == Some("organization_limited") => {
+            Outcome::Capacity("organization_limited".into())
+        }
         Err(e @ UaError::Denied { .. }) => Outcome::Denied(code_of(e)),
         Err(e) => Outcome::Error(code_of(e)),
     }
@@ -629,23 +640,36 @@ pub(crate) struct OpRec {
     pub(crate) service_lat_us: Vec<u32>,
     pub(crate) completed_in_window: u64,
     pub(crate) ok: u64,
+    capacity: u64,
+    expected_denials: u64,
+    useful_in_window: u64,
     pub(crate) denied: u64,
     pub(crate) errors: u64,
     pub(crate) codes: BTreeMap<String, u64>,
 }
 
 impl OpRec {
-    fn push(&mut self, scheduled: Duration, service: Duration, in_window: bool, outcome: &Outcome) {
+    fn push(&mut self, op: Op, scheduled: Duration, service: Duration, in_window: bool, outcome: &Outcome) {
         self.lat_us.push(dur_us(scheduled));
         self.service_lat_us.push(dur_us(service));
         if in_window {
             self.completed_in_window += 1;
+            if matches!(outcome, Outcome::Ok) && !op.is_restricted() {
+                self.useful_in_window += 1;
+            }
         }
         match outcome {
             Outcome::Ok => self.ok += 1,
             Outcome::Denied(c) => {
                 self.denied += 1;
+                if op.is_restricted() && matches!(c.as_str(), "profile_denied" | "policy_deny") {
+                    self.expected_denials += 1;
+                }
                 *self.codes.entry(format!("denied:{c}")).or_default() += 1;
+            }
+            Outcome::Capacity(c) => {
+                self.capacity += 1;
+                *self.codes.entry(format!("capacity:{c}")).or_default() += 1;
             }
             Outcome::Error(c) => {
                 self.errors += 1;
@@ -659,6 +683,9 @@ impl OpRec {
         self.service_lat_us.extend(other.service_lat_us);
         self.completed_in_window += other.completed_in_window;
         self.ok += other.ok;
+        self.capacity += other.capacity;
+        self.expected_denials += other.expected_denials;
+        self.useful_in_window += other.useful_in_window;
         self.denied += other.denied;
         self.errors += other.errors;
         for (c, n) in other.codes {
@@ -684,6 +711,7 @@ impl BucketRec {
 pub(crate) struct OrgSummaryRec {
     pub(crate) offered_calls: u64,
     pub(crate) dropped_ticks: u64,
+    write_buckets: BTreeMap<u64, u64>,
     pub(crate) ops: BTreeMap<&'static str, (Op, OpRec)>,
 }
 
@@ -691,6 +719,9 @@ impl OrgSummaryRec {
     fn merge(&mut self, other: OrgSummaryRec) {
         self.offered_calls += other.offered_calls;
         self.dropped_ticks += other.dropped_ticks;
+        for (idx, n) in other.write_buckets {
+            *self.write_buckets.entry(idx).or_default() += n;
+        }
         for (name, (op, rec)) in other.ops {
             self.ops.entry(name).or_insert_with(|| (op, OpRec::default())).1.merge(rec);
         }
@@ -721,19 +752,26 @@ impl Recorder {
         let is_err = matches!(outcome, Outcome::Error(_));
         let in_window = bucket_idx.is_some();
         self.ops.entry(op.name()).or_insert_with(|| (op, OpRec::default())).1.push(
+            op,
             scheduled_lat,
             service_lat,
             in_window,
             &outcome,
         );
-        self.by_org
-            .entry(org.to_string())
-            .or_default()
-            .ops
-            .entry(op.name())
-            .or_insert_with(|| (op, OpRec::default()))
-            .1
-            .push(scheduled_lat, service_lat, in_window, &outcome);
+        let org_rec = self.by_org.entry(org.to_string()).or_default();
+        if let Some(idx) = bucket_idx
+            && op.class() == "write"
+            && outcome == Outcome::Ok
+        {
+            *org_rec.write_buckets.entry(idx).or_default() += 1;
+        }
+        org_rec.ops.entry(op.name()).or_insert_with(|| (op, OpRec::default())).1.push(
+            op,
+            scheduled_lat,
+            service_lat,
+            in_window,
+            &outcome,
+        );
         if let Some(b) = bucket_idx {
             let entry = self.buckets.entry(b).or_default();
             entry.lat_us.push(dur_us(scheduled_lat));
@@ -849,6 +887,8 @@ pub(crate) fn summarize_org_group(
     let mut codes: BTreeMap<String, u64> = BTreeMap::new();
     let (mut offered, mut dropped, mut completed_in_window, mut ok, mut denied, mut errors) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut outcomes = Map::new();
+    let (mut capacity, mut useful, mut expected_denials, mut unexpected_ok) = (0, 0, 0, 0);
     for org in orgs {
         if let Some(o) = rec_map.get(org) {
             offered += o.offered_calls;
@@ -858,6 +898,23 @@ pub(crate) fn summarize_org_group(
                 all_svc.extend_from_slice(&r.service_lat_us);
                 by_class.entry(op.class()).or_default().extend_from_slice(&r.lat_us);
                 completed_in_window += r.completed_in_window;
+                capacity += r.capacity;
+                useful += r.useful_in_window;
+                expected_denials += r.expected_denials;
+                if op.is_restricted() {
+                    unexpected_ok += r.ok;
+                }
+                if orgs.len() == 1 {
+                    outcomes.insert(
+                        op.name().into(),
+                        json!({
+                            "calls": r.lat_us.len(), "completed_in_window": r.completed_in_window,
+                            "ok": r.ok, "denied": r.denied, "expected_denials": r.expected_denials,
+                            "capacity_refused": r.capacity, "errors": r.errors,
+                            "useful_in_window": r.useful_in_window,
+                        }),
+                    );
+                }
                 ok += r.ok;
                 denied += r.denied;
                 errors += r.errors;
@@ -894,6 +951,16 @@ pub(crate) fn summarize_org_group(
     out["ok"] = json!(ok);
     out["denied"] = json!(denied);
     out["errors"] = json!(errors);
+    out["capacity_refused"] = json!(capacity);
+    out["expected_denials"] = json!(expected_denials);
+    out["unexpected_successes"] = json!(unexpected_ok);
+    out["useful_in_window"] = json!(useful);
+    out["useful_per_s"] = json!(round3(useful as f64 / duration_s.max(0.001)));
+    if let [org] = orgs {
+        out["outcomes_by_op"] = Value::Object(outcomes);
+        // Sparse by completion bucket. An absent bucket has zero successful writes.
+        out["writes_in_window_by_bucket"] = json!(rec_map.get(org).map(|o| &o.write_buckets));
+    }
     out["codes"] = json!(codes);
     out["classes"] = Value::Object(classes);
     out["sse"] = summarize_streams(streams);
@@ -920,6 +987,10 @@ fn summarize_streams(streams: &[&StreamRec]) -> Value {
     json!({
         "subscribers": streams.len(),
         "open_errors": open_errors,
+        "opened": opens.len(),
+        "capacity_refused": open_errors.iter().filter(|s| **s == "429").count(),
+        "denied": open_errors.iter().filter(|s| **s == "403").count(),
+        "failed": open_errors.iter().filter(|s| !matches!(**s, "429" | "403")).count(),
         "open_p50_ms": round3(pct(&opens, 50.0)),
         "open_max_ms": round3(opens.last().copied().unwrap_or(0.0)),
         "events_delivered": streams.iter().map(|s| s.events).sum::<u64>(),
@@ -1062,8 +1133,10 @@ pub(crate) fn parse_run(mut it: impl Iterator<Item = String>) -> Result<RunArgs,
             }
             "--rate-per-org" => {
                 let r: f64 = val()?.parse().map_err(|e| format!("--rate-per-org: {e}"))?;
-                if !r.is_finite() || r <= 0.0 {
-                    return Err("--rate-per-org must be a positive finite calls/min value".into());
+                if !r.is_finite() || r <= 0.0 || paced_org_interval(r).is_zero() {
+                    return Err(
+                        "--rate-per-org must be positive and finite with a nonzero tick interval".into()
+                    );
                 }
                 a.rate_per_org_rpm = Some(r);
             }
@@ -1747,6 +1820,7 @@ async fn vm_probe(hub: &Hub, registry: &Arc<Registry>, ids: &[Identity]) -> anyh
             let before = ops.load(Ordering::Relaxed);
             match run_op(&ctx, a, op, 0, n, &mut rng).await {
                 Outcome::Ok => {}
+                Outcome::Capacity(code) => anyhow::bail!("vm probe {name}: capacity ({code})"),
                 Outcome::Denied(code) => anyhow::bail!("vm probe {name}: denied ({code})"),
                 Outcome::Error(code) => anyhow::bail!("vm probe {name}: error ({code})"),
             }
@@ -1914,7 +1988,7 @@ fn request(method: Method, path: &str, who: &Identity, body: Option<Value>) -> R
     .expect("request")
 }
 
-fn classify_http_response(status: StatusCode, bytes: &[u8]) -> Outcome {
+pub(crate) fn classify_http_response(status: StatusCode, bytes: &[u8]) -> Outcome {
     if status.is_success() && status != StatusCode::ACCEPTED {
         return Outcome::Ok;
     }
@@ -1924,7 +1998,9 @@ fn classify_http_response(status: StatusCode, bytes: &[u8]) -> Outcome {
         .or_else(|| v["error"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| status.as_u16().to_string());
-    if status == StatusCode::FORBIDDEN {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        Outcome::Capacity(code)
+    } else if status == StatusCode::FORBIDDEN {
         Outcome::Denied(code)
     } else {
         Outcome::Error(format!("{status}:{code}"))
@@ -2293,6 +2369,9 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         o["service_p95_ms"] = json!(ms(pct(&r.service_lat_us, 95.0)));
         o["ok"] = json!(r.ok);
         o["denied"] = json!(r.denied);
+        o["capacity_refused"] = json!(r.capacity);
+        o["expected_denials"] = json!(r.expected_denials);
+        o["useful_in_window"] = json!(r.useful_in_window);
         o["errors"] = json!(r.errors);
         o["codes"] = json!(r.codes);
         ops.insert(name.into(), o);
@@ -2321,6 +2400,10 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
     totals["ok"] = json!(total_ok);
     totals["denied"] = json!(total_denied);
     totals["errors"] = json!(total_err);
+    let org_ops = || inp.rec.by_org.values().flat_map(|o| o.ops.values().map(|(_, r)| r));
+    totals["capacity_refused"] = json!(org_ops().map(|r| r.capacity).sum::<u64>());
+    totals["expected_denials"] = json!(org_ops().map(|r| r.expected_denials).sum::<u64>());
+    totals["useful_in_window"] = json!(org_ops().map(|r| r.useful_in_window).sum::<u64>());
 
     let mut handler_ms = Map::new();
     for (tool, mut v) in inp.handler {
@@ -2399,7 +2482,7 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
             let mut m = json!({
                 "before_bytes": before,
                 "after_bytes": after,
-                "peak_bytes": peak,
+                "peak_bytes": peak.max(before).max(after),
                 "growth_bytes": after as i64 - before as i64,
             });
             if let Some(r) = inp.wal_restart
@@ -2535,6 +2618,7 @@ async fn phase_unpaced(
                     let took = completed.saturating_duration_since(start);
                     if in_measure_window(start, measure_from, measure_until) {
                         let b = completion_bucket(completed, measure_from, measure_until, bucket_s);
+                        rec.add_offered(&who.org, 1, 0);
                         rec.record_full(&who.org, op, took, took, b, outcome);
                     }
                     n += 1;
@@ -2711,6 +2795,7 @@ async fn drive_paced_phase(
                         let took = completed.saturating_duration_since(start);
                         if in_measure_window(start, measure_from, measure_until) {
                             let b = completion_bucket(completed, measure_from, measure_until, bucket_s);
+                            rec.add_offered(&who.org, 1, 0);
                             rec.record_full(&who.org, op, took, took, b, outcome);
                         }
                         n += 1;
@@ -2729,8 +2814,9 @@ async fn drive_paced_phase(
             let sched_stop = stop.clone();
             let sched_org = org.clone();
             scheduler_handles.push(tokio::spawn(async move {
-                let mut offered_measured = 0u64;
-                let mut dropped_measured = 0u64;
+                // Include ticks never reached by a delayed producer at shutdown.
+                let offered = planned_offers(t0 + phase_off, interval, measure_from, measure_until);
+                let mut queued = 0u64;
                 for (seq, next_tick) in
                     scheduled_ticks_until(t0 + phase_off, interval, measure_until).enumerate()
                 {
@@ -2741,15 +2827,13 @@ async fn drive_paced_phase(
                     if sched_stop.is_cancelled() {
                         break;
                     }
-                    let in_measure = in_measure_window(next_tick, measure_from, measure_until);
-                    if in_measure {
-                        offered_measured += 1;
-                    }
-                    if tx.try_send((next_tick, seq as u64)).is_err() && in_measure {
-                        dropped_measured += 1;
+                    if tx.try_send((next_tick, seq as u64)).is_ok()
+                        && in_measure_window(next_tick, measure_from, measure_until)
+                    {
+                        queued += 1;
                     }
                 }
-                (sched_org, offered_measured, dropped_measured)
+                (sched_org, offered, offered - queued)
             }));
 
             for c_i in 0..a.clients_per_org {
@@ -3231,14 +3315,14 @@ pub(crate) fn summary_markdown(r: &Value) -> String {
         ));
     }
     s.push_str(
-        "| orgs | mode | clients | streams | calls/s | p50 ms | p95 ms | p99 ms | denied | errors | cores busy | peak RSS MiB | WAL growth MiB | stream delay p95 ms |\n\
-         |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| orgs | mode | clients | streams | calls/s | p50 ms | p95 ms | p99 ms | denied | capacity refused | useful in window | errors | cores busy | peak RSS MiB | WAL growth MiB | stream delay p95 ms |\n\
+         |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for p in r["phases"].as_array().into_iter().flatten() {
         let t = &p["totals"];
         let peak = p["rss"]["peak_kb"].as_f64().map(|kb| json!(kb * 1024.0)).unwrap_or(Value::Null);
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             num(&p["orgs"]),
             p["mode"].as_str().unwrap_or("unpaced"),
             num(&p["clients"]),
@@ -3248,6 +3332,8 @@ pub(crate) fn summary_markdown(r: &Value) -> String {
             num(&t["p95_ms"]),
             num(&t["p99_ms"]),
             num(&t["denied"]),
+            num(&t["capacity_refused"]),
+            num(&t["useful_in_window"]),
             num(&t["errors"]),
             num(&p["cpu"]["cores_busy"]),
             mib(&peak),

@@ -251,3 +251,67 @@ isolation runs, and an external HTTP+SSE driver for measuring a remote hub VM:
      resources sit under `phases[].generator`, and stream events are counted by
      generator receive time).
 
+
+## Separate completed calls from useful work
+
+`calls_per_s` counts all completions inside the measurement window. A fast
+refusal still completes a call. For each organization and role,
+`useful_in_window` counts successful ordinary operations completed in the
+window. Divide by the window duration for `useful_per_s`. Check
+`expected_denials` separately for the restricted write probes. A successful
+restricted write is an unexpected success. A policy loader failure or an
+unrelated denial cannot satisfy a probe.
+
+The accounting identities for each organization are
+
+- `offered_calls = calls + dropped_schedule_ticks`
+- `calls = ok + denied + capacity_refused + errors`
+- `calls - completed_in_window` counts drain completions. They contribute
+  to scheduled-time latency but cannot increase useful throughput.
+
+Paced offers include ticks that the producer missed before shutdown.
+Unpaced clients count each call started in the window. Neither path retries
+a refusal. Inspect `by_org.*.outcomes_by_op` for registry, HTTP and board
+results. HTTP 429 and the registry's `organization_limited` verdict count
+as capacity refusals. The registry code must be checked again against the
+implemented controller before the first enabled run. Stream setup is
+separate from calls. Each subscriber attempt contributes to one of
+`opened`, `denied`, `capacity_refused` or `failed`. Successful writes use
+completion-time bucket numbers in `writes_in_window_by_bucket`. A missing
+number means zero progress.
+
+## Offline check of the three fairness reports
+
+Use existing in-process reports only. The
+[organization limits experiment](../organization-limits.md#demonstrate-fairness-before-rollout)
+specifies the measurements. Pin one clean release, runner class, SQLite
+version, settings and seed `0x55414d4958454431` for each set. Use ten
+organizations with 1,000 tasks and 1,000 notes each. Every steady organization
+has four clients at a combined 120 calls per minute and two streams. Warm up
+for 180 seconds and measure for 300 seconds in 30-second buckets. A2 is
+steady. In A3a and A3b the last organization instead uses eight and sixteen
+unpaced clients respectively, with 80% writes and eight stream attempts.
+
+```sh
+python3 scripts/mixed-fairness-selftest.py
+python3 scripts/mixed-fairness.py A2.json A3a.json A3b.json
+```
+
+The checker requires the new counters and one phase per file. It compares
+each peer to the same organization in A2, then aggregates over those nine
+peers only. Both bursts must retain at least 85% of each peer's rate
+for both completed calls and useful work. Read p95 must stay within twice baseline and 200 ms. Write p95 must
+stay within 2.5 times baseline and 500 ms. Stream p95 must stay within
+1,000 ms with no gaps. Failed calls, missing evidence, peer capacity
+refusals, lost ticks, a peak WAL above 64 MiB or any bucket without a
+successful burst write fail the check. Use the sampled peak, including both
+endpoints. A small WAL after checkpoint cannot erase an earlier peak.
+
+An exit of zero covers only the recorded checks. The 50 ms sampler can miss
+shorter peaks. Require independent evidence of disk headroom, internally
+retried burst-induced busy errors below 0.1%, zero unrecovered busy or
+reader-wait errors in the control, no disclosure or panic, and successful
+ledger verification. Retain the disabled control and both disabled bursts.
+After separate authorization, repeat with fixed enabled settings and retain
+all six reports and settings. Compare both quiet runs before interpreting
+relative gains. The checker never dispatches load or authorizes rollout.
