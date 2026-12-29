@@ -47,7 +47,7 @@ fn truthy(v: &Value, k: &str) -> bool {
 
 /// A failed read as a page status: the refusal's own status, never a 500.
 fn failed_status(e: &UaError) -> StatusCode {
-    match crate::api::status_for(e) {
+    match crate::limits::status(e) {
         StatusCode::INTERNAL_SERVER_ERROR => StatusCode::SERVICE_UNAVAILABLE,
         s => s,
     }

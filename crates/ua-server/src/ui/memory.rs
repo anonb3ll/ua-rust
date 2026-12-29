@@ -106,7 +106,7 @@ pub async fn note(ui: Ui, Path(id): Path<String>) -> Response {
     let v = match ui.call_read("memory_get", json!({ "id": id, "count_access": false })).await {
         Ok(v) => v,
         Err(e) => {
-            let status = crate::api::status_for(&e);
+            let status = crate::limits::status(&e);
             let page = MissingPage {
                 page: ui.page("memory", "Note unavailable", Some(super::describe("memory_get", &e))),
                 what: format!("note {id}"),

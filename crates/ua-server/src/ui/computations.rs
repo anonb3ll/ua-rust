@@ -176,7 +176,7 @@ async fn render_detail(ui: &Ui, id: &str, status_code: StatusCode, error: Option
     {
         Ok(v) => v,
         Err(e) => {
-            let status = crate::api::status_for(&e);
+            let status = crate::limits::status(&e);
             let page = MissingPage {
                 page: ui.page(
                     "computations",

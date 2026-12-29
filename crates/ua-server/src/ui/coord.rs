@@ -146,7 +146,7 @@ pub async fn plan(ui: Ui, Path(id): Path<String>) -> Response {
     let v = match ui.call_read("plan_get", json!({ "plan_id": id })).await {
         Ok(v) => v,
         Err(e) => {
-            let status = crate::api::status_for(&e);
+            let status = crate::limits::status(&e);
             let page = MissingPage {
                 page: ui.page("plans", "Plan unavailable", Some(super::describe("plan_get", &e))),
                 what: format!("plan {id}"),
@@ -204,7 +204,7 @@ pub async fn delegation(ui: Ui, Path(id): Path<i64>) -> Response {
     {
         Ok(v) => v,
         Err(e) => {
-            let status = crate::api::status_for(&e);
+            let status = crate::limits::status(&e);
             let page = MissingPage {
                 page: ui.page(
                     "plans",

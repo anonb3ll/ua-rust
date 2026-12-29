@@ -38,14 +38,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
-use ua_core::UaError;
 use ua_core::identity::Transport;
+use ua_core::{Caller, UaError};
+use ua_tools::Spend;
+use ua_tools::org_limits::Work;
 
 use crate::AppState;
 use crate::api::status_for;
 use crate::auth::{AuthIdentity, caller_for, session_key};
 use crate::compat_api::object_body;
 use crate::compat_api::pending;
+use crate::limits;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -97,7 +100,7 @@ fn node_err_body(e: &UaError) -> Value {
 }
 
 fn node_err(e: &UaError) -> Response {
-    (status_for(e), Json(node_err_body(e))).into_response()
+    limits::refused(e).unwrap_or_else(|| (status_for(e), Json(node_err_body(e))).into_response())
 }
 
 /// When a success answers `201 Created`.
@@ -194,7 +197,7 @@ async fn session_credential(
     let mut resp = call(&state, &id, &headers, "node_session_credential", &body).await;
     if resp.status() == StatusCode::OK {
         *resp.status_mut() = StatusCode::CREATED;
-    } else if resp.status() != StatusCode::ACCEPTED {
+    } else if resp.status() != StatusCode::ACCEPTED && !limits::is_refused_response(&resp) {
         let status = resp.status();
         let bytes =
             axum::body::to_bytes(std::mem::take(resp.body_mut()), 64 * 1024).await.unwrap_or_default();
@@ -299,20 +302,29 @@ async fn list(
     headers: HeaderMap,
 ) -> Response {
     let caller = caller_for(&state, &id, session_key(&headers), Transport::Http);
+    // Two reads, one request of the organization's budget.
+    let spend = Spend::Work { operation: "node_list", work: Work::Read };
+    match limits::request(&state, &caller, spend).await {
+        Ok(permit) => limits::holding(permit, list_view(&state, &caller)).await,
+        Err(e) => node_err(&e),
+    }
+}
+
+async fn list_view(state: &AppState, caller: &Caller) -> Response {
     let args = json!({});
-    match state.registry.call(&state.hub, &caller, "node_list", args.clone()).await {
+    match state.registry.call(&state.hub, caller, "node_list", args.clone()).await {
         Ok(mut v) => {
             // Recent work the caller may see; the listing stands without it.
-            let items = state.registry.call(&state.hub, &caller, "node_items", json!({ "limit": 25 })).await;
+            let items = state.registry.call(&state.hub, caller, "node_items", json!({ "limit": 25 })).await;
             v["recent_items"] = items.map(|i| i["items"].clone()).unwrap_or_else(|_| json!([]));
             Json(v).into_response()
         }
         Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
-        Err(e) => {
+        Err(e) => limits::refused(&e).unwrap_or_else(|| {
             let mut body = node_err_body(&e);
             body["nodes"] = json!([]);
             (status_for(&e), Json(body)).into_response()
-        }
+        }),
     }
 }
 

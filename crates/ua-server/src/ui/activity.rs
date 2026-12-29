@@ -159,11 +159,11 @@ async fn backfill(ui: &Ui, prefix: &str) -> Result<Vec<EventRow>, String> {
     if !ui.may("event_log_query") {
         return Err(format!("event_log_query is not available to your profile ({})", ui.caller.profile));
     }
+    let newest = |c: &rusqlite::Connection| {
+        Ok(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| r.get(0))?)
+    };
     let max: i64 = ui
-        .state
-        .hub
-        .db()
-        .read_async(|c| Ok(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| r.get(0))?))
+        .held(ui.state.hub.db().read_async(newest))
         .await
         .map_err(|e| crate::ui::describe("event_log_query", &e))?;
     let mut args = json!({ "after_seq": (max - BACKFILL_SCAN).max(0), "limit": BACKFILL_SCAN });
@@ -190,11 +190,13 @@ pub async fn stream(ui: Ui, headers: HeaderMap, Query(q): Query<ActivityQuery>) 
     let resume = events::resume_point(&headers, None);
     let auth = events::StreamAuth::from_request(&headers, &ui.caller, "/ui/activity/stream");
     let viewer_org = ui.caller.org_id.clone();
-    match events::open(&ui.state, &ui.caller, auth, scope, resume).await {
+    match ui.held(events::open(&ui.state, &ui.caller, auth, scope, resume)).await {
         Ok(stream) => Sse::new(stream.map(move |item| sse_row(item, &viewer_org)))
             .keep_alive(KeepAlive::default())
             .into_response(),
-        Err(e) => (crate::api::status_for(&e), super::describe("event_log_query", &e)).into_response(),
+        Err(e) => crate::limits::refused(&e).unwrap_or_else(|| {
+            (crate::api::status_for(&e), super::describe("event_log_query", &e)).into_response()
+        }),
     }
 }
 

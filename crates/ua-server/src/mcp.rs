@@ -37,11 +37,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use ua_core::identity::Transport;
 use ua_core::{Caller, UaError};
-use ua_tools::ToolDef;
 use ua_tools::grant::{self, SessionGrant};
+use ua_tools::org_limits::Work;
+use ua_tools::{Spend, ToolDef};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
+use crate::limits;
 use crate::mcp_handles::{HandleMintError, HandleVerifyError, McpHandleRegistry};
 use crate::mcp_mrtr::{INVALID_REQUEST_STATE_MESSAGE, MAX_MRTR_APPROVAL_ROUNDS, MrtrCallBinding};
 use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
@@ -300,7 +302,7 @@ impl UaMcp {
             }
             Err(e) => {
                 record_mcp_error_code(&tracing::Span::current(), e.code());
-                CallToolResult::structured_error(e.to_json()).into()
+                CallToolResult::structured_error(limits::error_json(&e)).into()
             }
         }
     }
@@ -417,7 +419,7 @@ impl UaMcp {
         let span = tracing::Span::current();
         self.state
             .calls
-            .spawn(call.instrument(span))
+            .spawn(limits::carried(call.instrument(span)))
             .await
             .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
     }
@@ -876,11 +878,12 @@ fn short_hash(hash: &str) -> &str {
 
 /// Map a governed [`UaError`] to an MCP JSON-RPC error, preserving `not_found`
 /// as `RESOURCE_NOT_FOUND` (`-32002`) and attaching the exact `UaError::to_json`
-/// payload in `data` so callers observe identical semantics to `tools/call`.
+/// payload in `data` so callers observe identical semantics to `tools/call`
+/// (with the fields of a refusal by the organization's budget beside it).
 fn ua_error_to_mcp(err: UaError) -> ErrorData {
     let code = err.code();
     let msg = err.to_string();
-    let data = Some(err.to_json());
+    let data = Some(limits::error_json(&err));
     match code {
         "not_found" => ErrorData::resource_not_found(msg, data),
         "invalid_argument" => ErrorData::invalid_params(msg, data),
@@ -1042,60 +1045,43 @@ impl ServerHandler for UaMcp {
                 // Only clone arguments when this call could actually seal an MRTR requestState.
                 let mrtr_args = can_seal_mrtr.then(|| args.clone());
 
-                let handle_ctx = ctx
-                    .extensions
-                    .get::<axum::http::request::Parts>()
-                    .and_then(|p| p.extensions.get::<Mcp2026HandleContext>().cloned());
+                // The call's budget, before a handle is minted or a task row
+                // written for it. The call itself then rides on it.
+                let spend = Spend::Call { name: &request.name, args: &args };
+                let permit = match limits::request(&self.state, &self.caller(&ctx), spend).await {
+                    Ok(permit) => permit,
+                    Err(e) => {
+                        return Ok(self.map_tool_call_result(&ctx, &request.name, None, next_round, Err(e)));
+                    }
+                };
+                limits::holding(permit, async {
+                    let handle_ctx = ctx
+                        .extensions
+                        .get::<axum::http::request::Parts>()
+                        .and_then(|p| p.extensions.get::<Mcp2026HandleContext>().cloned());
 
-                // Explicit opt-in mint on `profile_activate` / `session_start` when
-                // running on MCP 2026-07-28 with `mcp_stateless_handles_enabled = true`
-                // and no `X-UA-Context-Handle` header was provided.
-                if (request.name == "profile_activate" || request.name == "session_start")
-                    && let Some(ref hctx) = handle_ctx
-                    && hctx.active_handle_hash.is_none()
-                    && hctx.eligible
-                {
-                    match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
-                        Ok(minted) => {
-                            let minted_digest = sha256_prefix_16(&minted.handle_hash);
-                            tracing::Span::current().record("mcp.session.id", minted_digest.as_str());
-                            let result = self
-                                .invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash))
-                                .await;
-                            if result.is_ok() || !minted.newly_minted {
-                                hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
-                            } else {
-                                hctx.registry
-                                    .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
+                    // Explicit opt-in mint on `profile_activate` / `session_start` when
+                    // running on MCP 2026-07-28 with `mcp_stateless_handles_enabled = true`
+                    // and no `X-UA-Context-Handle` header was provided.
+                    if (request.name == "profile_activate" || request.name == "session_start")
+                        && let Some(ref hctx) = handle_ctx
+                        && hctx.active_handle_hash.is_none()
+                        && hctx.eligible
+                    {
+                        match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
+                            Ok(minted) => {
+                                let minted_digest = sha256_prefix_16(&minted.handle_hash);
+                                tracing::Span::current().record("mcp.session.id", minted_digest.as_str());
+                                let result = self
+                                    .invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash))
                                     .await;
-                            }
-                            return Ok(self.map_tool_call_result(
-                                &ctx,
-                                &request.name,
-                                mrtr_args.as_ref(),
-                                next_round,
-                                result,
-                            ));
-                        }
-                        Err(HandleMintError::LiveHandleExistsElsewhere) => {
-                            if request.name == "session_start" {
-                                // Plain `session_start` without an `X-UA-Context-Handle`
-                                // header is not an explicit handle request; when a live
-                                // handle already exists in SQLite (e.g. after hub restart)
-                                // and the caller did not present a handle, run
-                                // `session_start` without a handle (same as flag off —
-                                // not a downgrade because no handle was presented) and
-                                // note the existing handle in the payload.
-                                let result = self.invoke(&ctx, &request.name, args).await;
-                                let result = result.map(|mut v| {
-                                    if let Some(obj) = v.as_object_mut() {
-                                        obj.insert(
-                                            "context_handle_note".into(),
-                                            json!(HANDLE_CONFLICT_MESSAGE),
-                                        );
-                                    }
-                                    v
-                                });
+                                if result.is_ok() || !minted.newly_minted {
+                                    hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
+                                } else {
+                                    hctx.registry
+                                        .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
+                                        .await;
+                                }
                                 return Ok(self.map_tool_call_result(
                                     &ctx,
                                     &request.name,
@@ -1104,75 +1090,106 @@ impl ServerHandler for UaMcp {
                                     result,
                                 ));
                             }
-                            hctx.set_outcome(HandleResponseOutcome::Conflict409);
-                            return Err(ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None));
-                        }
-                        Err(HandleMintError::OrgInactiveOrDenied(msg)) => {
-                            record_mcp_error_code(&tracing::Span::current(), "denied");
-                            return Ok(CallToolResult::structured_error(
-                                UaError::denied("org_inactive", msg).to_json(),
-                            )
-                            .into());
-                        }
-                        Err(HandleMintError::Internal(msg)) => {
-                            record_mcp_error_code(&tracing::Span::current(), "internal");
-                            return Ok(
-                                CallToolResult::structured_error(UaError::internal(msg).to_json()).into()
-                            );
+                            Err(HandleMintError::LiveHandleExistsElsewhere) => {
+                                if request.name == "session_start" {
+                                    // Plain `session_start` without an `X-UA-Context-Handle`
+                                    // header is not an explicit handle request; when a live
+                                    // handle already exists in SQLite (e.g. after hub restart)
+                                    // and the caller did not present a handle, run
+                                    // `session_start` without a handle (same as flag off —
+                                    // not a downgrade because no handle was presented) and
+                                    // note the existing handle in the payload.
+                                    let result = self.invoke(&ctx, &request.name, args).await;
+                                    let result = result.map(|mut v| {
+                                        if let Some(obj) = v.as_object_mut() {
+                                            obj.insert(
+                                                "context_handle_note".into(),
+                                                json!(HANDLE_CONFLICT_MESSAGE),
+                                            );
+                                        }
+                                        v
+                                    });
+                                    return Ok(self.map_tool_call_result(
+                                        &ctx,
+                                        &request.name,
+                                        mrtr_args.as_ref(),
+                                        next_round,
+                                        result,
+                                    ));
+                                }
+                                hctx.set_outcome(HandleResponseOutcome::Conflict409);
+                                return Err(ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None));
+                            }
+                            Err(HandleMintError::OrgInactiveOrDenied(msg)) => {
+                                record_mcp_error_code(&tracing::Span::current(), "denied");
+                                return Ok(CallToolResult::structured_error(
+                                    UaError::denied("org_inactive", msg).to_json(),
+                                )
+                                .into());
+                            }
+                            Err(HandleMintError::Internal(msg)) => {
+                                record_mcp_error_code(&tracing::Span::current(), "internal");
+                                return Ok(CallToolResult::structured_error(
+                                    UaError::internal(msg).to_json(),
+                                )
+                                .into());
+                            }
                         }
                     }
-                }
 
-                let client_supports_tasks =
-                    ctx.client_capabilities().is_some_and(|caps| caps.supports_tasks());
-                let is_task_eligible =
-                    self.state.registry.get(&request.name).is_some_and(|def| def.task_eligible);
+                    let client_supports_tasks =
+                        ctx.client_capabilities().is_some_and(|caps| caps.supports_tasks());
+                    let is_task_eligible =
+                        self.state.registry.get(&request.name).is_some_and(|def| def.task_eligible);
 
-                if is_http_2026
-                    && cfg.mcp_tasks_extension_enabled
-                    && client_supports_tasks
-                    && is_task_eligible
-                {
-                    let identity = self.identity(&ctx);
-                    let owner = CallerOwner::from_identity(&identity)
-                        .map_err(|msg| ErrorData::invalid_request(msg, None))?;
-                    let spawn_req = TaskSpawnRequest {
-                        identity,
-                        owner,
-                        caller: self.caller(&ctx),
-                        grant: self.grant(&ctx),
-                        session_anchor: self.session_anchor(&ctx, None),
-                        provenance: self.provenance(&ctx),
-                        tool_name: request.name.to_string(),
-                        args,
-                    };
-                    return match self.state.tasks.spawn_task(spawn_req).await? {
-                        TaskSpawnOutcome::Task(created) => {
-                            let current = tracing::Span::current();
-                            current.record("ua.mcp.task_status", bounded_task_status(created.task.status));
-                            record_mcp_ok(&current);
-                            Ok(CallToolResponse::Task(*created))
-                        }
-                        TaskSpawnOutcome::SyncResult(result) => Ok(self.map_tool_call_result(
-                            &ctx,
-                            &request.name,
-                            mrtr_args.as_ref(),
-                            next_round,
-                            result,
-                        )),
-                    };
-                }
+                    if is_http_2026
+                        && cfg.mcp_tasks_extension_enabled
+                        && client_supports_tasks
+                        && is_task_eligible
+                    {
+                        let identity = self.identity(&ctx);
+                        let owner = CallerOwner::from_identity(&identity)
+                            .map_err(|msg| ErrorData::invalid_request(msg, None))?;
+                        let spawn_req = TaskSpawnRequest {
+                            identity,
+                            owner,
+                            caller: self.caller(&ctx),
+                            grant: self.grant(&ctx),
+                            session_anchor: self.session_anchor(&ctx, None),
+                            provenance: self.provenance(&ctx),
+                            tool_name: request.name.to_string(),
+                            args,
+                        };
+                        return match self.state.tasks.spawn_task(spawn_req).await? {
+                            TaskSpawnOutcome::Task(created) => {
+                                let current = tracing::Span::current();
+                                current
+                                    .record("ua.mcp.task_status", bounded_task_status(created.task.status));
+                                record_mcp_ok(&current);
+                                Ok(CallToolResponse::Task(*created))
+                            }
+                            TaskSpawnOutcome::SyncResult(result) => Ok(self.map_tool_call_result(
+                                &ctx,
+                                &request.name,
+                                mrtr_args.as_ref(),
+                                next_round,
+                                result,
+                            )),
+                        };
+                    }
 
-                let result = self.invoke(&ctx, &request.name, args).await;
-                if request.name == "session_end"
-                    && result.is_ok()
-                    && let Some(ref hctx) = handle_ctx
-                    && let Some(ref hash) = hctx.active_handle_hash
-                {
-                    hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
-                    hctx.set_outcome(HandleResponseOutcome::Revoked);
-                }
-                Ok(self.map_tool_call_result(&ctx, &request.name, mrtr_args.as_ref(), next_round, result))
+                    let result = self.invoke(&ctx, &request.name, args).await;
+                    if request.name == "session_end"
+                        && result.is_ok()
+                        && let Some(ref hctx) = handle_ctx
+                        && let Some(ref hash) = hctx.active_handle_hash
+                    {
+                        hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
+                        hctx.set_outcome(HandleResponseOutcome::Revoked);
+                    }
+                    Ok(self.map_tool_call_result(&ctx, &request.name, mrtr_args.as_ref(), next_round, result))
+                })
+                .await
             }
             .await;
             if let Err(ref err) = result {
@@ -1198,7 +1215,12 @@ impl ServerHandler for UaMcp {
                 let identity = self.identity(&ctx);
                 let owner = CallerOwner::from_identity(&identity)
                     .map_err(|msg| ErrorData::invalid_request(msg, None))?;
-                self.state.tasks.get_task(&identity, &owner, &request.task_id).await
+                // One read, before the row is loaded. The upkeep of this one
+                // task ([`McpTaskBridge::get_task`]) rides on it.
+                let spend = Spend::Work { operation: "tasks/get", work: Work::Read };
+                let permit =
+                    limits::request(&self.state, &self.caller(&ctx), spend).await.map_err(ua_error_to_mcp)?;
+                limits::holding(permit, self.state.tasks.get_task(&identity, &owner, &request.task_id)).await
             }
             .await;
             let current = tracing::Span::current();
@@ -1230,19 +1252,21 @@ impl ServerHandler for UaMcp {
                 let grant = self.grant(&ctx);
                 let session_anchor = self.session_anchor(&ctx, None);
                 let provenance = self.provenance(&ctx);
-                self.state
-                    .tasks
-                    .update_task(
-                        &identity,
-                        &owner,
-                        caller,
-                        grant,
-                        session_anchor,
-                        provenance,
-                        &request.task_id,
-                        &request.input_responses,
-                    )
-                    .await
+                // The write the resumed workflow needs, before the row is
+                // loaded: a refusal leaves the task waiting for this call.
+                let spend = Spend::Work { operation: "workflow_run", work: Work::Write };
+                let permit = limits::request(&self.state, &caller, spend).await.map_err(ua_error_to_mcp)?;
+                let update = self.state.tasks.update_task(
+                    &identity,
+                    &owner,
+                    caller,
+                    grant,
+                    session_anchor,
+                    provenance,
+                    &request.task_id,
+                    &request.input_responses,
+                );
+                limits::holding(permit, update).await
             }
             .await;
             record_mcp_result(&tracing::Span::current(), &result);
