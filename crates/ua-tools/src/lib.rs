@@ -587,6 +587,9 @@ pub fn schema_parts() -> Vec<Part> {
     // Exact run-attempt binding columns on deliverable revisions, handoff
     // bindings, and policy authorizations (`attempt_binding.v1`, task `#3397` S2).
     parts.push(ua_store::attempt_binding::SCHEMA.into());
+    // The `approver` profile in organizations that never chose their own list
+    // (`organization.v2.approver_profile`, docs/profiles.md, task #3448).
+    parts.push(ua_store::org::APPROVER_PROFILE_PART.into());
     parts
 }
 

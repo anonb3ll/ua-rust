@@ -2191,7 +2191,7 @@ There are three levels of authority, and every rule below names one:
 
 | Concept | Where | What it actually is |
 |---|---|---|
-| Profiles | `ua-core/src/profiles.rs`, `profiles.json` | A **capability overlay**. Decides which tools a session can see. Ten profiles: `public`, `remote-assistant`, `remote-vault-curator`, `research`, `acp-session`, `operator`, `reviewer`, `developer`, `lead`, `coordinator`. `Profile::rank` orders them for display only; it does **not** order capability (`operator`, rank 4, sees `approval_resolve`, which `lead`, rank 7, does not). |
+| Profiles | `ua-core/src/profiles.rs`, `profiles.json` | A **capability overlay**. Decides which tools a session can see. Ten profiles (an eleventh, `approver`, came with task #3448): `public`, `remote-assistant`, `remote-vault-curator`, `research`, `acp-session`, `operator`, `reviewer`, `developer`, `lead`, `coordinator`. `Profile::rank` orders them for display only; it does **not** order capability (`operator`, rank 4, sees `approval_resolve`, which `lead`, rank 7, does not). |
 | Agents | `agents` table | A **flat roster** of identity labels (`label` is the primary key). No owner, no reporting line, no grouping. |
 | Organization | — | **Does not exist as a concept.** Verified at `28fdf58`: `Caller` has no organization, and no tool scopes by one. Two tables already carry a nullable, unused `org_id`: `harness_config_bundles` and `harness_config_proposals` (`harness_config/mod.rs`). |
 
@@ -2463,13 +2463,39 @@ which records an `agent.org.settings` ledger event with the old and new values:
 
 | Setting | Default | Who changes it |
 |---|---|---|
-| `allowed_profiles` | `'default'`: all ten; new orgs: `public`, `remote-assistant`, `research`, `acp-session`, `reviewer`, `developer`, `lead` | hub owners only |
+| `allowed_profiles` | `'default'`: all; new orgs: `public`, `remote-assistant`, `research`, `acp-session`, `reviewer`, `developer`, `lead`, `approver` | `org_owner`, always with an approval |
 | `memory_default_visibility` | `'private'`; `'org'` for `'default'` | `org_admin` |
 | `self_organization` | on | `org_admin` |
 | `proposal_daily_limit` | 10 | `org_admin` |
 | `approval_roles` | `["org_owner"]` | `org_owner` only; writer roles `org_owner`, `org_admin`, `team_lead`, `member`, never `auditor`, at least one |
 | `memory_consolidator_label` | none | `org_admin`; must be an agent of the org |
 | `allow_remote_embedder` | off | `org_owner` (currently uses transitional `Authority::Operator` + `always_gated`; must map to `OrgRole { min: OrgOwner }`, not `OrgAdmin`, when memberships land) |
+
+An `org_owner` whose membership names no profile gets `approver` when the list
+allows it (`coordinator` comes first), so an owner can decide approvals from the
+start. `approver` is a ceiling on tools, not a right to approve:
+`approval_resolve` checks the person, the active membership, the organization
+and `approval_roles` on every call. Under the default list it is the owner's
+alone: another role added to `approval_roles` is still refused, because its
+profile does not allow the tool. A hub owner in the default organization keeps
+the profile the hub configuration names.
+
+`org_create` writes the default above; the column's own `DEFAULT` in the schema
+is the list from before `approver` and stays as it was released.
+`organization.v2.approver_profile` added `approver` to every organization that
+still held that older list, in any order. A list somebody had changed was left
+alone. An older build does not know the name: an owner is refused again, as
+before.
+
+`org_settings_update` refuses (`no_approver`) a change of `allowed_profiles` or
+`approval_roles` after which no approver role would get a profile that allows
+`approval_resolve`. An organization that is already in that state, or was
+created with such a list, cannot repair it: the change itself waits for an
+approval, and a hub owner cannot decide another organization's approvals (task
+#3456). One more change can leave it there: the organization's own `approver`
+profile, which replaces the built-in one and cannot carry `approval_resolve`.
+`profile_definition_put` and `profile_definition_rollback` do not check for
+this (task #3458). Only a rehearsal store has a second organization today.
 
 ## Authority checks
 

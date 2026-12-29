@@ -162,13 +162,14 @@ page says so.
 
 Who may decide is the rule of `approval_resolve`, in the browser too: in an
 organization other than the default one, a person whose role is in its
-`approval_roles` and whose profile allows the tool. The default
-`allowed_profiles` of a new organization give its owner `lead`, which does not,
-so a hub owner must allow a wider profile there first. The approval's own page says
+`approval_roles` and whose profile allows the tool. A new organization's owner
+has such a profile (`approver`) from the start; another role that is added to
+`approval_roles` does not yet ([organization settings](organization.md#organization-settings)). The approval's own page says
 beforehand why a person may not approve it. A person whose access is read only
 (an auditor, or an owner of a suspended organization) or whose profile leaves
 out the queue reads the approvals below it and is told that nothing waits for
-them.
+them. The page stops asking after such a refusal, so a role or profile that is
+widened later shows after a reload.
 
 The page keeps one live stream, which names the approval, question and task
 events it needs (`/api/events/stream?channels=…`), and the polling fallback.

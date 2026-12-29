@@ -47,7 +47,7 @@ pub fn is_profile_definition_write_tool(tool: &str) -> bool {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {
-    /// Include the 10 compiled built-in profiles in the listing (default `true`).
+    /// Include the 11 compiled built-in profiles in the listing (default `true`).
     #[serde(default = "default_true")]
     include_builtins: bool,
 }

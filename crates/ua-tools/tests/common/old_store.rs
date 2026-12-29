@@ -140,5 +140,6 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::mcp_tasks::TENANT_PART.name);
     names.push(ua_tools::policy_binding::SCHEMA.name);
     names.push(ua_store::attempt_binding::SCHEMA.name);
+    names.push(ua_store::org::APPROVER_PROFILE_PART.name);
     names
 }
