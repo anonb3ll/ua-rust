@@ -10,8 +10,7 @@ use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, Ua
 use ua_tools::{Hub, Registry, builtin_registry};
 
 fn test_hub() -> (Hub, Registry) {
-    let mut cfg = Config::default();
-    cfg.human_identities = vec!["hub-owner".into()];
+    let cfg = Config { human_identities: vec!["hub-owner".into()], ..Config::default() };
     let hub = Hub::in_memory(cfg).unwrap();
     ua_tools::people::bootstrap(&hub).unwrap();
     (hub, builtin_registry())
