@@ -204,3 +204,31 @@ Pending the first Actions run.
 | 100,000 | 1 | | | | | | |
 | 100,000 | 8 | | | | | | |
 | 100,000 | 32 | | | | | | |
+
+## Shared-cell multi-organization and external driver mode
+
+`bench_mixed` also supports paced multi-organization scaling, noisy-neighbor
+isolation runs, and an external HTTP+SSE driver for measuring a remote hub VM:
+
+- **Multi-organization paced scaling (`--orgs`, `--tasks-per-org`,
+  `--notes-per-org`, `--rate-per-org`, `--bucket-s`):** seeds `N` synthetic
+  organizations (`default`, `org-b`, `org-3`..`org-N`) and drives a fixed
+  scheduled offered load per organization (default 70% reads, 25% writes, 5%
+  policy-denied writes). Records coordinated-omission-free scheduled-time
+  latency (`completed_at - scheduled_at`) alongside `service_p95_ms`, per-org
+  breakdowns (`by_org`), time-series buckets (`buckets[]`),
+  `plateau_degradation_pct` (to detect shared-core CPU burst decay), and Linux
+  `/proc/stat` `steal_pct`.
+- **Noisy-neighbor burst (`--burst-orgs`, `--burst-clients`, `--burst-sse`):**
+  designates the trailing `K` organizations as unpaced write-heavy bursters
+  (80% writes, 20% reads) while the remaining organizations run paced steady
+  traffic as victims, reporting `roles.victim` and `roles.burster` separately
+  (including per-role SSE delay and gaps).
+- **Second-machine external driver (`seed-db` + `--target-url` +
+  `--credentials-file`):** on a VM sizing run, run `bench_mixed seed-db` to
+  generate a disposable database, policy file, and synthetic credentials
+  manifest for the measured hub VM, then run `bench_mixed --target-url <URL>
+  --credentials-file <FILE>` from a **second machine** over real network
+  HTTP+SSE sockets. Running the load generator on a separate host keeps the
+  measured VM's sustained CPU share and memory dedicated strictly to `ua serve`.
+
