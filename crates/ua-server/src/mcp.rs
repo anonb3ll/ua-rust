@@ -269,7 +269,16 @@ impl UaMcp {
                 };
 
                 let identity = self.identity(ctx);
-                let owner = CallerOwner::from_identity(&identity);
+                let owner = match CallerOwner::from_identity(&identity) {
+                    Ok(owner) => owner,
+                    Err(msg) => {
+                        record_mcp_error_code(&tracing::Span::current(), "denied");
+                        return CallToolResult::structured_error(
+                            UaError::denied("oauth_grant_missing", msg).to_json(),
+                        )
+                        .into();
+                    }
+                };
                 let binding =
                     MrtrCallBinding { org_id: &identity.org_id, owner: &owner, tool_name, args: saved_args };
 
@@ -995,7 +1004,8 @@ impl ServerHandler for UaMcp {
                         return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
                     }
                     let identity = self.identity(&ctx);
-                    let owner = CallerOwner::from_identity(&identity);
+                    let owner = CallerOwner::from_identity(&identity)
+                        .map_err(|msg| ErrorData::invalid_request(msg, None))?;
                     let binding = MrtrCallBinding {
                         org_id: &identity.org_id,
                         owner: &owner,
@@ -1124,7 +1134,8 @@ impl ServerHandler for UaMcp {
                     && is_task_eligible
                 {
                     let identity = self.identity(&ctx);
-                    let owner = CallerOwner::from_identity(&identity);
+                    let owner = CallerOwner::from_identity(&identity)
+                        .map_err(|msg| ErrorData::invalid_request(msg, None))?;
                     let spawn_req = TaskSpawnRequest {
                         identity,
                         owner,
@@ -1185,7 +1196,8 @@ impl ServerHandler for UaMcp {
                     return Err(ErrorData::method_not_found::<GetTaskMethod>());
                 }
                 let identity = self.identity(&ctx);
-                let owner = CallerOwner::from_identity(&identity);
+                let owner = CallerOwner::from_identity(&identity)
+                    .map_err(|msg| ErrorData::invalid_request(msg, None))?;
                 self.state.tasks.get_task(&identity, &owner, &request.task_id).await
             }
             .await;
@@ -1212,7 +1224,8 @@ impl ServerHandler for UaMcp {
                     return Err(ErrorData::method_not_found::<UpdateTaskMethod>());
                 }
                 let identity = self.identity(&ctx);
-                let owner = CallerOwner::from_identity(&identity);
+                let owner = CallerOwner::from_identity(&identity)
+                    .map_err(|msg| ErrorData::invalid_request(msg, None))?;
                 let caller = self.caller(&ctx);
                 let grant = self.grant(&ctx);
                 let session_anchor = self.session_anchor(&ctx, None);
@@ -1251,7 +1264,8 @@ impl ServerHandler for UaMcp {
                     return Err(ErrorData::method_not_found::<CancelTaskMethod>());
                 }
                 let identity = self.identity(&ctx);
-                let owner = CallerOwner::from_identity(&identity);
+                let owner = CallerOwner::from_identity(&identity)
+                    .map_err(|msg| ErrorData::invalid_request(msg, None))?;
                 let caller = self.caller(&ctx);
                 let grant = self.grant(&ctx);
                 let session_anchor = self.session_anchor(&ctx, None);
@@ -1640,7 +1654,12 @@ async fn guard_mcp_session(State(guard): State<McpGuardState>, mut req: Request,
         .get::<AuthIdentity>()
         .cloned()
         .unwrap_or_else(|| AuthIdentity::in_default(LOCAL_LABEL, ua_core::ActorKind::Anonymous, false));
-    let owner = CallerOwner::from_identity(&identity);
+    let owner = match CallerOwner::from_identity(&identity) {
+        Ok(owner) => owner,
+        Err(msg) => {
+            return jsonrpc_status_response(StatusCode::UNAUTHORIZED, ErrorData::invalid_request(msg, None));
+        }
+    };
 
     if is_2026_or_later {
         // X-UA-Session is never accepted as a 2026-07-28 handle or verified anchor.

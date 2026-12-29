@@ -67,20 +67,22 @@ tokio::task_local! {
 /// Non-secret cryptographic ownership binding for one authenticated MCP HTTP caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerOwner {
-    /// 64-char hex SHA-256 digest of `(org_id, verified, auth_class, kind, label, grant)`.
+    /// 64-char hex SHA-256 digest of
+    /// `(org_id, verified, auth_class, kind, label, grant, oauth_grant_digest)`
+    /// under domain `ua-mcp-owner-v2`.
     pub owner_key: String,
     /// Optional 64-char hex SHA-256 digest of `(principal_kind, principal_id)`.
     pub principal_digest: Option<String>,
 }
 
 impl CallerOwner {
-    /// Derive a deterministic, non-secret ownership digest from `id`.
+    /// Derive a deterministic, non-secret ownership digest from `id` under
+    /// domain `ua-mcp-owner-v2`.
     /// Never includes raw bearer tokens or secret material.
-    pub fn from_identity(id: &AuthIdentity) -> Self {
-        let mut h = Sha256::new();
-        h.update(b"ua-mcp-owner-v1\0");
-        hash_len_prefixed(&mut h, id.org_id.as_bytes());
-        h.update([u8::from(id.verified)]);
+    ///
+    /// Fails closed if an OAuth identity is missing a non-empty
+    /// `oauth_grant_id`, or if a non-OAuth identity carries `oauth_grant_id`.
+    pub fn from_identity(id: &AuthIdentity) -> Result<Self, &'static str> {
         let auth_class = if id.grant.is_some() {
             "session_credential"
         } else if id.hub_bearer {
@@ -90,6 +92,28 @@ impl CallerOwner {
         } else {
             "anonymous"
         };
+        let oauth_grant_digest = match auth_class {
+            "oauth" => {
+                let fid = id
+                    .oauth_grant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("oauth caller missing grant family_id")?;
+                Some(ua_store::mcp_handles::oauth_grant_digest(&id.org_id, fid))
+            }
+            _ => {
+                if id.oauth_grant_id.is_some() {
+                    return Err("non-oauth caller unexpectedly carries oauth_grant_id");
+                }
+                None
+            }
+        };
+
+        let mut h = Sha256::new();
+        h.update(b"ua-mcp-owner-v2\0");
+        hash_len_prefixed(&mut h, id.org_id.as_bytes());
+        h.update([u8::from(id.verified)]);
         hash_len_prefixed(&mut h, auth_class.as_bytes());
         let kind_json = serde_json::to_string(&id.kind).unwrap_or_default();
         hash_len_prefixed(&mut h, kind_json.as_bytes());
@@ -103,12 +127,21 @@ impl CallerOwner {
                 h.update([0u8]);
             }
         }
+        match &oauth_grant_digest {
+            Some(digest) => {
+                h.update([1u8]);
+                hash_len_prefixed(&mut h, digest.as_bytes());
+            }
+            None => {
+                h.update([0u8]);
+            }
+        }
         let owner_key = hex::encode(h.finalize());
 
         let principal_digest =
             id.principal.as_ref().map(|(kind, pid)| ua_store::mcp_handles::principal_digest(*kind, pid));
 
-        Self { owner_key, principal_digest }
+        Ok(Self { owner_key, principal_digest })
     }
 
     /// True when `self` is authorized to access a session bound to
@@ -737,21 +770,57 @@ mod tests {
             org_id: org.into(),
             principal: principal_id.map(|id| (PrincipalKind::Agent, id.into())),
             hub_bearer: true,
+            oauth_grant_id: None,
+            oauth_client_id: None,
+            transport: crate::uds::Transport::Tcp,
+        }
+    }
+
+    fn oauth_identity(org: &str, label: &str, principal_id: Option<&str>, family_id: &str) -> AuthIdentity {
+        AuthIdentity {
+            label: label.into(),
+            kind: ActorKind::Agent,
+            verified: true,
+            grant: None,
+            org_id: org.into(),
+            principal: principal_id.map(|id| (PrincipalKind::Agent, id.into())),
+            hub_bearer: false,
+            oauth_grant_id: Some(family_id.into()),
+            oauth_client_id: Some("client-1".into()),
             transport: crate::uds::Transport::Tcp,
         }
     }
 
     #[test]
     fn caller_owner_distinguishes_org_label_auth_class_principal_and_grant() {
-        let a_default = CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1")));
-        let a_org_b = CallerOwner::from_identity(&agent_identity("org-b", "builder-1", Some("ag-1")));
-        let a_other_label = CallerOwner::from_identity(&agent_identity("default", "builder-2", Some("ag-1")));
+        let a_default = CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1")))
+            .expect("hub_bearer owner");
+        let a_org_b = CallerOwner::from_identity(&agent_identity("org-b", "builder-1", Some("ag-1")))
+            .expect("org-b owner");
+        let a_other_label = CallerOwner::from_identity(&agent_identity("default", "builder-2", Some("ag-1")))
+            .expect("other label owner");
         let a_other_principal =
-            CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-2")));
+            CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-2")))
+                .expect("other principal owner");
 
-        let mut oauth_id = agent_identity("default", "builder-1", Some("ag-1"));
-        oauth_id.hub_bearer = false;
-        let a_oauth = CallerOwner::from_identity(&oauth_id);
+        let a_oauth_1 =
+            CallerOwner::from_identity(&oauth_identity("default", "builder-1", Some("ag-1"), "fam-1"))
+                .expect("oauth grant 1");
+        let a_oauth_2 =
+            CallerOwner::from_identity(&oauth_identity("default", "builder-1", Some("ag-1"), "fam-2"))
+                .expect("oauth grant 2");
+
+        // OAuth identity without a grant family_id (or blank) must fail closed.
+        let mut oauth_missing = agent_identity("default", "builder-1", Some("ag-1"));
+        oauth_missing.hub_bearer = false;
+        assert!(CallerOwner::from_identity(&oauth_missing).is_err());
+        oauth_missing.oauth_grant_id = Some("   ".into());
+        assert!(CallerOwner::from_identity(&oauth_missing).is_err());
+
+        // Contradictory non-OAuth identity carrying oauth_grant_id also fails closed.
+        let mut bearer_with_oauth = agent_identity("default", "builder-1", Some("ag-1"));
+        bearer_with_oauth.oauth_grant_id = Some("fam-1".into());
+        assert!(CallerOwner::from_identity(&bearer_with_oauth).is_err());
 
         let mut grant_id_1 = agent_identity("default", "builder-1", Some("ag-1"));
         grant_id_1.hub_bearer = false;
@@ -761,7 +830,7 @@ mod tests {
             binding: GrantBinding::NodeItem { item_id: "nd-1".into() },
             task_id: Some(10),
         }));
-        let a_grant_1 = CallerOwner::from_identity(&grant_id_1);
+        let a_grant_1 = CallerOwner::from_identity(&grant_id_1).expect("session grant 1");
 
         let mut grant_id_2 = grant_id_1.clone();
         grant_id_2.grant = Some(Arc::new(SessionGrant {
@@ -770,20 +839,64 @@ mod tests {
             binding: GrantBinding::NodeItem { item_id: "nd-2".into() },
             task_id: Some(11),
         }));
-        let a_grant_2 = CallerOwner::from_identity(&grant_id_2);
+        let a_grant_2 = CallerOwner::from_identity(&grant_id_2).expect("session grant 2");
 
         assert_ne!(a_default.owner_key, a_org_b.owner_key);
         assert_ne!(a_default.owner_key, a_other_label.owner_key);
-        assert_ne!(a_default.owner_key, a_oauth.owner_key);
+        assert_ne!(a_default.owner_key, a_oauth_1.owner_key);
+        assert_ne!(a_oauth_1.owner_key, a_oauth_2.owner_key);
         assert_ne!(a_default.owner_key, a_grant_1.owner_key);
         assert_ne!(a_grant_1.owner_key, a_grant_2.owner_key);
         assert!(!a_other_principal.matches(&a_default.owner_key, &a_default.principal_digest));
 
         // Unpinned session upgrades when the same verified identity gains an immutable principal id,
         // while a pinned session refuses an unpinned caller.
-        let unpinned = CallerOwner::from_identity(&agent_identity("default", "builder-1", None));
+        let unpinned = CallerOwner::from_identity(&agent_identity("default", "builder-1", None))
+            .expect("unpinned owner");
         assert!(a_default.matches(&unpinned.owner_key, &unpinned.principal_digest));
         assert!(!unpinned.matches(&a_default.owner_key, &a_default.principal_digest));
+    }
+
+    #[tokio::test]
+    async fn persisted_v1_oauth_session_fails_closed_under_v2_owner_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSIONS_FILE_NAME);
+        let clock = Clock::fixed("2026-12-18T12:00:00Z").unwrap();
+        let id = oauth_identity("default", "remote-agent", Some("ag-remote"), "fam-1");
+        let v2_owner = CallerOwner::from_identity(&id).expect("v2 oauth owner");
+
+        // Compute the pre-upgrade ua-mcp-owner-v1 owner_key for the same OAuth identity.
+        let mut h = Sha256::new();
+        h.update(b"ua-mcp-owner-v1\0");
+        hash_len_prefixed(&mut h, id.org_id.as_bytes());
+        h.update([u8::from(id.verified)]);
+        hash_len_prefixed(&mut h, b"oauth");
+        let kind_json = serde_json::to_string(&id.kind).unwrap();
+        hash_len_prefixed(&mut h, kind_json.as_bytes());
+        hash_len_prefixed(&mut h, id.label.as_bytes());
+        h.update([0u8]);
+        let v1_key = hex::encode(h.finalize());
+        assert_ne!(v1_key, v2_owner.owner_key);
+
+        let now_ms = clock.now_ms();
+        let file = PersistedFile {
+            version: PERSIST_VERSION,
+            sessions: vec![PersistedSession {
+                session_id: "sid-legacy-v1".into(),
+                owner_key: v1_key,
+                principal_digest: v2_owner.principal_digest.clone(),
+                initialize_params: InitializeRequestParams::default(),
+                created_at_ms: now_ms,
+                last_used_at_ms: now_ms,
+                disk_last_used_at_ms: now_ms,
+            }],
+        };
+        let bytes = serde_json::to_vec(&file).unwrap();
+        write_persisted_bytes(&path, &bytes).unwrap();
+
+        let reg = McpSessionRegistry::new(Some(Duration::from_secs(3600)), Some(path), clock, None);
+        assert!(!reg.check_access("sid-legacy-v1", &v2_owner).await);
+        assert!(reg.scope_caller(v2_owner, reg.load("sid-legacy-v1")).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -791,7 +904,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSIONS_FILE_NAME);
         let clock = Clock::fixed("2026-12-18T12:00:00Z").unwrap();
-        let owner = CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1")));
+        let owner =
+            CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1"))).unwrap();
         let reg = McpSessionRegistry::new(Some(Duration::from_secs(3600)), Some(path.clone()), clock, None);
         let state = SessionState::new(InitializeRequestParams::default());
 
@@ -809,7 +923,7 @@ mod tests {
         // Reload on fresh registry (simulating hub restart): same owner loads, other owner fails.
         let reg2 = McpSessionRegistry::new(Some(Duration::from_secs(3600)), Some(path.clone()), clock, None);
         assert!(reg2.scope_caller(owner.clone(), reg2.load("sid-1")).await.unwrap().is_some());
-        let other = CallerOwner::from_identity(&agent_identity("org-b", "builder-1", Some("ag-1")));
+        let other = CallerOwner::from_identity(&agent_identity("org-b", "builder-1", Some("ag-1"))).unwrap();
         assert!(reg2.scope_caller(other, reg2.load("sid-1")).await.unwrap().is_none());
 
         // Expired clock refuses load.
@@ -840,8 +954,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSIONS_FILE_NAME);
         let clock = Clock::fixed("2026-12-18T12:00:00Z").unwrap();
-        let owner_a = CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1")));
-        let owner_b = CallerOwner::from_identity(&agent_identity("default", "builder-2", Some("ag-2")));
+        let owner_a =
+            CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1"))).unwrap();
+        let owner_b =
+            CallerOwner::from_identity(&agent_identity("default", "builder-2", Some("ag-2"))).unwrap();
 
         // 1. Unknown session id always fails closed.
         let reg = McpSessionRegistry::with_max_sessions(None, None, clock, None, 2);

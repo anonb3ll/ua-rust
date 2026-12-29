@@ -485,6 +485,8 @@ mod tests {
             org_id: org.into(),
             principal: principal_id.map(|id| (PrincipalKind::Agent, id.into())),
             hub_bearer: true,
+            oauth_grant_id: None,
+            oauth_client_id: None,
             transport: crate::uds::Transport::Tcp,
         }
     }
@@ -499,7 +501,8 @@ mod tests {
 
         let hub = Hub::open(cfg.clone()).unwrap();
         let reg = McpHandleRegistry::new(hub.db().clone(), &cfg);
-        let owner = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1")));
+        let owner =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"))).unwrap();
 
         let minted = reg.mint_or_reuse(DEFAULT_ORG, &owner).await.unwrap();
         assert!(minted.newly_minted);
@@ -525,7 +528,8 @@ mod tests {
             HandleVerifyError::InvalidOrExpired
         );
 
-        let other = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-2", Some("ag-2")));
+        let other =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-2", Some("ag-2"))).unwrap();
         assert_eq!(
             reg.verify(&minted.raw_handle, DEFAULT_ORG, &other).await.unwrap_err(),
             HandleVerifyError::InvalidOrExpired
@@ -551,7 +555,7 @@ mod tests {
         cfg.mcp_session_resume_ttl_s = 900;
 
         let hub = Hub::open(cfg.clone()).unwrap();
-        let owner = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", None));
+        let owner = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", None)).unwrap();
 
         let reg0 = McpHandleRegistry::new(hub.db().clone(), &cfg);
         let minted = reg0.mint_or_reuse(DEFAULT_ORG, &owner).await.unwrap();
@@ -600,7 +604,8 @@ mod tests {
 
         let hub = Hub::open(cfg.clone()).unwrap();
         let reg = McpHandleRegistry::new(hub.db().clone(), &cfg);
-        let owner = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1")));
+        let owner =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"))).unwrap();
 
         let minted = reg.mint_or_reuse(DEFAULT_ORG, &owner).await.unwrap();
 
@@ -665,7 +670,8 @@ mod tests {
         cfg.clock = Clock::fixed("2026-12-27T10:00:00Z").unwrap();
         let hub = Hub::open(cfg.clone()).unwrap();
         let reg = Arc::new(McpHandleRegistry::new(hub.db().clone(), &cfg));
-        let owner = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1")));
+        let owner =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"))).unwrap();
 
         let n = 16;
         let barrier = Arc::new(tokio::sync::Barrier::new(n));
@@ -704,7 +710,8 @@ mod tests {
         let reg = McpHandleRegistry::new(hub.db().clone(), &cfg);
 
         // Case 1: Call A mints -> Call B reuses -> Call A rolls back -> handle MUST survive for Call B.
-        let owner_a = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1")));
+        let owner_a =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"))).unwrap();
         let mint_a = reg.mint_or_reuse(DEFAULT_ORG, &owner_a).await.unwrap();
         assert!(mint_a.newly_minted);
         let reuse_b = reg.mint_or_reuse(DEFAULT_ORG, &owner_a).await.unwrap();
@@ -717,7 +724,8 @@ mod tests {
         assert_eq!(verified.handle_hash, mint_a.handle_hash);
 
         // Case 2: Call C mints -> nobody else reuses -> Call C rolls back -> handle IS deleted.
-        let owner_c = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-2", Some("ag-2")));
+        let owner_c =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-2", Some("ag-2"))).unwrap();
         let mint_c = reg.mint_or_reuse(DEFAULT_ORG, &owner_c).await.unwrap();
         assert!(mint_c.newly_minted);
         assert_eq!(hub.db().read(ua_store::mcp_handles::count_rows).unwrap(), 2);
