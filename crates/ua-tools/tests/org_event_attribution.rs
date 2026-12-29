@@ -247,6 +247,67 @@ async fn a_foreign_org_filter_is_refused_before_any_approval_is_parked() {
     assert!(parked() > 0);
 }
 
+/// Task #3440: a pass approved for a filter the caller may not use (an older
+/// build parked such calls) is refused before the gate, so it is not spent.
+#[tokio::test]
+async fn a_pass_for_a_foreign_org_filter_is_refused_unspent() {
+    use ua_tools::approvals::{GateOutcome, gate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "enabled: true\nrules:\n  \
+         - {name: gate-events, type: tool, tool: event_log_query, action: require_approval}\n  \
+         - {name: gate-activity, type: tool, tool: agent_activity, action: require_approval}\n",
+    )
+    .unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.policy_file = Some(policy);
+    let (hub, reg) = setup_hub_with(cfg);
+    let who = agent_in(ORG_B, "builder-1");
+    let foreign = json!({ "org_id": DEFAULT_ORG });
+    let through_gate = |tool: &str| hub.db().write(|tx| gate(tx, hub.cfg(), &who, tool, &foreign)).unwrap();
+    let status = |id: i64| -> String {
+        hub.db()
+            .read(|c| Ok(c.query_row("SELECT status FROM approvals WHERE id = ?1", [id], |r| r.get(0))?))
+            .unwrap()
+    };
+
+    for (gated, tool, args) in [
+        ("event_log_query", "event_log_query", foreign.clone()),
+        ("agent_activity", "agent_activity", foreign.clone()),
+        (
+            "agent_activity",
+            "observability_manage",
+            json!({ "action": "activity", "params": foreign.clone() }),
+        ),
+    ] {
+        // Parked at the gate itself, as before the early check, then approved.
+        let GateOutcome::Pending { approval_id: id, .. } = through_gate(gated) else {
+            panic!("{gated}: expected a pending request");
+        };
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE approvals SET status = 'approved', resolved_by = 'b-owner', \
+                     resolved_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    rusqlite::params![id, ua_core::time::now()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = reg.call(&hub, &who, tool, args).await.unwrap_err();
+        assert_org_forbidden(&err, tool);
+        assert_eq!(status(id), "approved", "{tool}: a refused call must not spend the pass");
+
+        // The pass did match this call: the gate alone would have spent it.
+        assert!(matches!(through_gate(gated), GateOutcome::Pass { approval_id } if approval_id == id));
+        assert_eq!(status(id), "consumed");
+    }
+}
+
 #[tokio::test]
 async fn agent_activity_metrics_snapshot_and_agents_family_attribute_org_b_without_dedupe_collision() {
     let (hub, reg) = setup_hub();
