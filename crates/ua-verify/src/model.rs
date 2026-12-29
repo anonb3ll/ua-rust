@@ -600,16 +600,23 @@ pub struct ArtifactEntry {
 }
 
 impl ArtifactEntry {
-    pub fn has_v5_recorded_fields(&self) -> bool {
+    pub fn has_v5_recorded_policy_fields(&self) -> bool {
         self.recorded_policy_revision.is_some()
             || self.recorded_policy_document_sha256.is_some()
             || self.recorded_policy_binding_mode.is_some()
             || self.recorded_policy_authorization_id.is_some()
             || self.recorded_approval_id.is_some()
-            || self.recorded_run_id.is_some()
+    }
+
+    pub fn has_v5_recorded_attempt_fields(&self) -> bool {
+        self.recorded_run_id.is_some()
             || self.recorded_attempt.is_some()
             || self.recorded_fence.is_some()
             || self.recorded_binding_origin.is_some()
+    }
+
+    pub fn has_v5_recorded_fields(&self) -> bool {
+        self.has_v5_recorded_policy_fields() || self.has_v5_recorded_attempt_fields()
     }
 }
 

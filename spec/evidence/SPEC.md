@@ -1056,21 +1056,26 @@ optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
   - `proven-match` (`independently_verified: true`): `v5` `hub` or `org` bundle
     with verified authorship where clear `agent.git.merged` carries a
     non-`operator_cited` `(run_id, attempt, fence, binding_origin)` tuple,
-    corroborated in the same organization by `agent.deliverable.revised` for
-    the same `(task_id, head_sha)` and tuple, by an `agent.dispatch.transition`
-    row proving `(run_id, attempt, fence)` existed for `task_id` before
-    revision without a higher fence already superseding it, and by any
+    corroborated in the same organization by an earlier
+    `agent.deliverable.revised` (strictly preceding the merge) for the same
+    `(task_id, head_sha)` and tuple, by an `agent.dispatch.transition` row
+    strictly preceding that revision proving `(run_id, attempt, fence)` existed
+    for `task_id` without a higher fence already superseding it, and by any
     referenced `agent.github.policy_authorization.{recorded,consumed}` rows
     agreeing on `(run_id, attempt, fence)` with non-`operator_cited` origin.
   - `hub-assertion` (`independently_verified: false`): records agree, but
     independent proof is unavailable because (a) any corroborating event used
     `binding_origin = "operator_cited"` (`operator_cited_attempt`, never
-    upgraded by carry-forward), (b) the merge is forge-reported
-    (`forge_merge_assertion`), (c) a corroborating revision or dispatch
-    transition sits outside a windowed bundle (`outside_bundle_window`),
-    (d) a redacted hash-only stub precedes the merge
-    (`redacted_corroborating_event`), or (e) bundle authorship is not verified
-    (`bundle_authorship_unverified`; mismatches still refuse with exit `1`).
+    upgraded by carry-forward, including when no prior revision exists), (b) a
+    merge cited a live run (`live_run` or `run_credential`) against an unbound
+    or absent deliverable revision (`uncorroborated_revision_attempt`, while
+    still refusing any visible contradiction or mismatched revision tuple as
+    `mismatch`), (c) the merge is forge-reported (`forge_merge_assertion`),
+    (d) a corroborating revision or dispatch transition sits outside a windowed
+    bundle (`outside_bundle_window`), (e) a redacted hash-only stub precedes
+    the merge (`redacted_corroborating_event`), or (f) bundle authorship is not
+    verified (`bundle_authorship_unverified`; mismatches still refuse with
+    exit `1`).
   - `mismatch` (`independently_verified: false`, always exits `1`): closed
     reason set `artifact_attempt_binding_mismatch` (an `artifacts/index.json`
     entry carrying `recorded_run_*` fields has no matching merge or disagrees

@@ -807,7 +807,7 @@ fn assemble_bundle_files(
     let mut recorded_merge_policies: HashMap<(i64, String), RecordedMergePolicy> = HashMap::new();
     let mut recorded_merge_attempts: HashMap<(i64, String), RecordedMergeAttempt> = HashMap::new();
     if export_format == BundleExportFormat::V5 {
-        for ev in &ledger_data.events {
+        for (ev_pos, ev) in ledger_data.events.iter().enumerate() {
             if ev.redacted {
                 continue;
             }
@@ -818,6 +818,7 @@ fn assemble_bundle_files(
             {
                 let key = (tid, head.to_ascii_lowercase());
                 let binding = RecordedMergePolicy {
+                    merge_pos: ev_pos,
                     policy_revision: p.get("policy_revision").and_then(Value::as_i64),
                     policy_document_sha256: p
                         .get("policy_document_sha256")
@@ -835,6 +836,7 @@ fn assemble_bundle_files(
                     recorded_merge_attempts.insert(
                         key,
                         RecordedMergeAttempt {
+                            merge_pos: ev_pos,
                             run_id: Some(rid.to_string()),
                             attempt: p.get("attempt").and_then(Value::as_i64),
                             fence: p.get("fence").and_then(Value::as_i64),
@@ -855,6 +857,7 @@ fn assemble_bundle_files(
             {
                 let key = (tid, head.to_ascii_lowercase());
                 recorded_merge_attempts.entry(key).or_insert(RecordedMergeAttempt {
+                    merge_pos: ev_pos,
                     run_id: Some(rid.to_string()),
                     attempt: p.get("attempt").and_then(Value::as_i64),
                     fence: p.get("fence").and_then(Value::as_i64),
@@ -1242,6 +1245,7 @@ struct ApprovalEventRef {
 
 #[derive(Debug, Clone, Default)]
 struct RecordedMergePolicy {
+    merge_pos: usize,
     policy_revision: Option<i64>,
     policy_document_sha256: Option<String>,
     policy_binding_mode: Option<String>,
@@ -1251,6 +1255,7 @@ struct RecordedMergePolicy {
 
 #[derive(Debug, Clone, Default)]
 struct RecordedMergeAttempt {
+    merge_pos: usize,
     run_id: Option<String>,
     attempt: Option<i64>,
     fence: Option<i64>,
@@ -2238,8 +2243,15 @@ fn collect_artifacts(
         };
         let artifact_id = format!("deliverable:{mapped_deliv_id}");
 
-        let rec_policy = inp.recorded_merge_policies.get(&(raw_task_id, identity.to_ascii_lowercase()));
-        let rec_attempt = inp.recorded_merge_attempts.get(&(raw_task_id, identity.to_ascii_lowercase()));
+        let rev_pos_opt = inp.revised_pos.get(&rev_row_id).copied();
+        let rec_policy = inp
+            .recorded_merge_policies
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+        let rec_attempt = inp
+            .recorded_merge_attempts
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
         let include_raw_auth_ids = inp.class == CheckpointClass::Hub;
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),

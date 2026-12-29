@@ -422,15 +422,48 @@ async fn one_time_approval(
     ctx: &ToolCtx,
     task_id: i64,
     head: &str,
+    repo: Option<&str>,
+    explicit_run_id: Option<&str>,
     payload: Value,
-) -> UaResult<(i64, Option<crate::policy_binding::PolicySnapshot>)> {
+) -> UaResult<(
+    i64,
+    Option<crate::policy_binding::PolicySnapshot>,
+    Option<ua_store::attempt_binding::AttemptBinding>,
+)> {
     let (hub, caller, head) = (ctx.hub.clone(), ctx.caller.clone(), head.to_string());
+    let repo = repo.map(str::to_string);
+    let explicit_rid = explicit_run_id.map(str::to_string);
+    let active_grant = crate::grant::current();
     let (res, notify_id) = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            continuity::require_review_at_head(tx, &caller.org_id, task_id, &head)?;
             let cfg = hub.cfg();
+            // Verify and reconcile run-attempt provenance atomically inside the
+            // write transaction before spending any approval pass (R5).
+            let caller_att = crate::attempt_binding::resolve_for_write(
+                tx,
+                cfg,
+                &caller,
+                active_grant.as_deref(),
+                task_id,
+                explicit_rid.as_deref(),
+            )?;
+            let rev_att =
+                ua_store::attempt_binding::commit_revision_attempt(tx, &caller.org_id, task_id, &head)?;
+            let handoff_att = match repo.as_deref() {
+                Some(r) => ua_store::attempt_binding::handoff_binding_attempt(
+                    tx,
+                    &caller.org_id,
+                    task_id,
+                    &head,
+                    r,
+                )?,
+                None => None,
+            };
+            let reconciled_attempt =
+                crate::attempt_binding::reconcile_bindings(caller_att, &[handoff_att, rev_att])?;
+            continuity::require_review_at_head(tx, &caller.org_id, task_id, &head)?;
             let (outcome, policy_changed) = approvals::gate_via_with_policy_detail(
                 tx,
                 cfg,
@@ -475,7 +508,7 @@ async fn one_time_approval(
                     } else {
                         None
                     };
-                    Ok((Ok((approval_id, snap)), None))
+                    Ok((Ok((approval_id, snap, reconciled_attempt)), None))
                 }
                 GateOutcome::Denied { approval_id, reason } => Ok((
                     Err(UaError::denied(
@@ -646,67 +679,38 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
         "worktree_clean": worktree_clean,
         "already_merged": already_merged,
     });
-    // Resolve and cross-check run-attempt bindings BEFORE spending any
-    // approval or authorization or running `git merge` (`#3397` S2 R5).
-    let active_grant = crate::grant::current();
-    let merge_attempt: Option<ua_store::attempt_binding::AttemptBinding> = {
-        let (org_a, cfg_a, caller_a, head_a, repo_a, explicit_rid, auth_id_a) = (
-            org.clone(),
-            ctx.hub.cfg().clone(),
-            ctx.caller.clone(),
-            head.clone(),
-            row.repo.clone(),
-            a.run_id.clone(),
-            a.policy_authorization_id,
-        );
-        ctx.hub
-            .db()
-            .read_async(move |c| {
-                let caller_att = crate::attempt_binding::resolve_for_write(
-                    c,
-                    &cfg_a,
-                    &caller_a,
-                    active_grant.as_deref(),
-                    id,
-                    explicit_rid.as_deref(),
-                )?;
-                let rev_att = ua_store::attempt_binding::commit_revision_attempt(c, &org_a, id, &head_a)?;
-                let handoff_att = match repo_a.as_deref() {
-                    Some(r) => ua_store::attempt_binding::handoff_binding_attempt(c, &org_a, id, &head_a, r)?,
-                    None => None,
-                };
-                let auth_att = match auth_id_a {
-                    Some(aid) => ua_store::attempt_binding::policy_authorization_attempt(c, &org_a, aid)?,
-                    None => None,
-                };
-                crate::attempt_binding::reconcile_bindings(caller_att, &[auth_att, handoff_att, rev_att])
-            })
-            .await?
-    };
-
     // Without a policy authorization the merge needs a one-time approval
     // bound to what it will do, resolved now: the head, the branch, the
-    // target branch and the bound repository. A commit added after the human
-    // approved, or a project rebound to another repository, no longer matches.
+    // target branch and the bound repository. Run-attempt provenance (R5) is
+    // verified and reconciled atomically inside the spending write transaction
+    // for both paths so no live fence can be superseded between check and spend.
     let mut merge_approval_id: Option<i64> = None;
     let mut merge_policy_snap: Option<crate::policy_binding::PolicySnapshot> = None;
+    let mut merge_attempt: Option<ua_store::attempt_binding::AttemptBinding> = None;
     if a.policy_authorization_id.is_none() {
         let payload = merge_approval_payload(&a, &branch, &head, target, row.repo.as_deref());
-        let (aid, snap) = one_time_approval(&ctx, id, &head, payload).await?;
+        let (aid, snap, att) =
+            one_time_approval(&ctx, id, &head, row.repo.as_deref(), a.run_id.as_deref(), payload).await?;
         merge_approval_id = Some(aid);
         merge_policy_snap = snap;
+        merge_attempt = att;
     }
     // A policy authorization stands in for the one-time approval. It is
     // reserved (consumed, fenced on the head) right before the merge and put
     // back to active if the merge does not happen, so a failure does not burn it.
     let mut spent: Option<(i64, String)> = None;
-    let mut merge_attempt = merge_attempt;
     if let Some(auth_id) = a.policy_authorization_id {
-        let (repo, h, who, cfg) =
-            (row.repo.clone(), head.clone(), ctx.caller.label.clone(), ctx.hub.cfg().clone());
+        let (repo, h, who, cfg, caller_a) = (
+            row.repo.clone(),
+            head.clone(),
+            ctx.caller.label.clone(),
+            ctx.hub.cfg().clone(),
+            ctx.caller.clone(),
+        );
         let (dry, in_flight, status) = (a.dry_run, a.allow_in_flight, row.status.clone());
         let org3 = org.clone();
-        let pre_attempt = merge_attempt.clone();
+        let explicit_rid = a.run_id.clone();
+        let active_grant = crate::grant::current();
         let consumed_res = ctx
             .hub
             .db()
@@ -723,8 +727,22 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
                     );
                     return Err(authz::refuse_mode(tx, &org3, &who, auth_id, id, Some(&auth), "in_flight", err));
                 }
+                let caller_att = crate::attempt_binding::resolve_for_write(
+                    tx,
+                    &cfg,
+                    &caller_a,
+                    active_grant.as_deref(),
+                    id,
+                    explicit_rid.as_deref(),
+                )?;
+                let rev_att = ua_store::attempt_binding::commit_revision_attempt(tx, &org3, id, &h)?;
+                let handoff_att = match repo.as_deref() {
+                    Some(r) => ua_store::attempt_binding::handoff_binding_attempt(tx, &org3, id, &h, r)?,
+                    None => None,
+                };
                 let auth_att = ua_store::attempt_binding::policy_authorization_attempt(tx, &org3, auth_id)?;
-                let reconciled = crate::attempt_binding::reconcile_bindings(pre_attempt, &[auth_att])?;
+                let reconciled =
+                    crate::attempt_binding::reconcile_bindings(caller_att, &[auth_att, handoff_att, rev_att])?;
                 continuity::require_review_at_head(tx, &org3, id, &h)?;
                 if dry {
                     Ok(None)

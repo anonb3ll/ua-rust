@@ -240,7 +240,7 @@ pub fn evaluate_attempt_trace(
     };
     let mut redacted_positions: Vec<usize> = Vec::new();
     let mut transitions: Vec<DispatchTransition> = Vec::new();
-    let mut revised_by_key: BTreeMap<(String, i64, String), RevisedEvent> = BTreeMap::new();
+    let mut revised_by_key: BTreeMap<(String, i64, String), Vec<RevisedEvent>> = BTreeMap::new();
     let mut authz_recorded: BTreeMap<(String, i64), AuthzAttemptEvent> = BTreeMap::new();
     let mut authz_consumed: BTreeMap<(String, i64), AuthzAttemptEvent> = BTreeMap::new();
     let mut merges: Vec<MergeRecord> = Vec::new();
@@ -278,17 +278,14 @@ pub fn evaluate_attempt_trace(
                         ParsedTuple::Malformed => (None, true),
                     };
                     let key = (ev.org_id.clone(), tid, identity.to_ascii_lowercase());
-                    revised_by_key.insert(
-                        key,
-                        RevisedEvent {
-                            idx,
-                            org_id: ev.org_id.clone(),
-                            task_id: tid,
-                            identity: identity.to_ascii_lowercase(),
-                            tuple,
-                            malformed,
-                        },
-                    );
+                    revised_by_key.entry(key).or_default().push(RevisedEvent {
+                        idx,
+                        org_id: ev.org_id.clone(),
+                        task_id: tid,
+                        identity: identity.to_ascii_lowercase(),
+                        tuple,
+                        malformed,
+                    });
                 }
             }
             "agent.github.policy_authorization.recorded" => {
@@ -396,41 +393,30 @@ pub fn evaluate_attempt_trace(
     // `recorded_run_*` fields against clear merge rows in the same bundle.
     // Never softened (the exporter populates these only from clear merge rows).
     for art in artifacts {
-        let has_recorded_attempt = art.recorded_run_id.is_some()
-            || art.recorded_attempt.is_some()
-            || art.recorded_fence.is_some()
-            || art.recorded_binding_origin.is_some();
-        if !has_recorded_attempt {
+        if !art.has_v5_recorded_attempt_fields() {
             continue;
         }
         let sha_lower = art.sha256.to_ascii_lowercase();
-        let matching =
-            merge_by_head.get(&sha_lower).into_iter().flatten().filter_map(|&i| merges.get(i)).find(|m| {
+        let agrees =
+            merge_by_head.get(&sha_lower).into_iter().flatten().filter_map(|&i| merges.get(i)).any(|m| {
                 // In `hub` bundles `art.task_id` is the raw task id; in `org`
-                // bundles `art.task_id` is the dense org ordinal, so match by
-                // exact commit SHA (and raw task id for hub bundles).
-                manifest.class == Class::Org || m.task_id == art.task_id
+                // bundles `art.task_id` is the dense org ordinal, so accept
+                // when any clear merge in this org with the exact commit SHA
+                // agrees with the artifact's recorded attempt tuple.
+                let task_matches = manifest.class == Class::Org || m.task_id == art.task_id;
+                if !task_matches {
+                    return false;
+                }
+                match &m.tuple {
+                    Some(t) => {
+                        art.recorded_run_id.as_deref() == Some(t.run_id.as_str())
+                            && art.recorded_attempt == Some(t.attempt)
+                            && art.recorded_fence == Some(t.fence)
+                            && art.recorded_binding_origin.as_deref() == Some(t.binding_origin.as_str())
+                    }
+                    None => false,
+                }
             });
-        let Some(m) = matching else {
-            record_report(AttemptTraceReport::new(
-                TraceResult::Mismatch,
-                "artifact_attempt_binding_mismatch",
-                art.recorded_run_id.clone(),
-                art.recorded_attempt,
-                art.recorded_fence,
-                art.recorded_binding_origin.clone(),
-            ));
-            continue;
-        };
-        let agrees = match &m.tuple {
-            Some(t) => {
-                art.recorded_run_id.as_deref() == Some(t.run_id.as_str())
-                    && art.recorded_attempt == Some(t.attempt)
-                    && art.recorded_fence == Some(t.fence)
-                    && art.recorded_binding_origin.as_deref() == Some(t.binding_origin.as_str())
-            }
-            None => false,
-        };
         if !agrees {
             record_report(AttemptTraceReport::new(
                 TraceResult::Mismatch,
@@ -487,7 +473,7 @@ fn eval_merge(
     has_redacted_before: bool,
     transitions: &[DispatchTransition],
     orgs_by_run_id: &BTreeMap<&str, BTreeSet<&str>>,
-    revised_by_key: &BTreeMap<(String, i64, String), RevisedEvent>,
+    revised_by_key: &BTreeMap<(String, i64, String), Vec<RevisedEvent>>,
     authz_recorded: &BTreeMap<(String, i64), AuthzAttemptEvent>,
     authz_consumed: &BTreeMap<(String, i64), AuthzAttemptEvent>,
 ) -> AttemptTraceReport {
@@ -502,11 +488,15 @@ fn eval_merge(
         );
     }
     let rev_key = (m.org_id.clone(), m.task_id, m.head.clone());
-    let rev = revised_by_key.get(&rev_key);
+    // Only deliverable revisions recorded strictly BEFORE this merge can
+    // corroborate or contradict it; a later revision never invalidates an
+    // earlier historical merge.
+    let rev = revised_by_key.get(&rev_key).and_then(|list| list.iter().rev().find(|r| r.idx < m.idx));
 
     let Some(ref t) = m.tuple else {
-        // Merge carries no attempt binding: if a deliverable revision for this
-        // exact `(org, task, head)` DOES carry one, records disagree -> mismatch.
+        // Merge carries no attempt binding: if a deliverable revision recorded
+        // before this merge for `(org, task, head)` DOES carry one, records
+        // disagree -> mismatch.
         if let Some(r) = rev
             && (r.malformed || r.tuple.is_some())
         {
@@ -529,7 +519,12 @@ fn eval_merge(
         );
     };
 
-    // 1. Corroborate `agent.deliverable.revised` for `(org_id, task_id, head)`.
+    let mut operator_cited = t.binding_origin == "operator_cited";
+    let mut revision_uncorroborated = false;
+    let mut soft_cap: Option<AttemptTraceReport> = None;
+
+    // 1. Corroborate `agent.deliverable.revised` for `(org_id, task_id, head)`
+    //    recorded strictly before the merge.
     let rev_idx = match rev {
         Some(r) => {
             if r.malformed {
@@ -564,11 +559,17 @@ fn eval_merge(
                             Some(t.binding_origin.clone()),
                         );
                     }
+                    if rt.binding_origin == "operator_cited" {
+                        operator_cited = true;
+                    }
                 }
                 None => {
-                    // Only an explicit operator citation may bind a merge whose
-                    // deliverable revision carried no attempt tuple.
-                    if t.binding_origin != "operator_cited" {
+                    // A merge claiming `carried_from_revision` contradicts an
+                    // unbound revision; a direct `live_run` / `run_credential`
+                    // or `operator_cited` binding is valid but cannot be
+                    // independently corroborated from the revision, so it caps
+                    // at `hub-assertion`.
+                    if t.binding_origin == "carried_from_revision" {
                         return AttemptTraceReport::new(
                             TraceResult::Mismatch,
                             "run_attempt_mismatch",
@@ -578,18 +579,22 @@ fn eval_merge(
                             Some(t.binding_origin.clone()),
                         );
                     }
+                    revision_uncorroborated = true;
                 }
             }
             Some(r.idx)
         }
         None => {
             // Cross-org splice check: if the cited `run_id` appears in another
-            // organization's dispatch transitions or deliverable revisions, refuse
-            // immediately with `attempt_org_mismatch` (never softened).
+            // organization's dispatch transitions or pre-merge deliverable
+            // revisions, refuse immediately with `attempt_org_mismatch` (never
+            // softened).
             let wrong_org =
                 orgs_by_run_id.get(t.run_id.as_str()).is_some_and(|orgs| orgs.iter().any(|o| *o != m.org_id))
-                    || revised_by_key.values().any(|r| {
-                        r.org_id != m.org_id && r.tuple.as_ref().is_some_and(|rt| rt.run_id == t.run_id)
+                    || revised_by_key.values().flatten().any(|r| {
+                        r.idx < m.idx
+                            && r.org_id != m.org_id
+                            && r.tuple.as_ref().is_some_and(|rt| rt.run_id == t.run_id)
                     });
             if wrong_org {
                 return AttemptTraceReport::new(
@@ -601,11 +606,12 @@ fn eval_merge(
                     Some(t.binding_origin.clone()),
                 );
             }
-            // If another revision exists for the same task/org carrying the
-            // cited `(run_id, attempt, fence)` with a DIFFERENT `head` identity,
-            // that is an explicit `artifact_mismatch` (T4).
-            let wrong_head = revised_by_key.values().any(|r| {
-                r.org_id == m.org_id
+            // If another pre-merge revision exists for the same task/org
+            // carrying the cited `(run_id, attempt, fence)` with a DIFFERENT
+            // `head` identity, that is an explicit `artifact_mismatch` (T4).
+            let wrong_head = revised_by_key.values().flatten().any(|r| {
+                r.idx < m.idx
+                    && r.org_id == m.org_id
                     && r.task_id == m.task_id
                     && r.identity != m.head
                     && r.tuple.as_ref().is_some_and(|rt| {
@@ -622,16 +628,33 @@ fn eval_merge(
                     Some(t.binding_origin.clone()),
                 );
             }
-            let r =
-                cannot_prove_or_mismatch(starts_at_genesis, has_redacted_before, "missing_revision_event", t);
-            if r.result == TraceResult::Mismatch {
-                return r;
+            if t.binding_origin == "carried_from_revision" {
+                let cap = cannot_prove_or_mismatch(
+                    starts_at_genesis,
+                    has_redacted_before,
+                    "missing_revision_event",
+                    t,
+                );
+                if cap.result == TraceResult::Mismatch {
+                    return cap;
+                }
+                soft_cap = Some(cap);
+            } else {
+                // Direct `live_run`, `run_credential`, or `operator_cited`
+                // citation on a merge with no prior deliverable revision:
+                // continue checking dispatch transitions and authorizations
+                // for contradictions, then cap at `hub-assertion`.
+                revision_uncorroborated = true;
             }
-            return r;
+            None
         }
     };
 
     // 2. Corroborate `agent.dispatch.transition` in the SAME org.
+    //    Any qualifying transition must precede the bound revision (or merge
+    //    when no prior revision exists) so a later transition can never
+    //    retroactively prove provenance.
+    let bound_idx = rev_idx.unwrap_or(m.idx);
     let same_org_run: Vec<&DispatchTransition> =
         transitions.iter().filter(|tr| tr.org_id == m.org_id && tr.run_id == t.run_id).collect();
     if same_org_run.is_empty() {
@@ -649,46 +672,44 @@ fn eval_merge(
                 Some(t.binding_origin.clone()),
             );
         }
-        return cannot_prove_or_mismatch(
+        let cap = cannot_prove_or_mismatch(
             starts_at_genesis,
             has_redacted_before,
             "missing_dispatch_transition",
             t,
         );
-    }
+        if cap.result == TraceResult::Mismatch {
+            return cap;
+        }
+        if soft_cap.is_none() {
+            soft_cap = Some(cap);
+        }
+    } else {
+        let same_task: Vec<&DispatchTransition> =
+            same_org_run.iter().copied().filter(|tr| tr.task_id == m.task_id).collect();
+        if same_task.is_empty() {
+            return AttemptTraceReport::new(
+                TraceResult::Mismatch,
+                "attempt_task_mismatch",
+                Some(t.run_id.clone()),
+                Some(t.attempt),
+                Some(t.fence),
+                Some(t.binding_origin.clone()),
+            );
+        }
 
-    let same_task: Vec<&DispatchTransition> =
-        same_org_run.iter().copied().filter(|tr| tr.task_id == m.task_id).collect();
-    if same_task.is_empty() {
-        return AttemptTraceReport::new(
-            TraceResult::Mismatch,
-            "attempt_task_mismatch",
-            Some(t.run_id.clone()),
-            Some(t.attempt),
-            Some(t.fence),
-            Some(t.binding_origin.clone()),
-        );
-    }
-
-    let matching_attempt: Vec<&DispatchTransition> =
-        same_task.iter().copied().filter(|tr| tr.attempt == t.attempt && tr.fence == t.fence).collect();
-    if matching_attempt.is_empty() {
-        return AttemptTraceReport::new(
-            TraceResult::Mismatch,
-            "attempt_fence_mismatch",
-            Some(t.run_id.clone()),
-            Some(t.attempt),
-            Some(t.fence),
-            Some(t.binding_origin.clone()),
-        );
-    }
-
-    // Fence ordering check: if a strictly higher fence for the same run already
-    // ran BEFORE the deliverable revision was recorded, the cited attempt was
-    // already fenced out before producing that revision.
-    if let Some(r_idx) = rev_idx {
-        let fenced_before_revision = same_task.iter().any(|tr| tr.fence > t.fence && tr.idx < r_idx);
-        if fenced_before_revision {
+        // Positive contradictions (always `mismatch`, even in windowed or
+        // redacted bundles):
+        // (a) A strictly higher fence for the same run already ran BEFORE the
+        //     revision (or merge), so the cited attempt was already fenced out.
+        let fenced_before_bound = same_task.iter().any(|tr| tr.fence > t.fence && tr.idx < bound_idx);
+        // (b) Visible transition pairs the same attempt with a different fence
+        //     or the same fence with a different attempt.
+        let conflicting_pair = same_task.iter().any(|tr| {
+            (tr.attempt == t.attempt && tr.fence != t.fence)
+                || (tr.fence == t.fence && tr.attempt != t.attempt)
+        });
+        if fenced_before_bound || conflicting_pair {
             return AttemptTraceReport::new(
                 TraceResult::Mismatch,
                 "attempt_fence_mismatch",
@@ -697,6 +718,24 @@ fn eval_merge(
                 Some(t.fence),
                 Some(t.binding_origin.clone()),
             );
+        }
+
+        // A qualifying transition matching `(attempt, fence)` must appear
+        // strictly BEFORE `bound_idx` (revision or merge). If absent, a full-
+        // range unredacted bundle refuses with `attempt_fence_mismatch`, while
+        // a windowed or redacted bundle with no positive contradiction caps at
+        // `hub-assertion`.
+        let has_matching_before =
+            same_task.iter().any(|tr| tr.attempt == t.attempt && tr.fence == t.fence && tr.idx < bound_idx);
+        if !has_matching_before {
+            let cap =
+                cannot_prove_or_mismatch(starts_at_genesis, has_redacted_before, "attempt_fence_mismatch", t);
+            if cap.result == TraceResult::Mismatch {
+                return cap;
+            }
+            if soft_cap.is_none() {
+                soft_cap = Some(cap);
+            }
         }
     }
 
@@ -724,17 +763,20 @@ fn eval_merge(
                     Some(t.binding_origin.clone()),
                 );
             }
-            if let Some(ref at) = ae.tuple
-                && (at.run_id != t.run_id || at.attempt != t.attempt || at.fence != t.fence)
-            {
-                return AttemptTraceReport::new(
-                    TraceResult::Mismatch,
-                    "run_attempt_mismatch",
-                    Some(t.run_id.clone()),
-                    Some(t.attempt),
-                    Some(t.fence),
-                    Some(t.binding_origin.clone()),
-                );
+            if let Some(ref at) = ae.tuple {
+                if at.run_id != t.run_id || at.attempt != t.attempt || at.fence != t.fence {
+                    return AttemptTraceReport::new(
+                        TraceResult::Mismatch,
+                        "run_attempt_mismatch",
+                        Some(t.run_id.clone()),
+                        Some(t.attempt),
+                        Some(t.fence),
+                        Some(t.binding_origin.clone()),
+                    );
+                }
+                if at.binding_origin == "operator_cited" {
+                    operator_cited = true;
+                }
             }
         }
     }
@@ -750,9 +792,7 @@ fn eval_merge(
             Some(t.binding_origin.clone()),
         );
     }
-    if t.binding_origin == "operator_cited"
-        || rev.and_then(|r| r.tuple.as_ref()).is_some_and(|rt| rt.binding_origin == "operator_cited")
-    {
+    if operator_cited {
         return AttemptTraceReport::new(
             TraceResult::HubAssertion,
             "operator_cited_attempt",
@@ -761,6 +801,19 @@ fn eval_merge(
             Some(t.fence),
             Some("operator_cited".to_string()),
         );
+    }
+    if revision_uncorroborated {
+        return AttemptTraceReport::new(
+            TraceResult::HubAssertion,
+            "uncorroborated_revision_attempt",
+            Some(t.run_id.clone()),
+            Some(t.attempt),
+            Some(t.fence),
+            Some(t.binding_origin.clone()),
+        );
+    }
+    if let Some(cap) = soft_cap {
+        return cap;
     }
 
     AttemptTraceReport::new(

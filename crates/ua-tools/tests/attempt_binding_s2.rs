@@ -685,3 +685,185 @@ async fn git_merge_task_policy_change_parks_replacement_and_notifies_pending() {
         .unwrap();
     assert!(pending_id.is_some(), "replacement pending approval must be parked after policy change");
 }
+
+/// Review regression (atomic live-fence spend, no-revision merge, unbound revision error):
+/// - Resuming a run to fence 2 BEFORE `git_merge_task` spends a one-time approval
+///   records fence 2 (never stale fence 1) atomically inside the spending write tx,
+///   and exporting a hub `v5` bundle for a merge with NO prior deliverable revision
+///   verifies cleanly as `hub-assertion` (`uncorroborated_revision_attempt`, exit 0
+///   normal / exit 2 strict) instead of `mismatch`.
+/// - Re-recording an existing unbound deliverable revision with a `run_id` reports
+///   `"with no attempt binding"` (not `"with a different attempt binding"`).
+#[tokio::test]
+async fn atomic_spend_records_live_fence_without_revision_and_unbound_revision_error_is_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_v1 = "version: 1\nenabled: true\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n";
+    let (hub, reg, _) = setup_hub(tmp.path(), policy_v1);
+    let op = operator_caller();
+    let dev = agent_caller("builder-1");
+    let lead = agent_caller("lead-1");
+
+    reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+
+    // Part A: unbound deliverable revision re-cited with a run_id -> exact "with no attempt binding" message.
+    let t_rev = reg.call(&hub, &op, "task_add", json!({ "title": "unbound rev msg" })).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let wt_r = format!(".worktrees/task-{t_rev}");
+    let br_r = format!("task-{t_rev}");
+    reg.call(&hub, &dev, "git_worktree_add", json!({ "path": wt_r, "branch": br_r })).await.unwrap();
+    let wt_r_path = tmp.path().join("repo").join(&wt_r);
+    std::fs::write(wt_r_path.join("r.txt"), "rev\n").unwrap();
+    git(&wt_r_path, &["add", "r.txt"]);
+    git(&wt_r_path, &["commit", "-m", "feat: r"]);
+    let head_r = git(&wt_r_path, &["rev-parse", "HEAD"]);
+    let r_run =
+        gated_call(&reg, &hub, &dev, &op, "dispatch_task", json!({ "task_id": t_rev, "agent": "builder-1" }))
+            .await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let deliv_r =
+        reg.call(&hub, &dev, "deliverable_create", json!({ "task_id": t_rev, "title": "r" })).await.unwrap()
+            ["deliverable"]["id"]
+            .as_i64()
+            .unwrap();
+    // Record without run_id first, then retry with run_id.
+    reg.call(
+        &hub,
+        &dev,
+        "deliverable_revise",
+        json!({ "deliverable_id": deliv_r, "commit": head_r, "summary": "s1" }),
+    )
+    .await
+    .unwrap();
+    let err_unbound = reg
+        .call(
+            &hub,
+            &dev,
+            "deliverable_revise",
+            json!({ "deliverable_id": deliv_r, "commit": head_r, "summary": "s1", "run_id": r_run }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_unbound.to_string().contains("with no attempt binding"),
+        "expected 'with no attempt binding' message, got: {err_unbound}"
+    );
+
+    // Part B: merge with NO deliverable revision; park one-time approval while run is at fence 1,
+    // resume run to fence 2 before spending, then merge citing live run_id -> records fence 2 atomically
+    // and exports a hub v5 bundle that verifies as hub-assertion (`uncorroborated_revision_attempt`).
+    let t_m = reg.call(&hub, &op, "task_add", json!({ "title": "atomic fence merge" })).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let d1 =
+        gated_call(&reg, &hub, &dev, &op, "dispatch_task", json!({ "task_id": t_m, "agent": "builder-1" }))
+            .await;
+    let run_m = d1["run_id"].as_str().unwrap().to_string();
+    let wt_m = format!(".worktrees/task-{t_m}");
+    let br_m = format!("task-{t_m}");
+    reg.call(&hub, &dev, "git_worktree_add", json!({ "path": wt_m, "branch": br_m })).await.unwrap();
+    let wt_m_path = tmp.path().join("repo").join(&wt_m);
+    std::fs::write(wt_m_path.join("m.txt"), "merge\n").unwrap();
+    git(&wt_m_path, &["add", "m.txt"]);
+    git(&wt_m_path, &["commit", "-m", "feat: m"]);
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET branch = ?1, worktree_path = ?2, status = 'done' WHERE id = ?3",
+                (&br_m, &wt_m, t_m),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Park one-time merge approval while run_m is at attempt 1 / fence 1.
+    let aid = match reg.call(&hub, &lead, "git_merge_task", json!({ "task_id": t_m, "run_id": run_m })).await
+    {
+        Err(ua_core::UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("expected approval required, got {other:?}"),
+    };
+    reg.call(&hub, &op, "approval_resolve", json!({ "id": aid, "decision": "approve" })).await.unwrap();
+
+    // Supersede attempt 1 -> resume attempt 2 / fence 2 BEFORE spending the merge approval!
+    let rid_sql = run_m.clone();
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE dispatch_runs SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = ?1",
+                [rid_sql],
+            )?;
+            tx.execute("UPDATE tasks SET status = 'doing' WHERE id = ?1", [t_m])?;
+            Ok(())
+        })
+        .unwrap();
+    reap_expired_leases(&hub).unwrap();
+    let d2 = gated_call(&reg, &hub, &dev, &op, "dispatch_resume", json!({ "run_id": run_m })).await;
+    assert_eq!(d2["fence"], 2);
+    hub.db()
+        .write(move |tx| {
+            tx.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [t_m])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let merged =
+        reg.call(&hub, &lead, "git_merge_task", json!({ "task_id": t_m, "run_id": run_m })).await.unwrap();
+    assert_eq!(merged["success"], true);
+
+    // Export hub v5 bundle and verify offline: records fence 2, caps at hub-assertion
+    // (`uncorroborated_revision_attempt`, NOT mismatch), and strict exits 2.
+    let sk = SigningKey::from_bytes(&[0x43; 32]);
+    let key_id = "k-s2-atomic";
+    let trust = trust_for(key_id, &sk);
+    let cp_id = write_signed_hub_checkpoint(&hub, &sk, key_id, "cp-s2-atomic");
+    let dir = tempfile::tempdir().unwrap();
+    hub.db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp_id,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(dir.path(), &sk, key_id);
+
+    let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert!(v.ok && v.exit_code == 0, "no-revision live_run merge must verify cleanly: {v:?}");
+    let at = v.attempt_trace.expect("attempt_trace");
+    assert_eq!(at.result, TraceResult::HubAssertion);
+    assert_eq!(at.reason, "uncorroborated_revision_attempt");
+    assert_eq!(at.run_id.as_deref(), Some(run_m.as_str()));
+    assert_eq!(at.attempt, Some(2));
+    assert_eq!(at.fence, Some(2));
+
+    let strict = verify_bundle_dir_with_options(
+        dir.path(),
+        &trust,
+        MAX_BUNDLE_FILE_BYTES,
+        MAX_BUNDLE_TOTAL_BYTES,
+        true,
+    )
+    .unwrap();
+    assert!(!strict.ok && strict.exit_code == 2);
+}

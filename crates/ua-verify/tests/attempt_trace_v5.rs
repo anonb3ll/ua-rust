@@ -838,3 +838,476 @@ fn t12_operator_cited_authorship_cap_v4_freeze_and_artifact_mismatch() {
     assert!(!v4.ok && v4.exit_code == 1, "v4 must reject recorded_run_*: {v4:?}");
     assert_eq!(v4.reason.as_deref(), Some("invalid_artifacts_index"));
 }
+
+/// Review regression matrix (forge, uncorroborated, shared-commit, windowed, ordering):
+/// - Forge-only merge with attempt-only `artifacts/index.json` passes normal verify
+///   (`forge_merge_assertion`, NOT `artifact_policy_binding_mismatch`).
+/// - Direct `live_run` / `operator_cited` merge on an unbound or absent revision
+///   resolves to `hub-assertion` (`uncorroborated_revision_attempt` / `operator_cited_attempt`),
+///   while a contradictory revision binding or `carried_from_revision` stays `mismatch`.
+/// - Two org tasks sharing one commit SHA with distinct runs and policy bindings
+///   both verify cleanly in one `org` `v5` bundle.
+/// - Windowed bundle starting after attempt 1's launch that contains revision(1,1)
+///   followed by a later resume(2,2) and merge(1,1) caps at `hub-assertion`
+///   (`outside_bundle_window`), while resume(2,2) BEFORE revision(1,1) still refuses exit 1.
+/// - Later run-bound revision recorded AFTER an earlier unbound merge never
+///   invalidates the earlier merge.
+/// - Matching dispatch transition appearing ONLY AFTER the revision refuses exit 1.
+#[test]
+fn review_findings_forge_uncorroborated_shared_commit_windowed_and_ordering() {
+    let sk = SigningKey::from_bytes(&[0x35; 32]);
+    let key_id = "k-s2-review";
+    let trust = fixture_trust(key_id, &sk);
+    let (doc_str, doc_sha) = sample_policy_doc();
+    let head = "e".repeat(40);
+    let commit = "f".repeat(40);
+    let payload_sha = "a".repeat(64);
+
+    let chain = |specs: Vec<(&str, &str, Value, &str)>| -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut prev = ua_verify::canonical::GENESIS.to_string();
+        for (i, (org, ch, p, orig)) in specs.into_iter().enumerate() {
+            let e = make_org_event((i + 1) as i64, org, ch, p, orig, &prev);
+            prev = e.entry_hash.clone().unwrap();
+            out.push(e);
+        }
+        out
+    };
+
+    // 1. Forge-only merge with attempt-only `artifacts/index.json` (no recorded_policy_*).
+    let forge_evs = chain(vec![
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-f1","task_id":1,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":1,"task_id":1,"rev_no":1,"revision_id":1,"identity":head,"run_id":"run-f1","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.github.pr_merged",
+            json!({"task_id":1,"repo":"acme/widget","pr":9,"head":head,"merge_commit":commit,"base_ref":"main","merge_source":"webhook","run_id":"run-f1","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "github",
+        ),
+    ]);
+    let forge_art = ArtifactEntry {
+        id: "deliverable:1".into(),
+        revision: 1,
+        revision_id: 1,
+        sha256: head.clone(),
+        size: 40,
+        media_type: "application/vnd.ua.git-commit".into(),
+        task_id: 1,
+        run_id: Some("run-f1".into()),
+        attempt: Some(1),
+        policy_revision: None,
+        approval_id: None,
+        release_status: "released".into(),
+        recorded_at: forge_evs[1].created_at.clone(),
+        recorded_policy_revision: None,
+        recorded_policy_document_sha256: None,
+        recorded_policy_binding_mode: None,
+        recorded_policy_authorization_id: None,
+        recorded_approval_id: None,
+        recorded_run_id: Some("run-f1".into()),
+        recorded_attempt: Some(1),
+        recorded_fence: Some(1),
+        recorded_binding_origin: Some("carried_from_revision".into()),
+    };
+    let forge_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(forge_dir.path(), &sk, key_id, Class::Hub, None, &forge_evs, &[], &[forge_art]);
+    let fv = verify_bundle(forge_dir.path(), &trust);
+    assert!(fv.ok && fv.exit_code == 0, "forge bundle with attempt-only artifact must verify: {fv:?}");
+    assert_eq!(fv.policy_trace.as_ref().map(|p| p.reason.as_str()), Some("forge_merge_assertion"));
+    assert_eq!(fv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("forge_merge_assertion"));
+
+    // 2(a). Unbound revision + direct `live_run` merge -> hub-assertion (`uncorroborated_revision_attempt`).
+    let uncorrob_rev_evs = chain(vec![
+        (
+            "default",
+            "agent.config.revision",
+            json!({"schema":1,"kind":"policy","revision":1,"action":"capture","actor":"operator","document_sha256":doc_sha,"raw_sha256":doc_sha}),
+            "operator",
+        ),
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-u1","task_id":2,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":2,"task_id":2,"rev_no":1,"revision_id":2,"identity":head}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.git.merged",
+            json!({"task_id":2,"branch":"feat/u","head":head,"target":"main","commit_hash":commit,"run_id":"run-u1","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+    ]);
+    let rev1 = PolicyRevision {
+        id: Some(1),
+        kind: "policy".into(),
+        revision: 1,
+        action: "capture".into(),
+        actor: "operator".into(),
+        document: Some(doc_str.clone()),
+        document_sha256: doc_sha.clone(),
+        raw_sha256: doc_sha.clone(),
+        sod_tools: Vec::new(),
+        approval_id: None,
+        event_ulid: Some(uncorrob_rev_evs[0].ulid.clone()),
+        created_at: uncorrob_rev_evs[0].created_at.clone(),
+    };
+    let u_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(
+        u_dir.path(),
+        &sk,
+        key_id,
+        Class::Hub,
+        None,
+        &uncorrob_rev_evs,
+        std::slice::from_ref(&rev1),
+        &[],
+    );
+    let uv = verify_bundle(u_dir.path(), &trust);
+    assert!(uv.ok && uv.exit_code == 0, "live_run on unbound revision must not mismatch: {uv:?}");
+    assert_eq!(uv.attempt_trace.as_ref().map(|a| a.result), Some(TraceResult::HubAssertion));
+    assert_eq!(uv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("uncorroborated_revision_attempt"));
+    let uv_strict = verify_bundle_with_options(
+        u_dir.path(),
+        &trust,
+        &VerifyOptions::core().with_require_proven_match(true),
+    );
+    assert!(!uv_strict.ok && uv_strict.exit_code == 2);
+
+    // 2(b). No revision at all + `live_run` and + `operator_cited` -> hub-assertion (NOT missing_revision_event).
+    for (origin, want_reason) in
+        [("live_run", "uncorroborated_revision_attempt"), ("operator_cited", "operator_cited_attempt")]
+    {
+        let evs = chain(vec![
+            (
+                "default",
+                "agent.dispatch.transition",
+                json!({"run_id":"run-nr","task_id":3,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+                "builder-1",
+            ),
+            (
+                "default",
+                "agent.git.merged",
+                json!({"task_id":3,"branch":"feat/nr","head":head,"target":"main","commit_hash":commit,"run_id":"run-nr","attempt":1,"fence":1,"binding_origin":origin}),
+                "operator",
+            ),
+        ]);
+        let d = tempfile::tempdir().unwrap();
+        write_signed_v5_bundle(d.path(), &sk, key_id, Class::Hub, None, &evs, &[], &[]);
+        let v = verify_bundle(d.path(), &trust);
+        assert!(v.ok && v.exit_code == 0, "no-revision {origin} must cap at hub-assertion: {v:?}");
+        assert_eq!(v.attempt_trace.as_ref().map(|a| a.result), Some(TraceResult::HubAssertion));
+        assert_eq!(v.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some(want_reason));
+    }
+
+    // 2(c). Contradiction guard: `carried_from_revision` against an unbound revision STILL refuses exit 1.
+    let bad_carried = chain(vec![
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-u2","task_id":2,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":2,"task_id":2,"rev_no":1,"revision_id":2,"identity":head}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.git.merged",
+            json!({"task_id":2,"branch":"feat/u","head":head,"target":"main","commit_hash":commit,"run_id":"run-u2","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-1",
+        ),
+    ]);
+    let bc_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(bc_dir.path(), &sk, key_id, Class::Hub, None, &bad_carried, &[], &[]);
+    let bcv = verify_bundle(bc_dir.path(), &trust);
+    assert!(!bcv.ok && bcv.exit_code == 1, "carried_from_revision on unbound rev must refuse: {bcv:?}");
+    assert_eq!(bcv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("run_attempt_mismatch"));
+
+    // 3. Shared commit across two tasks in one `org` `v5` bundle (both attempt & policy match).
+    let shared_raw = chain(vec![
+        (
+            "org-a",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-s1","task_id":101,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "org-a",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":1,"task_id":101,"rev_no":1,"revision_id":1,"identity":head,"run_id":"run-s1","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "org-a",
+            "agent.github.policy_authorization.recorded",
+            json!({"authorization_id":10,"repo":"acme/widget","head_sha":head,"task_id":101,"policy_ref":"rel","expires_at":"2026-12-29T00:00:00Z","allow_in_flight":false,"payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"config_revision","run_id":"run-s1","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "operator",
+        ),
+        (
+            "org-a",
+            "agent.github.policy_authorization.consumed",
+            json!({"authorization_id":10,"task_id":101,"head_sha":head,"tool":"git_merge_task","payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"config_revision","run_id":"run-s1","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-1",
+        ),
+        (
+            "org-a",
+            "agent.git.merged",
+            json!({"task_id":101,"branch":"feat/1","head":head,"target":"main","commit_hash":commit,"policy_authorization_id":10,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"config_revision","run_id":"run-s1","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-1",
+        ),
+        (
+            "org-a",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-s2","task_id":202,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-2",
+        ),
+        (
+            "org-a",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":2,"task_id":202,"rev_no":1,"revision_id":2,"identity":head,"run_id":"run-s2","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-2",
+        ),
+        (
+            "org-a",
+            "agent.github.policy_authorization.recorded",
+            json!({"authorization_id":20,"repo":"acme/widget","head_sha":head,"task_id":202,"policy_ref":"rel","expires_at":"2026-12-29T00:00:00Z","allow_in_flight":false,"payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"config_revision","run_id":"run-s2","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "operator",
+        ),
+        (
+            "org-a",
+            "agent.github.policy_authorization.consumed",
+            json!({"authorization_id":20,"task_id":202,"head_sha":head,"tool":"git_merge_task","payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"config_revision","run_id":"run-s2","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-2",
+        ),
+        (
+            "org-a",
+            "agent.git.merged",
+            json!({"task_id":202,"branch":"feat/2","head":head,"target":"main","commit_hash":commit,"policy_authorization_id":20,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"config_revision","run_id":"run-s2","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-2",
+        ),
+    ]);
+    let shared_org_evs: Vec<Event> = shared_raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut e)| {
+            e.seq = None;
+            e.org_seq = Some((i + 1) as i64);
+            e
+        })
+        .collect();
+    let mut org_rev = rev1.clone();
+    org_rev.document = None;
+    org_rev.event_ulid = None;
+    let shared_arts = vec![
+        ArtifactEntry {
+            id: "deliverable:1".into(),
+            revision: 1,
+            revision_id: 1,
+            sha256: head.clone(),
+            size: 40,
+            media_type: "application/vnd.ua.git-commit".into(),
+            task_id: 1, // org ordinal (not raw 101!)
+            run_id: Some("run-s1".into()),
+            attempt: Some(1),
+            policy_revision: Some(1),
+            approval_id: None,
+            release_status: "released".into(),
+            recorded_at: shared_org_evs[1].created_at.clone(),
+            recorded_policy_revision: Some(1),
+            recorded_policy_document_sha256: Some(doc_sha.clone()),
+            recorded_policy_binding_mode: Some("config_revision".into()),
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
+            recorded_run_id: Some("run-s1".into()),
+            recorded_attempt: Some(1),
+            recorded_fence: Some(1),
+            recorded_binding_origin: Some("carried_from_revision".into()),
+        },
+        ArtifactEntry {
+            id: "deliverable:2".into(),
+            revision: 1,
+            revision_id: 2,
+            sha256: head.clone(),
+            size: 40,
+            media_type: "application/vnd.ua.git-commit".into(),
+            task_id: 2, // org ordinal (not raw 202!)
+            run_id: Some("run-s2".into()),
+            attempt: Some(1),
+            policy_revision: Some(1),
+            approval_id: None,
+            release_status: "released".into(),
+            recorded_at: shared_org_evs[6].created_at.clone(),
+            recorded_policy_revision: Some(1),
+            recorded_policy_document_sha256: Some(doc_sha.clone()),
+            recorded_policy_binding_mode: Some("config_revision".into()),
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
+            recorded_run_id: Some("run-s2".into()),
+            recorded_attempt: Some(1),
+            recorded_fence: Some(1),
+            recorded_binding_origin: Some("carried_from_revision".into()),
+        },
+    ];
+    let shared_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(
+        shared_dir.path(),
+        &sk,
+        key_id,
+        Class::Org,
+        Some("org-a"),
+        &shared_org_evs,
+        &[org_rev],
+        &shared_arts,
+    );
+    let sv = verify_bundle(shared_dir.path(), &trust);
+    assert!(sv.ok && sv.exit_code == 0, "shared-commit org v5 bundle must verify: {sv:?}");
+    assert_eq!(sv.attempt_trace.as_ref().map(|a| a.result), Some(TraceResult::ProvenMatch));
+
+    // 4. Windowed bundle: attempt 1 launched BEFORE window; inside window: rev(1,1) -> resume(2,2) -> merge(1,1).
+    let full_win = chain(vec![
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-w1","task_id":5,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":5,"task_id":5,"rev_no":1,"revision_id":5,"identity":head,"run_id":"run-w1","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-w1","task_id":5,"attempt":2,"fence":2,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.git.merged",
+            json!({"task_id":5,"branch":"feat/w","head":head,"target":"main","commit_hash":commit,"run_id":"run-w1","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-1",
+        ),
+    ]);
+    let w_ok_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(w_ok_dir.path(), &sk, key_id, Class::Hub, None, &full_win[1..], &[], &[]);
+    let mut w_trust = trust.clone();
+    w_trust.pinned_hub = Some(ua_verify::PinnedHub { seq: 1, hash: full_win[0].entry_hash.clone().unwrap() });
+    let wv = verify_bundle(w_ok_dir.path(), &w_trust);
+    assert!(wv.ok && wv.exit_code == 0, "windowed bundle with later resume must not mismatch: {wv:?}");
+    assert_eq!(wv.attempt_trace.as_ref().map(|a| a.result), Some(TraceResult::HubAssertion));
+    assert_eq!(wv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("outside_bundle_window"));
+
+    // Contradiction guard in windowed bundle: resume(2,2) BEFORE rev(1,1) STILL refuses exit 1.
+    let bad_win = chain(vec![
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-w2","task_id":5,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-w2","task_id":5,"attempt":2,"fence":2,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":5,"task_id":5,"rev_no":1,"revision_id":5,"identity":head,"run_id":"run-w2","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.git.merged",
+            json!({"task_id":5,"branch":"feat/w","head":head,"target":"main","commit_hash":commit,"run_id":"run-w2","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-1",
+        ),
+    ]);
+    let w_bad_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(w_bad_dir.path(), &sk, key_id, Class::Hub, None, &bad_win[1..], &[], &[]);
+    let mut w_bad_trust = trust.clone();
+    w_bad_trust.pinned_hub =
+        Some(ua_verify::PinnedHub { seq: 1, hash: bad_win[0].entry_hash.clone().unwrap() });
+    let wbv = verify_bundle(w_bad_dir.path(), &w_bad_trust);
+    assert!(!wbv.ok && wbv.exit_code == 1, "windowed bundle with fence>1 BEFORE rev must refuse: {wbv:?}");
+    assert_eq!(wbv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("attempt_fence_mismatch"));
+
+    // 5. Later run-bound revision recorded AFTER an earlier unbound merge must NOT invalidate the merge.
+    let later_rev_evs = chain(vec![
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-lr","task_id":6,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.git.merged",
+            json!({"task_id":6,"branch":"feat/lr","head":head,"target":"main","commit_hash":commit}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":6,"task_id":6,"rev_no":1,"revision_id":6,"identity":head,"run_id":"run-lr","attempt":1,"fence":1,"binding_origin":"operator_cited"}),
+            "operator",
+        ),
+    ]);
+    let lr_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(lr_dir.path(), &sk, key_id, Class::Hub, None, &later_rev_evs, &[], &[]);
+    let lrv = verify_bundle(lr_dir.path(), &trust);
+    assert!(
+        lrv.ok && lrv.exit_code == 0,
+        "later revision must not invalidate earlier unbound merge: {lrv:?}"
+    );
+    assert_eq!(lrv.attempt_trace.as_ref().map(|a| a.result), Some(TraceResult::MissingLegacy));
+
+    // 6. Matching dispatch transition appearing ONLY AFTER the revision refuses exit 1 in full-range bundle.
+    let late_tr_evs = chain(vec![
+        (
+            "default",
+            "agent.deliverable.revised",
+            json!({"deliverable_id":7,"task_id":7,"rev_no":1,"revision_id":7,"identity":head,"run_id":"run-lt","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.dispatch.transition",
+            json!({"run_id":"run-lt","task_id":7,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "default",
+            "agent.git.merged",
+            json!({"task_id":7,"branch":"feat/lt","head":head,"target":"main","commit_hash":commit,"run_id":"run-lt","attempt":1,"fence":1,"binding_origin":"carried_from_revision"}),
+            "builder-1",
+        ),
+    ]);
+    let lt_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(lt_dir.path(), &sk, key_id, Class::Hub, None, &late_tr_evs, &[], &[]);
+    let ltv = verify_bundle(lt_dir.path(), &trust);
+    assert!(!ltv.ok && ltv.exit_code == 1, "transition after revision must refuse: {ltv:?}");
+    assert_eq!(ltv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("attempt_fence_mismatch"));
+}

@@ -429,16 +429,30 @@ pub fn record_revision(tx: &mut WriteTx<'_>, r: NewRevision<'_>) -> UaResult<(De
         }
         if let Some(ref incoming) = r.attempt {
             let existing = ua_store::attempt_binding::revision_attempt_by_id(tx, org, seen.id)?;
-            if existing.as_ref().is_none_or(|e| !e.same_attempt(incoming)) {
-                return Err(UaError::denied(
-                    "run_attempt_mismatch",
-                    format!(
-                        "commit {} is already revision {} of deliverable {} with a different attempt binding",
-                        short(&identity),
-                        seen.rev_no,
-                        d.id
-                    ),
-                ));
+            match existing.as_ref() {
+                None => {
+                    return Err(UaError::denied(
+                        "run_attempt_mismatch",
+                        format!(
+                            "commit {} is already revision {} of deliverable {} with no attempt binding",
+                            short(&identity),
+                            seen.rev_no,
+                            d.id
+                        ),
+                    ));
+                }
+                Some(e) if !e.same_attempt(incoming) => {
+                    return Err(UaError::denied(
+                        "run_attempt_mismatch",
+                        format!(
+                            "commit {} is already revision {} of deliverable {} with a different attempt binding",
+                            short(&identity),
+                            seen.rev_no,
+                            d.id
+                        ),
+                    ));
+                }
+                Some(_) => {}
             }
         }
         return Ok((d, seen, false));
