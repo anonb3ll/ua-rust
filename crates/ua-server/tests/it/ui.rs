@@ -196,25 +196,26 @@ async fn every_page_renders_with_its_key_elements() {
         .unwrap();
 
     let pages: Vec<(String, Vec<&str>)> = vec![
-        (
-            "/ui/plans".into(),
-            vec![
-                "Ship the control center",
-                "Delegations",
-                "/login",
-                "href=\"/ui/app/work\"",
-                "href=\"/ui/app/sign-ins\"",
-                "OAuth sign-ins",
-                "href=\"/ui/computations\"",
-            ],
-        ),
-        (format!("/ui/plans/{plan}"), vec!["render", "Steps"]),
         ("/ui/agents".into(), vec!["builder-1", "Open sessions", "live"]),
         ("/ui/messages".into(), vec!["hello from builder", "unread"]),
         ("/ui/memory".into(), vec!["Build cache note", "Recent notes"]),
         ("/ui/memory?q=cache".into(), vec!["Build cache note", "Search results"]),
         (format!("/ui/memory/{note}"), vec!["keep the shared cache", "data, not instructions"]),
-        ("/ui/kg".into(), vec!["<h1>Knowledge Graph</h1>", "Review summary", "Classes", "Predicates"]),
+        (
+            "/ui/kg".into(),
+            vec![
+                "<h1>Knowledge Graph</h1>",
+                "Review summary",
+                "Classes",
+                "Predicates",
+                "/login",
+                "href=\"/ui/app/work\"",
+                "href=\"/ui/app/plans\"",
+                "href=\"/ui/app/sign-ins\"",
+                "OAuth sign-ins",
+                "href=\"/ui/computations\"",
+            ],
+        ),
         ("/ui/kg/review".into(), vec!["<h1>Knowledge Review Queue</h1>", "Proposed facts", "Draft ontology"]),
         ("/ui/kg/graph".into(), vec!["<h1>Knowledge Graph View</h1>", "kg_path", "k_hop"]),
         (
@@ -249,6 +250,13 @@ async fn every_page_renders_with_its_key_elements() {
     let resp = send(&app, get("/ui/tasks/999", None)).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(resp.headers()[header::LOCATION], "/ui/app/work?task=999");
+    // Legacy classic Plans and Delegations routes redirect 302 to React /ui/app.
+    let resp = send(&app, get("/ui/plans?status=active", None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/plans?status=active");
+    let resp = send(&app, get(&format!("/ui/plans/{plan}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/plans/{plan}"));
     let resp = send(&app, get("/ui", None)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let resp = send(&app, get("/ui/static/htmx-2.0.11.min.js", None)).await;
@@ -393,10 +401,40 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/tasks/42", "/ui/app/work?task=42"),
         ("/ui/tasks/42?view=board&project=demo", "/ui/app/work?task=42&view=board&project=demo"),
         ("/ui/tasks/42?task=99&view=board", "/ui/app/work?task=42&view=board"),
+        ("/ui/plans", "/ui/app/plans"),
+        ("/ui/plans?status=blocked&delegations=failed", "/ui/app/plans?status=blocked&delegations=failed"),
+        ("/ui/plans/plan-alpha", "/ui/app/plans/plan-alpha"),
+        ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
+        ("/ui/delegations/17", "/ui/app/delegations/17"),
+        ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
     ] {
         let resp = send(&app, get(from, None)).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
         assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
+        assert_eq!(resp.headers()[header::VARY], "HX-Request", "{from}");
+        assert!(resp.headers().get("hx-redirect").is_none(), "{from}");
+    }
+
+    // Classic pages set `<body hx-boost="true">`, so clicking an internal link
+    // to a retired route sends `HX-Request: true` over XHR. Those redirects
+    // must answer `200 OK` with an empty body and `HX-Redirect` (plus
+    // `Vary: HX-Request`) so htmx performs a full page load of the React app
+    // instead of swapping only `<body>` and skipping its `<head>` module script.
+    for (from, to) in [
+        ("/ui/tasks/42", "/ui/app/work?task=42"),
+        ("/ui/tasks/42?view=board", "/ui/app/work?task=42&view=board"),
+        ("/ui/plans/plan-alpha", "/ui/app/plans/plan-alpha"),
+        ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
+        ("/ui/delegations/17", "/ui/app/delegations/17"),
+        ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+    ] {
+        let req = Request::get(from).header("hx-request", "true").body(Body::empty()).unwrap();
+        let resp = send(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "hx {from}");
+        assert_eq!(resp.headers()["hx-redirect"], to, "hx {from}");
+        assert_eq!(resp.headers()[header::VARY], "HX-Request", "hx {from}");
+        assert!(resp.headers().get(header::LOCATION).is_none(), "hx {from}");
+        assert!(body_text(resp).await.is_empty(), "hx {from} body must be empty");
     }
 
     // All six retired classic Work form POST routes are gone (404/405 with valid CSRF, 403 without).
@@ -455,12 +493,14 @@ async fn a_gated_ui_write_parks_and_says_so() {
 #[tokio::test]
 async fn profile_limits_show_as_section_errors() {
     let (app, _state) = app(config());
-    // The operator profile has no plan or agent tools.
-    let html = body_text(send(&app, get("/ui/plans", Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("plan_list is not available to your profile"), "{html}");
-    let resp = send(&app, get("/ui/work", Some(OPERATOR_TOKEN))).await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/work");
+    // The operator profile has no agent_list tool (while session_list is allowed).
+    let html = body_text(send(&app, get("/ui/agents", Some(OPERATOR_TOKEN))).await).await;
+    assert!(html.contains("agent_list is not available to your profile"), "{html}");
+    for (from, to) in [("/ui/work", "/ui/app/work"), ("/ui/plans", "/ui/app/plans")] {
+        let resp = send(&app, get(from, Some(OPERATOR_TOKEN))).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
+        assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,7 +1083,7 @@ fn hidden_input(html: &str, name: &str) -> Option<String> {
 async fn sign_out_is_a_post_form_with_the_session_csrf_token() {
     let hub = common::TestHub::new(common::config());
     let cookie = hub.sign_in("operator").await;
-    let page = hub.send(common::get("/ui/plans", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/ui/kg", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     let html = common::text_body(page).await;
 
