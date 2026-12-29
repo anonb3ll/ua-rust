@@ -1975,10 +1975,10 @@ It differs from the sketch above, or adds to it, in five places:
 - **The no-move guards** of the three tables are generated again from the new
   keys.
 
-*Behaviour is unchanged until I9.* The storage can hold one label in two
-organizations; no tool will put it there. `require_label_free` is as it was, and
+*Behaviour was unchanged until I9.* The storage can hold one label in two
+organizations; until I9 no tool put it there. `require_label_free` was as before, and
 the three upserts that relied on the hub-wide key (`touch_agent`, a lifecycle
-change, a profile binding) now say so themselves with a `NOT EXISTS` over the
+change, a profile binding) said so themselves with a `NOT EXISTS` over the
 other organizations' rows, answering `agent_label_blocked` and
 `agent_label_taken` as before. One case reached the dropped triggers: a label
 hub configuration reserves for `default` while a stale agent row in another
@@ -1987,16 +1987,15 @@ binding it a profile failed there with the trigger's text; those writers now ask
 first (`agents::require_unblocked`) and answer `agent_label_blocked`. `ua import`
 relied on the old key too: it now refuses, before any write, an agent, a token or
 an identity-map registration whose label another organization's agent holds in the
-target. I9 deletes all of these checks. A lifecycle stop is
+target. I9 deleted all of these checks. A lifecycle stop was
 still read by label across the hub where a credential has no id
-(`governance/lifecycle.rs`, `load`), so I9 must scope that read in the same
-change that lets two organizations hold one label.
+(`governance/lifecycle.rs`, `load`); I9 scopes that read too.
 
 Tests: `crates/ua-tools/tests/agents_rebuild.rs` (the upgrade of a populated
 two-organization store, value for value, and the exact schema difference; an
 interrupted, a failed and a refused rebuild; `agent-1` in two organizations by
 SQL with a session, token, lifecycle row, profile binding and session credential
-in each; the tools still refusing the second), and `agents_tenant.rs`.
+in each; since I9, the tools registering it twice), and `agents_tenant.rs`.
 
 *As built for I8b.* One standalone procedure part, `identity.v2.nodes.rebuild`
 (`ua_store::node_rebuild::NODES_REBUILD_PART`), registered after I8a's and
@@ -2023,27 +2022,26 @@ sketch above, or adds to it, in five places:
 - **`idx_nodes_node (node, org_id)`** leads with the name, so it serves the
   lookups by exact name both across the hub and inside one organization.
 
-*Behaviour is unchanged until I9.* `node_register` still asks across the hub and
-answers `node_owned_elsewhere`; no tool will put one name in two organizations.
-Its upsert now conflicts on `(org_id, node COLLATE NOCASE)` and updates only the
+*Behaviour was unchanged until I9.* `node_register` still asked across the hub and
+answered `node_owned_elsewhere`; no tool put one name in two organizations.
+Its upsert conflicts on `(org_id, node COLLATE NOCASE)` and updates only the
 same spelling, so another letter case of a held name writes nothing and answers
-`name_taken`. `ua import` relied on the old key: it now refuses, before any
+`name_taken`. `ua import` relied on the old key: until I9 it refused, before any
 write, a node whose name another organization's node holds in the target. SQL can
 write a queue item, claim operation or acceptance that names another
 organization's node, but not bind it to that node's id.
 
-These still find a node by its name across the hub, so I9 must scope them in the
-change that lets two organizations hold one name: `node_register`'s lookup of
+These still found a node by its name across the hub, and I9 scopes them: `node_register`'s lookup of
 the existing row, hub recovery's `action_org` (`nodes.rs`), and the sweeps of one
 node's queue (`node_queue::sweep_tx`, its pending notices, and
-`claim::cleanup_ops`), which would take in the other organization's rows of that
-name too.
+`claim::cleanup_ops`), which would have taken in the other organization's rows of
+that name too.
 
 Tests: `crates/ua-tools/tests/nodes_rebuild.rs` (the upgrade, value for value,
 and the exact schema difference; an interrupted, a failed and a refused rebuild;
 `node-1` in two organizations by SQL with a queue item, claim operation,
-acceptance, node credential, wake and wake offer in each; `node_register` still
-refusing the second), `nodes_tenant.rs` and `ua-import`'s `python_hub.rs`.
+acceptance, node credential, wake and wake offer in each; since I9,
+`node_register` putting it there), `nodes_tenant.rs` and `ua-import`'s `python_hub.rs`.
 
 **I9. Org-local names.** Remove the hub-wide refusals (`label_org` and
 `require_label_free`'s cross-organization branch, `agents.rs:258`–`:330`;
@@ -2055,12 +2053,69 @@ the compatibility tests `agents_tenant.rs:598` and `nodes_tenant.rs:1017`.
 Tests: `crates/ua-tools/tests/identity_two_org.rs` (section 4).
 Rollback: revert (the keys already permit both behaviours).
 
-*Until I9 lands,* the node lookup in registration stays the hub-wide exact one
-that `node_owned_elsewhere` depends on. A same-organization node case variant
-passes it and is refused by the upsert: it conflicts on the org-local key
-`nodes_org_node_nocase` (I4), updates only the same spelling, and answers
-`name_taken` when it wrote nothing. I9 replaces the lookup with the org-local,
-case-insensitive one, as I4 already does for agent labels in `touch_agent`.
+*As built for I9.* No schema part: the keys I8a and I8b made already hold both
+rows. What changed:
+
+- **One lookup.** `agents::label_holder` answers "who holds this label" inside
+  one organization (its agent row, else a lifecycle row, else an active managed
+  token), compared without regard to case. Every writer that asked across the
+  hub asks it instead. `agent_label_taken` is left for a name another agent of
+  the caller's **own** organization holds; nothing answers for another one's.
+- **Reserved labels.** A label hub configuration names is refused outside
+  `'default'` with `label_reserved`, for an agent, a token, a profile binding, a
+  lifecycle change and `node_reassign`. That reveals hub configuration, never
+  another organization's row. A row another organization keeps from before the
+  reservation holds nothing up in `'default'` any more: `agent_label_blocked` and
+  `recorded: false` are gone.
+- **Nodes.** `node_register` looks for the row in the caller's organization,
+  without regard to case, so an own case variant is `name_taken` and another
+  organization's node is no answer at all. `node_reassign` moves a node to any
+  label of its own organization, registered or not, as it did; a label only
+  another organization holds is one nobody here holds yet.
+- **Lifecycle.** Stops, retirements and `is_retired` are read by
+  `(org_id, label)`, or by the agent's id. A credential, claim, wake or routine
+  of B's `agent-1` never reads A's pause.
+- **A node's background work is its organization's.** The sweep a claim runs,
+  its pending notices, the clean-up of claim operations and the count of open
+  wake polls take `(org_id, node)`.
+- **Hub recovery by id.** `agent_retire`, `agent_forget`, `node_retire` and
+  `node_forget` with `any_org=true` take `org_id` and `agent_id` or `node_id`; a
+  name, alone or beside them, is refused `ambiguous_target`, and an id that is
+  not in the named organization is `not_found`. The answer for another
+  organization's row carries its id in place of its name, a refusal about
+  it keeps its codes but names no label, node or work, and the
+  `agent.governance.hub_recovery` event gains `target_id`. No tool lists another
+  organization's ids: whoever runs the hub reads `agents` and `nodes` on the
+  host.
+- **`ua import`** copies an agent, token, registration or node beside another
+  organization's of the same name.
+- **Hub-wide readers.** `agent_activity` gives each event's `org_id` and filters
+  by it, `metrics_snapshot` counts another organization's agent as
+  `<org_id>/<label>`, and `check_anomalies` leaves out a deleted task's claims
+  made in another organization.
+- **The preflight's forget-reuse budget** leaves out a row outside `'default'`
+  that has its id. The events it reads carry a label only, so after I9 a forget
+  in `'default'` would have blocked the preflight for a same-named agent
+  elsewhere. The released backfill (I6) reads the list as it did.
+
+Not in this slice:
+
+- **Who may use `any_org` is unchanged:** the default organization's lifecycle
+  operators. `organization.md` (§2, §6, acceptance 10) narrows it to hub owners.
+- **Events read as raw rows** (`event_log_query` and the event streams) do not
+  give an event's `org_id`, so a hub-wide reader still sees two `agent-1`
+  originators as one there.
+- **Session and lifecycle events** of an agent outside `'default'` are still
+  recorded in `'default'` as `system` (`ORG-EVENT-DEFAULT`), so the `org_id`
+  filter and the per-organization counts leave them out of that agent's
+  organization.
+- **The evidence export's default-only `sdk.*` originators** are recognized by
+  label. A label two organizations hold fails closed: such a row is left out.
+
+Tests: `identity_two_org.rs` (`rows_1_3_15_and_17_*`), `agents_tenant.rs`,
+`nodes_tenant.rs` (`same_named_nodes_of_two_organizations_share_nothing`),
+`agents_rebuild.rs`, `nodes_rebuild.rs`, `ua-server`'s `org_tokens.rs` and
+`two_org_matrix.rs`, and `ua-import`'s `python_hub.rs`.
 
 **I10. Rename.** `coordination_manage` actions `agent_rename` and
 `node_rename` (open question 10): update one name column, close and open
@@ -2863,10 +2918,10 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 
 | §10 | Check | Today | Delivered by |
 |---|---|---|---|
-| 1 | `agent-1` in A, then in B | **not-built**: refused `agent_label_taken` (asserted as compatibility, `agents_tenant.rs:598`) | I8a, I9 |
-| 2 | `node-1` in A, then in B | **not-built**: refused `node_owned_elsewhere` (`nodes.rs:991`) | I8b, I9 |
-| 3 | Heartbeat / `session_start` as `agent-1` from B | partial: isolation built for distinct labels (`agents_tenant.rs`); same label impossible | I9 |
-| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope. **Stays `partial` until I9 and M2b land** and the test that closes this leak exists (architecture read). M2a decides a hub owner by user id (`ua_org::people::is_hub_owner`); the node counts still read `is_human` until M2b | I9, M2b |
+| 1 | `agent-1` in A, then in B | built: two principals, each with its own token, lifecycle and work (`identity_two_org.rs`, `rows_1_3_15_and_17_*`; `two_org_matrix.rs`) | I8a, I9 |
+| 2 | `node-1` in A, then in B | built: two nodes, neither claiming, sweeping or retiring anything of the other's (`nodes_tenant.rs`, `same_named_nodes_of_two_organizations_share_nothing`; `two_org_matrix.rs`) | I8b, I9 |
+| 3 | Heartbeat / `session_start` as `agent-1` from B | built for the same label (`identity_two_org.rs`, `rows_1_3_15_and_17_*`; `two_org_matrix.rs`) | I9 |
+| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope. I9 has landed; **stays `partial` until M2b lands** and the test that closes this leak exists (architecture read). M2a decides a hub owner by user id (`ua_org::people::is_hub_owner`); the node counts still read `is_human` until M2b | I9, M2b |
 | 5 | Read B's id as A | partial: `not_found` parity built for hub ids (`same_as_missing` in `agents_tenant.rs:165`, `nodes_tenant.rs:141`, `delegation_tenant.rs:238`); no `agent_id` / `node_id` exists | I4, I7a |
 | 6 | Secret, skill, project, team, office with B's name in A | partial: secret, skill and project built (`managed_secrets_tenant`, `skill_tenant`, `project_bindings_tenant`); **team not-built**; **office not-built** (the registry admits only `'default'`) | M4, M3 |
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
@@ -2876,10 +2931,10 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
 | 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
 | 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`people.rs`, `people_schema.rs`); authentication built by M2a: the bootstrap creates users, login and switching choose a membership by user id, every request re-validates it, and a person `builder-1` in B never authenticates or resolves as A's agent or person `builder-1` (`humans.rs`, `login.rs`). Authority still reads `is_human` at 37 sites until M2b, and only a hub owner's session (by user id) acts as human there; any other person acts as `member`; membership administration is M3 | M2b, M3 |
-| 14 | Delegate to `agent-1` registered only in B | built for distinct labels (`delegation_tenant.rs`, owner decision (c)); same-label case after I9 | I9 (re-run) |
-| 15 | A's agent token acting as `agent-1` in B | partial: a token whose organization is not its agent's is refused (`org_tokens.rs:110`); same label impossible | I7a, I9 |
+| 14 | Delegate to `agent-1` registered only in B | built for distinct labels (`delegation_tenant.rs`, owner decision (c)) and with `agent-1` registered in both (`two_org_matrix.rs`) | I9 (re-run) |
+| 15 | A's agent token acting as `agent-1` in B | built: a token acts in its own organization as its own agent, whoever holds the label elsewhere (`org_tokens.rs`; `identity_two_org.rs`, `rows_1_3_15_and_17_*`) | I7a, I9 |
 | 16 | GitHub webhook to B's path with A's secret | built (`github_webhook.rs:107`, `github/org_automation_tests.rs:1055`) | — |
-| 17 | Hub recovery by label, then by id | **not-built**: recovery takes a label (`agents_tenant.rs:598`, `nodes_tenant.rs:1017`) | I9 |
+| 17 | Hub recovery by label, then by id | built: the label is refused `ambiguous_target`, and `(org_id, id)` succeeds with ids and changed flags only (`agents_tenant.rs`, `nodes_tenant.rs`, `two_org_matrix.rs`). Hub-owner-only authority is not built (I9, *Not in this slice*) | I9 |
 | 18 | Rename then reuse; ledger attribution | partial: ledger attribution built (`principal_names.rs`: legacy events resolve by name at their time, stamped events by id, through a rename by SQL and a reuse of the label); the rename itself **not-built** | I7e, I10 |
 | 19 | MCP stdio / local `ua` tool call while B active | **not-built**: `Caller::local` has no second-organization check (`mcp.rs:41`) | I11 |
 | 20 | Unreadable policy, call in B and `'default'` | partial: `policy_unavailable` built and tested for `'default'` (`policy.rs` tests); no two-organization test | I11 (test only) |

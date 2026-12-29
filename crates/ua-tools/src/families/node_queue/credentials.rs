@@ -536,7 +536,7 @@ fn mint_tx(
             ),
         ));
     }
-    if governance::is_retired(tx, &subject)? {
+    if governance::is_retired(tx, org, &subject)? {
         return Err(refuse(
             "agent_retired",
             format!("agent {subject:?} is retired; no session credential is minted for it"),
@@ -548,7 +548,6 @@ fn mint_tx(
     if ua_org::people::reserved_agent_subject(tx, hub.cfg(), org, &subject)? {
         return Err(refuse("human_subject", "a session credential is never minted for a person"));
     }
-    crate::families::agents::require_unblocked(tx, org, &subject)?;
     // The item's task is the item's organization's (`insert_item`, and the
     // `node_dispatch_org_parent` trigger).
     if let Some(task_id) = item.task_id {
@@ -839,12 +838,11 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
         }
     }
     let reserved = crate::families::agents::Reserved::of(hub.cfg());
-    // Defence in depth, as for a managed token: the credential's
-    // organization must be the one holding its subject's label (a
-    // configuration-reserved label is the default organization's). The
+    // Defence in depth, as for a managed token: outside the default
+    // organization a configuration-reserved label never authenticates. The
     // `_org_parent` triggers keep a credential in its item's organization,
-    // but nothing there ties the item's agent label to that organization.
-    if crate::families::agents::label_org(c, &reserved, &agent)?.is_some_and(|held| held != org) {
+    // and every read here is that organization's.
+    if reserved.refuses(org, &agent) {
         return Ok(Decision::Refuse("org_mismatch", Some(id)));
     }
     // Slice I7a: a row bound to an agent id runs as the agent that id names,
@@ -864,7 +862,7 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
                 return Ok(Decision::Refuse("org_mismatch", Some(id)));
             }
             if ua_store::principal_ids::agent_retired_by_id(c, &agent_id)?
-                || governance::is_retired(c, &now_held.label)?
+                || governance::is_retired(c, org, &now_held.label)?
             {
                 return Ok(Decision::Lapse("agent_retired", id));
             }
@@ -872,13 +870,13 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             if label_refused(hub, c, org, &current) {
                 return Ok(Decision::Refuse("label_revoked", Some(id)));
             }
-            if crate::families::agents::label_org(c, &reserved, &current)?.is_some_and(|held| held != org) {
+            if reserved.refuses(org, &current) {
                 return Ok(Decision::Refuse("org_mismatch", Some(id)));
             }
             (current, Some((PrincipalKind::Agent, agent_id)))
         }
         (None, node_id) => {
-            if governance::is_retired(c, &agent)? {
+            if governance::is_retired(c, org, &agent)? {
                 return Ok(Decision::Lapse("agent_retired", id));
             }
             if label_refused(hub, c, org, &agent) {

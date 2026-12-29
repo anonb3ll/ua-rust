@@ -259,10 +259,11 @@ async fn node_lifecycle_events_stamp_verified_actor() {
     );
     let org_b_device = Caller { org_id: "org-b".into(), ..bare("device-b") };
     t.ok(&org_b_device, "node_register", json!({ "node": "node-b", "facts": {} })).await;
+    let b_id = t.text("SELECT node_id FROM nodes WHERE node = 'node-b'");
     t.manage(
         &me,
         "node_retire",
-        json!({ "node": "node-b", "reason": "cross-org recovery", "any_org": true }),
+        json!({ "org_id": "org-b", "node_id": b_id, "reason": "cross-org recovery", "any_org": true }),
     )
     .await;
     let (recovery_seq, recovery_p) = t.last("agent.node.hub_recovery");

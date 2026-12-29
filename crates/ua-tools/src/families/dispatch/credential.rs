@@ -127,7 +127,7 @@ fn mint_tx(
     }
     // The subject is the run's agent, never the caller that launched it.
     let subject = run.agent_label.clone();
-    if governance::is_retired(tx, &subject)? {
+    if governance::is_retired(tx, org, &subject)? {
         return Ok(Refused("agent_retired"));
     }
     // A revoked label, or a person's (never given an agent credential).
@@ -135,9 +135,7 @@ fn mint_tx(
         return Ok(Refused("label_refused"));
     }
     let reserved = agents::Reserved::of(hub.cfg());
-    if agents::label_org(tx, &reserved, &subject)?.is_some_and(|held| held != org)
-        || ua_store::principal_ids::agent_label_held_elsewhere(tx, org, &subject)?
-    {
+    if reserved.refuses(org, &subject) {
         return Ok(Refused("org_mismatch"));
     }
     // The label must still name the run's agent: a credential is bound to

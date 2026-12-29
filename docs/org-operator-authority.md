@@ -63,7 +63,7 @@ A suspended organization's owner holds no operator authority. Its organization-w
 
 | Site | Action | Why it is org-scoped |
 | --- | --- | --- |
-| `families/governance/lifecycle.rs:885` | `agent_pause`, `agent_resume` and `agent_terminate` of another agent in the owner's own organization, without `any_org` | Changes the lifecycle row of the organization's own agent, and stops that agent's own runs and node items in the same organization (the kill switch in #3110 already stops an organization's own node items). `action_org` refuses a label another organization holds, and hub recovery (`any_org`) stays with the default organization's lifecycle operators. The Control Center's emergency stop tells an owner to pause its interactive agents. |
+| `families/governance/lifecycle.rs:885` | `agent_pause`, `agent_resume` and `agent_terminate` of another agent in the owner's own organization, without `any_org` | Changes the lifecycle row of the organization's own agent, and stops that agent's own runs and node items in the same organization (the kill switch in #3110 already stops an organization's own node items). The label is read in the owner's organization only, and hub recovery (`any_org`) stays with the default organization's lifecycle operators. The Control Center's emergency stop tells an owner to pause its interactive agents. |
 | `families/continuity/handoff.rs:288` | Reading another session's handoff note (`session_handoff_recover`, the resume packet) | Reads only the caller's organization's sessions and notes (`org_id = org`). |
 | `families/continuity/merged.rs:542` | `queue_close_merged` with `dry_run=false` | Closes the organization's own tasks, with its own repo bindings and its own GitHub token. |
 | `families/continuity/queue.rs:164` | `queue_park`, `queue_fold`, `queue_unpark` as a maintainer | The organization's own queue rows. |
@@ -104,7 +104,7 @@ The tests are named here and written with the change:
 
 - An owner pauses, then resumes, another agent of its own organization, and the event goes on that organization's ledger. The paused agent cannot resume itself.
 - An owner is refused resuming an agent that hub recovery stopped (`imposed_by = system`), and the hub's lifecycle operator can still resume it.
-- An owner is refused `agent_retire` and `agent_forget` (`not_lifecycle_operator`), is refused `any_org`, and gets `label_taken` for an agent that another organization holds.
+- An owner is refused `agent_retire` and `agent_forget` (`not_lifecycle_operator`), and is refused `any_org`. A label only another organization holds is one its own holds no agent under.
 - An `org_admin`, a demoted owner and a suspended organization's owner are refused the pause.
 - An owner sees every run in its own organization's `run_list`, and an `org_admin` sees only its own.
 - An owner parks a task of its own organization (`queue_park`), and an `org_admin` is refused.

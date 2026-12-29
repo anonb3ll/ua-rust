@@ -538,7 +538,7 @@ fn evaluate(c: &Connection, row: &WakeRow, now: f64) -> UaResult<(Verdict, bool)
     if row.retry_at.is_some_and(|r| now < r) {
         return Ok((Verdict::Hold("retry_wait"), false));
     }
-    if governance::stopped(c, &row.agent, None)?.is_some() {
+    if governance::stopped(c, &row.org, &row.agent, None)?.is_some() {
         return Ok((Verdict::Hold("agent_stopped"), false));
     }
     let (hold, reset) = budget(c, row, now)?;
@@ -783,7 +783,7 @@ fn check_offer(
             remaining = 0.0;
         }
     }
-    if remaining > 0.0 && governance::stopped(tx, &row.agent, None)?.is_some() {
+    if remaining > 0.0 && governance::stopped(tx, org, &row.agent, None)?.is_some() {
         remaining = 0.0;
     }
     if remaining > 0.0 && trigger(tx, org, &row.agent, &sid, row.last_wake_seq, seq)?.n == 0 {
@@ -1033,18 +1033,20 @@ fn note_live_sessions(
     Ok(json!({ "kept_open": kept, "revived": revived }))
 }
 
-/// Open wake polls per `(hub database, node)`.
-type PollKey = (usize, String);
+/// Open wake polls per `(hub database, organization, node)`: a node name is
+/// local to its organization, so one organization's polls never use up
+/// another's.
+type PollKey = (usize, String, String);
 static POLLS: LazyLock<Mutex<HashMap<PollKey, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// One open wake poll of a node; dropping it frees the slot.
 struct PollSlot(PollKey);
 
 impl PollSlot {
-    fn take(hub: &crate::hub::Hub, node: &str) -> UaResult<Self> {
+    fn take(hub: &crate::hub::Hub, org: &str, node: &str) -> UaResult<Self> {
         // The database handle lives as long as the hub, so its address tells
         // hubs in one process apart.
-        let key = (std::ptr::from_ref(hub.db()) as usize, node.to_string());
+        let key = (std::ptr::from_ref(hub.db()) as usize, org.to_string(), node.to_string());
         let mut polls = POLLS.lock().unwrap_or_else(|e| e.into_inner());
         let open = polls.entry(key.clone()).or_insert(0);
         if *open >= MAX_POLLS_PER_NODE {
@@ -1142,7 +1144,7 @@ async fn node_wake(ctx: ToolCtx, a: WakePollArgs) -> UaResult<Value> {
     // Only the node's own agent holds a poll (and a slot) open.
     let (n, ag, o) = (node.clone(), agent.clone(), org.clone());
     let node = ctx.hub.db().read_async(move |c| Ok(node_queue::owned_node(c, &o, &n, &ag)?.node)).await?;
-    let _slot = PollSlot::take(&ctx.hub, &node)?;
+    let _slot = PollSlot::take(&ctx.hub, &org, &node)?;
     if let Some(live) = a.live_sessions {
         if live.len() > MAX_LIVE_SESSIONS
             || live.iter().any(|e| e.is_empty() || e.chars().count() > MAX_EXTERNAL_ID_CHARS)
@@ -1607,6 +1609,19 @@ mod tests {
     #[test]
     fn the_wake_text_is_a_constant_and_a_number() {
         assert_eq!(wake_text(3), "You have 3 new hub messages; run message_inbox");
+    }
+
+    /// A node name is local to its organization (slice I9): another
+    /// organization's open polls of the same name use none of this one's.
+    #[test]
+    fn poll_slots_are_one_nodes_of_one_organization() {
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
+        let full: Vec<_> =
+            (0..MAX_POLLS_PER_NODE).map(|_| PollSlot::take(&hub, "org-b", "node-1").unwrap()).collect();
+        assert!(PollSlot::take(&hub, "org-b", "node-1").is_err());
+        assert!(PollSlot::take(&hub, "default", "node-1").is_ok());
+        drop(full);
+        assert!(PollSlot::take(&hub, "org-b", "node-1").is_ok());
     }
 
     /// Review finding: an idle long-poll took the write lock every second.

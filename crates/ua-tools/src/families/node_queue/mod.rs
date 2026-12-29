@@ -1702,24 +1702,30 @@ pub(crate) async fn node_item_restart(ctx: ToolCtx, a: ItemArgs) -> UaResult<Val
 // --- the sweep ------------------------------------------------------------------
 
 /// Expire waits, fail lapsed leases and retry undelivered command notices,
-/// for `node`'s items or every node's. Run by every claim for its node, and by
-/// `ua serve` every `node_wait_sweep_s` seconds for all nodes.
+/// for the items of `node`, an `(organization, name)`, or every node's. Run by
+/// every claim for its node, and by `ua serve` every `node_wait_sweep_s`
+/// seconds for all nodes.
 ///
-/// A hub job with no caller: it spans every organization, and each item is
-/// settled, ledgered and has its run closed in the item's own organization.
-pub fn sweep(hub: &Hub, node: Option<&str>) -> UaResult<Value> {
-    let owned = node.map(str::to_string);
-    let out = hub.db().write(move |tx| sweep_tx(tx, owned.as_deref(), "node-queue-sweep"))?;
-    let scope = node.map_or(command::NoticeScope::All, command::NoticeScope::Node);
+/// For all nodes it is a hub job with no caller: it spans every organization.
+/// Each item is settled, ledgered and has its run closed in the item's own
+/// organization.
+pub fn sweep(hub: &Hub, node: Option<(&str, &str)>) -> UaResult<Value> {
+    let owned = node.map(|(org, name)| (org.to_string(), name.to_string()));
+    let out = hub.db().write(move |tx| {
+        sweep_tx(tx, owned.as_ref().map(|(org, name)| (org.as_str(), name.as_str())), "node-queue-sweep")
+    })?;
+    let scope = node.map_or(command::NoticeScope::All, |(org, name)| command::NoticeScope::Node(org, name));
     let notices = command::deliver_pending(hub, scope)?;
     let mut out = out;
     out["notices_delivered"] = json!(notices);
     Ok(out)
 }
 
-pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<&str>, actor: &str) -> UaResult<Value> {
+pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<(&str, &str)>, actor: &str) -> UaResult<Value> {
     let ts = now();
-    let scope = if node.is_some() { " AND node = ?2" } else { " AND ?2 IS NULL" };
+    let scope =
+        if node.is_some() { " AND org_id = ?2 AND node = ?3" } else { " AND ?2 IS NULL AND ?3 IS NULL" };
+    let (org, name) = node.unzip();
     // Waits that ran out.
     let waits = items_where(
         tx,
@@ -1727,7 +1733,7 @@ pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<&str>, actor: &str) ->
             "status = 'queued' AND wait_reason IS NOT NULL AND wait_expires_at IS NOT NULL \
              AND wait_expires_at < ?1{scope} ORDER BY created_at LIMIT 200"
         ),
-        params![ts, node],
+        params![ts, org, name],
     )?;
     let mut expired = Vec::new();
     for item in waits {
@@ -1760,7 +1766,7 @@ pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<&str>, actor: &str) ->
         &format!(
             "status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?1{scope} LIMIT 200"
         ),
-        params![ts, node],
+        params![ts, org, name],
     )?;
     let mut failed = Vec::new();
     for item in lapsed {
