@@ -261,38 +261,17 @@ async fn node_lifecycle_events_stamp_verified_actor() {
     let org_b_device = Caller { org_id: "org-b".into(), ..bare("device-b") };
     t.ok(&org_b_device, "node_register", json!({ "node": "node-b", "facts": {} })).await;
     let b_id = t.text("SELECT node_id FROM nodes WHERE node = 'node-b'");
-    // Hub recovery is a hub owner's, so its verified principal is a user.
-    t.sql(
-        "INSERT INTO users (id, status, bootstrap, created_at) \
-         VALUES ('usr_ops', 'active', 1, '2026-01-01T00:00:00+00:00');",
-    );
-    let owner = Caller {
-        principal_kind: Some(PrincipalKind::User),
-        principal_id: Some("usr_ops".into()),
-        ..operator()
-    };
+    // Hub recovery is a hub owner's. The ledger stamps an agent principal only,
+    // so a person's event names them by `actor_label` and carries no `actor`.
     t.manage(
-        &owner,
+        &operator(),
         "node_retire",
         json!({ "org_id": "org-b", "node_id": b_id, "reason": "cross-org recovery", "any_org": true }),
     )
     .await;
-    let (recovery_seq, recovery_p) = t.last("agent.node.hub_recovery");
+    let (_, recovery_p) = t.last("agent.node.hub_recovery");
     assert_eq!(recovery_p["actor_label"], "operator", "agent.node.hub_recovery: {recovery_p}");
-    assert_eq!(
-        recovery_p["actor"],
-        json!({ "org_id": "default", "kind": "user", "id": "usr_ops" }),
-        "agent.node.hub_recovery: {recovery_p}"
-    );
-    assert_eq!(
-        t.who(recovery_seq),
-        Attribution::Principal {
-            org_id: "default".into(),
-            kind: "user".into(),
-            id: "usr_ops".into(),
-            via: Via::Actor,
-        }
-    );
+    assert!(recovery_p.get("actor").is_none(), "agent.node.hub_recovery: {recovery_p}");
 
     t.sql(&format!("UPDATE agents SET label = 'builder-9' WHERE agent_id = '{id}'"));
     let expected = Attribution::Principal {
