@@ -2492,7 +2492,10 @@ before.
 `approval_resolve`. An organization that is already in that state, or was
 created with such a list, cannot repair it: the change itself waits for an
 approval, and a hub owner cannot decide another organization's approvals (task
-#3456). Only a rehearsal store has a second organization today.
+#3456). One more change can leave it there: the organization's own `approver`
+profile, which replaces the built-in one and cannot carry `approval_resolve`.
+`profile_definition_put` and `profile_definition_rollback` do not check for
+this (task #3458). Only a rehearsal store has a second organization today.
 
 ## Authority checks
 
