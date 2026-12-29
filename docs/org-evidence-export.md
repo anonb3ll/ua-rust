@@ -236,7 +236,7 @@ the bundle and writes `manifest.sig` only — it does **not** sign
 
 - **Operator workflow (existing CLI, unchanged):** Operators using stored
   checkpoints continue to use the two-step CLI workflow (`ua evidence checkpoint`
-  → `ua evidence sign --checkpoint-file` → `ua evidence checkpoint-attach` →
+  → `ua evidence sign --checkpoint-file` → `ua evidence attach` →
   `ua evidence export` → `ua evidence sign --bundle`), or call
   `evidence_bundle_export(checkpoint_id=...)` on an already-attached signed
   org checkpoint and then run `ua evidence sign --bundle`. Extending
