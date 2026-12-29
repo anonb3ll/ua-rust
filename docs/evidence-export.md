@@ -161,10 +161,21 @@ What an `org` bundle still exposes, because the ledger rows must hash:
   `require_org_operator(..., OrgRole::Auditor, &org)` authority check (verified
   humans holding `OrgOwner`, `OrgAdmin`, or `Auditor` in the caller's
   organization, or hub `Operator` in `default`; all agents are refused by the
-  handler while preserving the `Developer ⊇ Reviewer` profile ladder). Client `sdk.*` rows remain stubbed whole in
-  `ledger/events.jsonl` (`unlisted_payload`) while emitting a server-derived,
-  metadata-only `client_asserted` provenance row in `evidence/rows.jsonl`
-  carrying zero client payload text. One ownership rule decides, from
+  handler while preserving the `Developer ⊇ Reviewer` profile ladder). Client
+  `sdk.*` rows remain stubbed whole in `ledger/events.jsonl`
+  (`unlisted_payload`) while emitting a server-derived, metadata-only
+  `client_asserted` provenance row in `evidence/rows.jsonl` carrying zero
+  client payload text. In a `default` `org` bundle, emitting that metadata row
+  requires the row's server-recorded `originator` to belong exclusively to
+  `default` in the frozen snapshot (`sdk_originators`, compared
+  case-insensitively on ASCII against foreign claims across `agents`,
+  `org_memberships`, `agent_tokens`, `agent_sessions`, and `principal_names`);
+  when a non-default organization holds the same org-local label, `default`'s
+  `sdk.*` rows from that originator deterministically fail closed as bare
+  `unlisted_payload` stubs with no `client_asserted` row in `default`'s `org`
+  bundle, while non-default `org` bundles and `hub` bundles still emit
+  `client_asserted` rows with each row's own `org_id` (see
+  `docs/org-evidence-export.md`). One ownership rule decides, from
   recorded facts only and never from live tables:
   1. a payload `org_id` decides;
   2. hub-level configuration (policy revisions, the MCP registry, OAuth,
