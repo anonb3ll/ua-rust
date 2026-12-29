@@ -264,19 +264,16 @@ impl Reserved {
 /// organization's rows are never read: a label is local to its organization
 /// (slice I9).
 pub(crate) fn label_holder(c: &Connection, org: &str, label: &str) -> UaResult<Option<Option<String>>> {
-    label_held_by(c, org, label, true)
+    label_held_by(c, org, label, false)
 }
 
-/// [`label_holder`], leaving lifecycle rows out unless `lifecycle`.
-fn label_held_by(
-    c: &Connection,
-    org: &str,
-    label: &str,
-    lifecycle: bool,
-) -> UaResult<Option<Option<String>>> {
+/// [`label_holder`], or with `speaking` only what an agent speaks as today: no
+/// lifecycle row, and no token bound to an agent, which speaks as that agent's
+/// current label (its own row) whatever label the token row recorded.
+fn label_held_by(c: &Connection, org: &str, label: &str, speaking: bool) -> UaResult<Option<Option<String>>> {
     let now = ua_core::time::now();
     let two: &[&dyn rusqlite::ToSql] = &[&org, &label];
-    let three: &[&dyn rusqlite::ToSql] = &[&org, &label, &now];
+    let four: &[&dyn rusqlite::ToSql] = &[&org, &label, &now, &speaking];
     for (counts, sql, params) in [
         (
             true,
@@ -285,7 +282,7 @@ fn label_held_by(
             two,
         ),
         (
-            lifecycle,
+            !speaking,
             // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
             "SELECT NULL FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2",
             two,
@@ -293,8 +290,9 @@ fn label_held_by(
         (
             true,
             "SELECT NULL FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 COLLATE NOCASE \
-             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) LIMIT 1",
-            three,
+             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) \
+             AND (NOT ?4 OR agent_id IS NULL) LIMIT 1",
+            four,
         ),
     ] {
         if !counts {
@@ -367,12 +365,13 @@ pub(crate) fn hub_sender_label(label: &str) -> UaError {
 /// Refuse `label` for an agent when it is a name the hub sends its own
 /// messages under ([`ua_store::identity::is_reserved_agent_label`]), so no
 /// agent's mail can pass as the hub's. Hub configuration naming the label
-/// makes no exception. A label an agent row or an active, unexpired managed
-/// token of `org` already holds was stored before this rule and keeps
-/// working (`ua doctor` lists those). A lifecycle row alone holds nothing
-/// here: pausing a name does not open it.
+/// makes no exception. A label an agent row of `org` already holds, or an
+/// active, unexpired managed token bound to no agent yet, was stored before
+/// this rule and keeps working (`ua doctor` lists those). A lifecycle row
+/// alone holds nothing here: pausing a name does not open it. Nor does the
+/// token of an agent renamed away from the name.
 pub fn require_unreserved(c: &Connection, org: &str, label: &str) -> UaResult<()> {
-    if ua_store::identity::is_reserved_agent_label(label) && label_held_by(c, org, label, false)?.is_none() {
+    if ua_store::identity::is_reserved_agent_label(label) && label_held_by(c, org, label, true)?.is_none() {
         return Err(hub_sender_label(label));
     }
     Ok(())

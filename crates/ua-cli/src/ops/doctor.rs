@@ -859,9 +859,12 @@ fn check_rehearsal(db_path: &Path) -> CheckResult {
 /// Agents holding a name the hub sends its own messages under. New ones are
 /// refused; these were stored before that rule and keep working, so the owner
 /// is told which mail could be mistaken for the hub's.
-fn check_reserved_labels(db_path: &Path) -> CheckResult {
-    let found = open_ro(db_path)
-        .and_then(|c| Ok(ua_store::identity::stored_reserved_labels(&c, &ua_core::time::now())?));
+fn check_reserved_labels(db_path: &Path, cfg: &Config) -> CheckResult {
+    let found = open_ro(db_path).and_then(|c| {
+        // A hub owner's own token is a person's, as the server judges it.
+        let person = |l: &str| ua_tools::people::hub_owner_label(&c, cfg, l).unwrap_or(false);
+        Ok(ua_store::identity::stored_reserved_labels(&c, &ua_core::time::now(), person)?)
+    });
     match found {
         Ok(l) if l.is_empty() => {
             check("reserved_labels", Status::Pass, "no agent holds a name kept for the hub's own messages")
@@ -1099,7 +1102,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                     ));
                     checks.push(check_schema(&db_path));
                     checks.push(check_rehearsal(&db_path));
-                    checks.push(check_reserved_labels(&db_path));
+                    checks.push(check_reserved_labels(&db_path, &cfg));
                     checks.push(match h.ledger {
                         None => check("ledger", Status::Fail, "database is missing the event_log table"),
                         Some(l) if l.ok => check(
@@ -1376,10 +1379,11 @@ mod tests {
              INSERT INTO agents VALUES ('builder-1', 'default');",
         )
         .unwrap();
-        let clean = check_reserved_labels(&db_path);
+        let cfg = Config::default();
+        let clean = check_reserved_labels(&db_path, &cfg);
         assert_eq!(clean.status, Status::Pass, "{}", clean.detail);
         conn.execute("INSERT INTO agents VALUES ('hub-old', 'default')", []).unwrap();
-        let found = check_reserved_labels(&db_path);
+        let found = check_reserved_labels(&db_path, &cfg);
         assert_eq!(found.status, Status::Warn, "{}", found.detail);
         assert!(found.detail.contains("hub-old") && !found.detail.contains("builder-1"), "{}", found.detail);
     }

@@ -287,9 +287,16 @@ pub fn is_reserved_agent_label(name: &str) -> bool {
 
 /// The distinct labels [`is_reserved_agent_label`] keeps for the hub that an
 /// agent already holds, in any organization: an agent row that is not retired,
-/// or an active, unexpired managed token. They were stored before the rule and
-/// keep working; `ua doctor` lists them. Empty when the tables do not exist.
-pub fn stored_reserved_labels(conn: &Connection, now: &str) -> rusqlite::Result<BTreeSet<String>> {
+/// or an active, unexpired managed token bound to no agent (a bound one speaks
+/// as its agent's current label, whatever label the token row recorded). They
+/// were stored before the rule and keep working; `ua doctor` lists them. A
+/// default-organization token whose label `is_person` accepts is a person's,
+/// not an agent's. Empty when the tables do not exist.
+pub fn stored_reserved_labels(
+    conn: &Connection,
+    now: &str,
+    is_person: impl Fn(&str) -> bool,
+) -> rusqlite::Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     let mut add = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
         let mut stmt = conn.prepare(sql)?;
@@ -297,6 +304,7 @@ pub fn stored_reserved_labels(conn: &Connection, now: &str) -> rusqlite::Result<
         while let Some(r) = rows.next()? {
             if let Value::Text(s) = r.get::<_, Value>(0)?
                 && is_reserved_agent_label(&s)
+                && !(r.get::<_, bool>(1)? && is_person(&s))
             {
                 out.insert(s);
             }
@@ -306,19 +314,24 @@ pub fn stored_reserved_labels(conn: &Connection, now: &str) -> rusqlite::Result<
     if table_exists(conn, "agents")? {
         if table_exists(conn, "agent_lifecycle")? {
             add(
-                "SELECT a.label FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle l \
+                "SELECT a.label, 0 FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle l \
                  WHERE l.org_id = a.org_id AND l.agent = a.label AND l.state = 'retired')",
                 &[],
             )?;
         } else {
-            add("SELECT label FROM agents", &[])?;
+            add("SELECT label, 0 FROM agents", &[])?;
         }
     }
     if table_exists(conn, "agent_tokens")? {
+        // A store that predates bound tokens has no `agent_id` column.
+        let unbound =
+            if columns(conn, "agent_tokens")?.contains("agent_id") { "agent_id IS NULL" } else { "1" };
         add(
-            "SELECT agent_label FROM agent_tokens WHERE status = 'active' \
-             AND (expires_at IS NULL OR expires_at > ?1)",
-            &[&now],
+            &format!(
+                "SELECT agent_label, org_id = ?2 FROM agent_tokens WHERE status = 'active' \
+                 AND (expires_at IS NULL OR expires_at > ?1) AND {unbound}"
+            ),
+            &[&now, &ua_core::DEFAULT_ORG],
         )?;
     }
     Ok(out)
@@ -1197,21 +1210,31 @@ mod tests {
     #[test]
     fn stored_reserved_labels_lists_live_agents_and_tokens_only() {
         let conn = Connection::open_in_memory().unwrap();
-        assert!(stored_reserved_labels(&conn, "2026-01-01").unwrap().is_empty(), "no tables yet");
+        let person = |l: &str| l == "hub-owner";
+        assert!(stored_reserved_labels(&conn, "2026-01-01", person).unwrap().is_empty(), "no tables yet");
         conn.execute_batch(
             "CREATE TABLE agents (label TEXT, org_id TEXT NOT NULL);
              CREATE TABLE agent_lifecycle (agent TEXT COLLATE NOCASE, org_id TEXT NOT NULL, state TEXT);
-             CREATE TABLE agent_tokens (agent_label TEXT, status TEXT, expires_at TEXT);
+             CREATE TABLE agent_tokens (agent_label TEXT, status TEXT, expires_at TEXT, org_id TEXT, agent_id TEXT);
              INSERT INTO agents VALUES ('hub-live', 'default'), ('Hub-Gone', 'default'), ('builder-1', 'default'),
                  ('hub-paused', 'org-b');
              INSERT INTO agent_lifecycle VALUES ('hub-gone', 'default', 'retired'), ('hub-live', 'org-b', 'retired'),
                  ('hub-paused', 'org-b', 'paused');
-             INSERT INTO agent_tokens VALUES ('hub-token', 'active', NULL), ('hub-old', 'revoked', NULL),
-                 ('hub-past', 'active', '2020-01-01'), ('builder-2', 'active', NULL);",
+             INSERT INTO agent_tokens VALUES ('hub-token', 'active', NULL, 'default', NULL),
+                 ('hub-old', 'revoked', NULL, 'default', NULL), ('hub-past', 'active', '2020-01-01', 'default', NULL),
+                 ('builder-2', 'active', NULL, 'default', NULL), ('hub-renamed', 'active', NULL, 'default', 'agt_1'),
+                 ('hub-owner', 'active', NULL, 'default', NULL);",
         )
         .unwrap();
-        let got: Vec<_> = stored_reserved_labels(&conn, "2026-01-01").unwrap().into_iter().collect();
-        assert_eq!(got, ["hub-live", "hub-paused", "hub-token"]);
+        let got = |person: &dyn Fn(&str) -> bool| -> Vec<_> {
+            stored_reserved_labels(&conn, "2026-01-01", person).unwrap().into_iter().collect()
+        };
+        assert_eq!(got(&person), ["hub-live", "hub-paused", "hub-token"]);
+        // Only the default organization has hub owners, and an agent row
+        // under a person's name is still an agent's.
+        conn.execute("UPDATE agent_tokens SET org_id = 'org-b' WHERE agent_label = 'hub-owner'", []).unwrap();
+        assert_eq!(got(&person), ["hub-live", "hub-owner", "hub-paused", "hub-token"]);
+        assert_eq!(got(&|_| true), ["hub-live", "hub-owner", "hub-paused"]);
     }
 
     /// A store with `agents` and the ledger, for the forget-and-reuse and

@@ -152,9 +152,11 @@ token, rename or `message_send` under one is refused `reserved_sender` and write
 nothing. Hub configuration that names such a label makes no exception. One
 function decides (`ua_store::identity::is_reserved_agent_label`), so a hub sender
 added later is covered by the prefix. An agent that already held such a name, by
-an agent row or an active, unexpired managed token, keeps working; `ua doctor`
-lists it under `reserved_labels` so it can be renamed or retired. The rule is for
-agents: a person's name may still start with `hub-`.
+an agent row or an active, unexpired managed token bound to no agent yet, keeps
+working; `ua doctor` lists it under `reserved_labels` so it can be renamed or
+retired. Renaming it closes the name at once, although the agent's token stays
+active: that token speaks as the new label. The rule is for agents: a person's
+name may still start with `hub-`.
 
 **What is org-local.** Every tenant-scoped name is unique within
 `(org_id, resource type)`. That covers an agent label, a node name, a workspace

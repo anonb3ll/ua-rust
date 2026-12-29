@@ -2327,11 +2327,34 @@ async fn an_agent_already_holding_a_hub_sender_name_keeps_working_until_renamed(
     // It is this organization's holding only.
     let e = refusal(h.call(&agent("hub-old", ORG_B), "agent_heartbeat", json!({})).await);
     assert!(e.contains("reserved_sender"), "{e}");
+    // The rename closes the name although the agent keeps an active token that
+    // recorded it: that token now speaks as `old-agent`.
+    h.sql(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, agent_id) \
+             VALUES ('default', 'hub-old', 'hub-old-hash', 't0', 'agt_hub_old');",
+    )
+    .unwrap();
     h.manage(&operator(), "agent_rename", json!({ "agent": "hub-old", "new_label": "old-agent" }))
         .await
         .unwrap();
-    let e = refusal(h.call(&agent("hub-old", DEFAULT_ORG), "agent_heartbeat", json!({})).await);
-    assert!(e.contains("reserved_sender"), "{e}");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM agent_tokens WHERE agent_label = 'hub-old' AND status = 'active'"),
+        1
+    );
+    let before = h.snapshot();
+    for (who, tool, args) in [
+        (agent("hub-old", DEFAULT_ORG), "agent_heartbeat", json!({})),
+        (operator(), "agent_token_issue", json!({ "agent_label": "hub-old", "value": "w".repeat(40) })),
+        (
+            agent("hub-old", DEFAULT_ORG),
+            "message_send",
+            json!({ "act": "inform", "to_agent": A_LEAD, "body": "x" }),
+        ),
+    ] {
+        let e = refusal(h.call(&who, tool, args).await);
+        assert!(e.contains("reserved_sender"), "{tool}: {e}");
+    }
+    assert_eq!(h.snapshot(), before, "nothing written");
 }
 
 #[tokio::test]
