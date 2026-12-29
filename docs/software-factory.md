@@ -27,6 +27,9 @@ parts of that target.
 
 ## First end-to-end acceptance scenario
 
+Follow the [drill runbook](software-factory-drill.md) to check the fixtures,
+collect evidence and record which claims an independent reader can verify.
+
 Use a disposable hub and repository with two organizations, two different
 harnesses, and a human authorized to approve a restricted action. Record the
 hub revision, harness versions, fixture inputs, and enabled features. Use
