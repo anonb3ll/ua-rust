@@ -155,10 +155,15 @@ cargo run --release -p ua-server --example bench_mixed -- summary result.json
 
 On GitHub Actions, run the `bench-mixed` workflow by hand (Actions, then
 bench-mixed, then Run workflow) on the candidate branch. Inputs: `tiers`
-(default `10000,100000`, one job each), `clients` (default `1,8,32`),
-`duration` (default 60), `warmup` (default 10), and an optional
-`baseline_ref`. The JSON results and markdown summaries are uploaded as the
-`bench-mixed-<tier>` artifact, and the summaries go to the job summary.
+(default `10000,100000`, one job each — total `--tasks`/`--notes` in legacy
+mode, or `--tasks-per-org`/`--notes-per-org` when `orgs` is set), `clients`
+(default `1,8,32`, used in unpaced mode), `duration` (default `60`, max
+`3600`), `warmup` (default `10`, max `1800`), optional `baseline_ref`, and
+optional multi-organization / paced / noisy-neighbor inputs `orgs` (e.g.
+`1,5,10,15,20,30`, max `50`), `rate_per_org` (e.g. `120`), `burst_orgs`,
+`burst_clients` (`1`–`64`), and `seed`. The JSON results and markdown summaries
+are uploaded as the `bench-mixed-<tier>` artifact, and the summaries go to the
+job summary.
 
 ## Comparing a baseline and a candidate
 

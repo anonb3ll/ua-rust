@@ -9,7 +9,34 @@ export interface CallerProvenance {
   harness?: string | null;
 }
 
+/** What a pending call would change now. Read when the page loads; the approval does not bind it. */
+export interface ApprovalEffect {
+  kind?: string;
+  task_id?: number;
+  found?: boolean;
+  title?: string;
+  status?: string;
+  subtasks?: number;
+  error?: string;
+}
+
+/** What the agent that asked says it is doing: its own words. */
+export interface ApprovalRequester {
+  agent?: string | null;
+  live_sessions?: number;
+  sessions?: {
+    session_id: string;
+    task_id?: number | null;
+    task_title?: string | null;
+    doing?: string | null;
+    doing_at?: string | null;
+  }[];
+  error?: string;
+}
+
 export interface ApprovalDisplay {
+  effect?: ApprovalEffect | null;
+  requester?: ApprovalRequester | null;
   diff?: string | null;
   lines_added?: number | null;
   lines_removed?: number | null;

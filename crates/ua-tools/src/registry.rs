@@ -530,6 +530,8 @@ pub async fn page_view<F: Future>(hub: &Hub, caller: &Caller, name: &str, f: F) 
         clock.elapsed(),
         outcome.unwrap_or_else(|| "ok".into()),
         false,
+        None,
+        None,
     );
     insert_row(hub, row).await;
     out
@@ -1303,6 +1305,7 @@ impl Registry {
             resolved_profile,
             args,
             policy_gated,
+            policy_rule,
             mut reservation,
             route,
             route_policy_gated,
@@ -1414,11 +1417,13 @@ impl Registry {
             let via = (gate_tool != name).then(|| name.to_string());
             let reusable_allowed = bind.reusable_eligible();
             let session_anchor = reusable_allowed.then(approvals::current_verified_session_anchor).flatten();
-            let (h, c, n, a) = (hub.clone(), caller.clone(), gate_tool.clone(), gate_args);
-            let outcome = match hub
+            let admission_digest = reservation.policy_snapshot().map(|s| s.digest.clone());
+            let (h, c, n, a, p_rule) =
+                (hub.clone(), caller.clone(), gate_tool.clone(), gate_args, policy_rule.clone());
+            let (outcome, policy_changed) = match hub
                 .db()
                 .write_async(move |tx| {
-                    approvals::gate_via_with_options(
+                    approvals::gate_via_with_policy_detail(
                         tx,
                         h.cfg(),
                         &c,
@@ -1427,6 +1432,8 @@ impl Registry {
                         via.as_deref(),
                         reusable_allowed,
                         session_anchor.as_deref(),
+                        p_rule.as_deref(),
+                        admission_digest.as_deref(),
                     )
                 })
                 .await
@@ -1437,6 +1444,16 @@ impl Registry {
                     return Err(e);
                 }
             };
+            if let Some(pc) = policy_changed {
+                span.record("ua.approval.outcome", "policy_changed");
+                span.record("ua.approval.id", pc.approval_id);
+                release_reservation(&mut reservation).await;
+                crate::approvals::notify_pending(hub, caller.org_id.as_str(), &gate_tool, pc.approval_id)
+                    .await;
+                let err = pc.into_error();
+                record_decision_routed(hub, &caller, name, routed.as_deref(), &err, "").await;
+                return Err(err);
+            }
             match outcome {
                 GateOutcome::Pass { approval_id } => {
                     span.record("ua.approval.outcome", "pass");
@@ -1909,6 +1926,7 @@ impl Registry {
 
         let mut policy_gated = false;
         let mut route_policy_gated = false;
+        let mut matched_policy_rule: Option<String> = None;
         let mut reservation = ReservationGuard::new(hub.clone(), caller.org_id.clone(), None);
         if let Some(p) = loaded_policy {
             // Evaluate and reserve the `tool_calls` row in one write
@@ -1919,6 +1937,8 @@ impl Registry {
             let (c, n, a) = (caller.clone(), name.to_string(), args.clone());
             let key = route.as_ref().and_then(|r| r.gate_name().map(|k| (k, r.args.clone())));
             let rec = routed.map(str::to_string);
+            let policy_doc_sha = p.document_sha256.clone();
+            let cfg_owned = hub.cfg().clone();
             let eval = move |conn: &rusqlite::Connection| {
                 let (door, door_rule) = policy::evaluate_matched(conn, &p, &c, &n, &a, false)?;
                 let (own, own_rule) = match &key {
@@ -1934,6 +1954,7 @@ impl Registry {
                 };
                 Ok::<_, policy::Refusal>((door, own, rule))
             };
+            let capture_exempt = crate::policy_binding::is_require_captured_admission_exempt(name, &args);
             let verdict = if reserve {
                 // Construct `ReservationGuard` inside the blocking closure
                 // immediately after `db.write` commits so that if the
@@ -1947,15 +1968,31 @@ impl Registry {
                 tokio::task::spawn_blocking(move || {
                     #[cfg(test)]
                     notify_reserving_write_entered(&n);
-                    let res = hub_owned.db().write(move |tx| match eval(tx) {
-                        Ok(v) => {
-                            let id = reserve_call(tx, &c, &n, rec.as_deref())?;
-                            Ok(Ok((v, id)))
+                    let res = hub_owned.db().write(move |tx| {
+                        let snap =
+                            crate::policy_binding::resolve_for_loaded(tx, &cfg_owned, Some(&policy_doc_sha))?;
+                        crate::policy_binding::observe_in_tx(tx, &snap)?;
+                        if !capture_exempt
+                            && let Err(err) =
+                                crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
+                        {
+                            return Ok(Err((policy::Refusal { error: err, rule: String::new() }, None)));
                         }
-                        Err(r) => Ok(Err(r)),
+                        match eval(tx) {
+                            Ok(v) => {
+                                let id =
+                                    reserve_call(tx, &c, &n, rec.as_deref(), Some(&snap), v.2.as_deref())?;
+                                Ok(Ok((v, snap, id)))
+                            }
+                            Err(r) => Ok(Err((r, None))),
+                        }
                     });
                     res.map(|inner| {
-                        inner.map(|(v, id)| (v, ReservationGuard::new(hub_owned, org_owned, Some(id))))
+                        inner.map(|(v, snap, id)| {
+                            let mut guard = ReservationGuard::new(hub_owned, org_owned, Some(id));
+                            guard.set_policy(Some(snap), v.2.clone());
+                            (v, guard)
+                        })
                     })
                 })
                 .await
@@ -1966,33 +2003,82 @@ impl Registry {
                 let org_empty = caller.org_id.clone();
                 hub.db()
                     .read_async(move |c2| {
-                        Ok(eval(c2).map(|v| (v, ReservationGuard::new(hub_empty, org_empty, None))))
+                        let snap =
+                            crate::policy_binding::resolve_for_loaded(c2, &cfg_owned, Some(&policy_doc_sha))?;
+                        if !capture_exempt
+                            && let Err(err) =
+                                crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
+                        {
+                            return Ok(Err((
+                                policy::Refusal { error: err, rule: String::new() },
+                                Some(Box::new(snap)),
+                            )));
+                        }
+                        Ok(match eval(c2) {
+                            Ok(v) => {
+                                let mut guard = ReservationGuard::new(hub_empty, org_empty, None);
+                                guard.set_policy(Some(snap), v.2.clone());
+                                Ok((v, guard))
+                            }
+                            Err(r) => Err((r, Some(Box::new(snap)))),
+                        })
                     })
                     .await
             }
             .unwrap_or_else(|e| {
-                Err(policy::Refusal {
-                    error: UaError::denied("policy_unavailable", format!("policy gate failed closed: {e}")),
-                    rule: String::new(),
-                })
+                Err((
+                    policy::Refusal {
+                        error: UaError::denied(
+                            "policy_unavailable",
+                            format!("policy gate failed closed: {e}"),
+                        ),
+                        rule: String::new(),
+                    },
+                    None,
+                ))
             });
             match verdict {
                 Ok(((door, own, rule), guard)) => {
-                    if let (Some(span), Some(rule)) = (span, rule) {
-                        span.record("ua.policy.rule", rule.as_str());
+                    if let (Some(span), Some(rule_name)) = (span, rule.as_deref()) {
+                        span.record("ua.policy.rule", rule_name);
                     }
+                    matched_policy_rule = rule;
                     reservation = guard;
                     policy_gated = matches!(door, Verdict::RequireApproval(_));
                     route_policy_gated = matches!(own, Verdict::RequireApproval(_));
                 }
-                Err(refusal) => {
+                Err((refusal, refused_snap)) => {
                     if let Some(span) = span.filter(|_| !refusal.rule.is_empty()) {
                         span.record("ua.policy.rule", refusal.rule.as_str());
                     }
-                    record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule).await;
+                    record_decision_routed_with_policy(
+                        hub,
+                        &caller,
+                        name,
+                        routed,
+                        &refusal.error,
+                        &refusal.rule,
+                        refused_snap.as_deref(),
+                    )
+                    .await;
                     return Err(refusal.error);
                 }
             }
+        } else {
+            let builtin_snap = crate::policy_binding::PolicySnapshot {
+                digest: crate::policy_binding::builtin_default_sha256(),
+                revision: None,
+                mode: crate::policy_binding::PolicyBindingMode::UnregisteredBuiltin,
+                latest_captured_revision: None,
+            };
+            if !crate::policy_binding::is_require_captured_admission_exempt(name, &args)
+                && let Err(err) =
+                    crate::policy_binding::require_captured_if_configured(hub.cfg(), &builtin_snap)
+            {
+                record_decision_routed(hub, &caller, name, routed, &err, "").await;
+                return Err(err);
+            }
+            reservation.set_policy(Some(builtin_snap), None);
         }
 
         // The prod-action identity check, for the tool called and for an
@@ -2016,6 +2102,7 @@ impl Registry {
             resolved_profile: eff_resolved,
             args,
             policy_gated,
+            policy_rule: matched_policy_rule,
             reservation,
             route,
             route_policy_gated,
@@ -2171,6 +2258,8 @@ struct Admitted {
     args: Value,
     /// A policy `require_approval` rule matched.
     policy_gated: bool,
+    /// Matched policy rule name, if any.
+    policy_rule: Option<String>,
     /// The reserved `tool_calls` row, when a policy was evaluated. Dropped on
     /// cancel so an in-flight `'running'` row is not stranded.
     reservation: ReservationGuard,
@@ -2218,9 +2307,12 @@ struct Row {
     duration_ms: i64,
     outcome: String,
     page: bool,
+    policy_snapshot: Option<crate::policy_binding::PolicySnapshot>,
+    policy_rule: Option<String>,
 }
 
 impl Row {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         caller: &Caller,
         tool: Recorded<'_>,
@@ -2228,6 +2320,8 @@ impl Row {
         elapsed: std::time::Duration,
         outcome: String,
         page: bool,
+        policy_snapshot: Option<crate::policy_binding::PolicySnapshot>,
+        policy_rule: Option<String>,
     ) -> Self {
         Self {
             org_id: caller.org_id.clone(),
@@ -2241,6 +2335,8 @@ impl Row {
             duration_ms: elapsed.as_millis() as i64,
             outcome,
             page,
+            policy_snapshot,
+            policy_rule,
         }
     }
 }
@@ -2249,9 +2345,17 @@ async fn insert_row(hub: &Hub, row: Row) {
     let res = hub
         .db()
         .write_async(move |tx| {
+            if let Some(ref snap) = row.policy_snapshot {
+                crate::policy_binding::observe_in_tx(tx, snap)?;
+            }
+            let (p_dig, p_rev, p_mode) = match row.policy_snapshot {
+                Some(ref s) => (Some(s.digest.as_str()), s.revision, Some(s.mode.as_str())),
+                None => (None, None, None),
+            };
             tx.execute(
                 "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, \
-                 page, action_tool, caller_user_id) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11)",
+                 page, action_tool, caller_user_id, policy_digest, policy_revision, policy_binding_mode, policy_rule) \
+                 VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11, ?12, ?13, ?14, ?15)",
                 rusqlite::params![
                     row.tool,
                     row.caller,
@@ -2263,7 +2367,11 @@ async fn insert_row(hub: &Hub, row: Row) {
                     row.page,
                     row.action_tool,
                     row.org_id,
-                    row.caller_user_id
+                    row.caller_user_id,
+                    p_dig,
+                    p_rev,
+                    p_mode,
+                    row.policy_rule,
                 ],
             )?;
             Ok(())
@@ -2309,7 +2417,16 @@ async fn record_call_outcome(
     reservation: &mut ReservationGuard,
     page: bool,
 ) {
-    let row = Row::new(caller, tool, started_at, elapsed, outcome.to_string(), page);
+    let row = Row::new(
+        caller,
+        tool,
+        started_at,
+        elapsed,
+        outcome.to_string(),
+        page,
+        reservation.policy_snapshot().cloned(),
+        reservation.policy_rule().map(str::to_string),
+    );
     let Some(id) = reservation.id() else { return insert_row(hub, row).await };
     let res = hub
         .db()
@@ -2374,6 +2491,18 @@ pub(crate) async fn record_decision_routed(
     err: &UaError,
     rule: &str,
 ) {
+    record_decision_routed_with_policy(hub, caller, tool, action_tool, err, rule, None).await;
+}
+
+async fn record_decision_routed_with_policy(
+    hub: &Hub,
+    caller: &Caller,
+    tool: &str,
+    action_tool: Option<&str>,
+    err: &UaError,
+    rule: &str,
+    policy_snap: Option<&crate::policy_binding::PolicySnapshot>,
+) {
     let reason_code = match err {
         UaError::Denied { reason_code, .. } => reason_code.clone(),
         other => other.code().to_string(),
@@ -2396,9 +2525,13 @@ pub(crate) async fn record_decision_routed(
     // the default organization's (a non-default org's refusals must stay
     // readable by that org and hidden from `default`).
     let org_id = caller.org_id.clone();
+    let policy_snap = policy_snap.cloned();
     let res = hub
         .db()
         .write_async(move |tx| {
+            if let Some(ref snap) = policy_snap {
+                crate::policy_binding::observe_in_tx(tx, snap)?;
+            }
             ledger::append(tx, EventInput::new(&org_id, "agent.gateway.decision", payload).by(originator))?;
             Ok(())
         })
@@ -2522,10 +2655,17 @@ fn reserve_call(
     caller: &Caller,
     tool: &str,
     action_tool: Option<&str>,
+    policy_snapshot: Option<&crate::policy_binding::PolicySnapshot>,
+    policy_rule: Option<&str>,
 ) -> rusqlite::Result<i64> {
+    let (p_dig, p_rev, p_mode) = match policy_snapshot {
+        Some(s) => (Some(s.digest.as_str()), s.revision, Some(s.mode.as_str())),
+        None => (None, None, None),
+    };
     tx.execute(
         "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, \
-         action_tool, caller_user_id) VALUES (?7, ?1, ?2, ?3, ?4, ?5, 0, 'running', ?6, ?8)",
+         action_tool, caller_user_id, policy_digest, policy_revision, policy_binding_mode, policy_rule) \
+         VALUES (?7, ?1, ?2, ?3, ?4, ?5, 0, 'running', ?6, ?8, ?9, ?10, ?11, ?12)",
         rusqlite::params![
             tool,
             caller.label,
@@ -2534,7 +2674,11 @@ fn reserve_call(
             ua_core::time::now(),
             action_tool,
             caller.org_id,
-            ua_org::authz::person_user_id(caller)
+            ua_org::authz::person_user_id(caller),
+            p_dig,
+            p_rev,
+            p_mode,
+            policy_rule,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -2576,11 +2720,26 @@ struct ReservationGuard {
     org_id: String,
     id: Option<i64>,
     work_started: bool,
+    policy_snapshot: Option<crate::policy_binding::PolicySnapshot>,
+    policy_rule: Option<String>,
 }
 
 impl ReservationGuard {
     fn new(hub: Hub, org_id: String, id: Option<i64>) -> Self {
-        Self { hub, org_id, id, work_started: false }
+        Self { hub, org_id, id, work_started: false, policy_snapshot: None, policy_rule: None }
+    }
+
+    fn set_policy(&mut self, snapshot: Option<crate::policy_binding::PolicySnapshot>, rule: Option<String>) {
+        self.policy_snapshot = snapshot;
+        self.policy_rule = rule;
+    }
+
+    fn policy_snapshot(&self) -> Option<&crate::policy_binding::PolicySnapshot> {
+        self.policy_snapshot.as_ref()
+    }
+
+    fn policy_rule(&self) -> Option<&str> {
+        self.policy_rule.as_deref()
     }
 
     fn id(&self) -> Option<i64> {
@@ -2697,7 +2856,10 @@ mod tests {
     fn reservation_guard_cleans_up_synchronously_outside_tokio() {
         let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
         let caller = ua_core::Caller::local("builder-1", ua_core::identity::Transport::Stdio);
-        let id = hub.db().write(|tx| Ok(super::reserve_call(tx, &caller, "task_list", None)?)).unwrap();
+        let id = hub
+            .db()
+            .write(|tx| Ok(super::reserve_call(tx, &caller, "task_list", None, None, None)?))
+            .unwrap();
         let count_running = || -> i64 {
             hub.db()
                 .read(|c| {
@@ -2771,7 +2933,10 @@ mod tests {
     fn dropped_guard_after_work_started_marks_internal_instead_of_deleting() {
         let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
         let caller = ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http);
-        let id = hub.db().write(|tx| Ok(super::reserve_call(tx, &caller, "task_list", None)?)).unwrap();
+        let id = hub
+            .db()
+            .write(|tx| Ok(super::reserve_call(tx, &caller, "task_list", None, None, None)?))
+            .unwrap();
         {
             let mut guard = super::ReservationGuard::new(hub.clone(), caller.org_id.clone(), Some(id));
             guard.transfer_to_work();

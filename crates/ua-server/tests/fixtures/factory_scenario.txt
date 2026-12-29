@@ -64,9 +64,9 @@
 5 verify.trace-artifact-to-assignment pass
 5 verify.trace-artifact-to-handoff pass
 5 verify.trace-artifact-to-approval pass
-5 verify.trace-artifact-to-policy not-built
+5 verify.trace-artifact-to-policy pass
 5 verify.policy-reference-recorded pass
-5 verify.trace-artifact-to-run-attempt not-built
+5 verify.trace-artifact-to-run-attempt pass
 5 verify.trace-artifact-to-checks-at-revision pass
 5 verify.record-fingerprint-recomputed-offline pass
 5 verify.integrity-an-editor-cannot-recompute pass

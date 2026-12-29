@@ -5520,6 +5520,15 @@ fn verification_is_linear_on_large_unsigned_bundles() {
             approval_id: None,
             release_status: "unreleased".into(),
             recorded_at: "2026-11-20T00:00:00Z".into(),
+            recorded_policy_revision: None,
+            recorded_policy_document_sha256: None,
+            recorded_policy_binding_mode: None,
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
+            recorded_run_id: None,
+            recorded_attempt: None,
+            recorded_fence: None,
+            recorded_binding_origin: None,
         });
     }
     let dir = tempdir().unwrap();
@@ -6298,6 +6307,15 @@ fn shared_identity_artifact_bindings_are_constant_time() {
             approval_id: None,
             release_status: "unreleased".into(),
             recorded_at: "2026-11-20T00:00:00Z".into(),
+            recorded_policy_revision: None,
+            recorded_policy_document_sha256: None,
+            recorded_policy_binding_mode: None,
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
+            recorded_run_id: None,
+            recorded_attempt: None,
+            recorded_fence: None,
+            recorded_binding_origin: None,
         })
         .collect();
     let dir = tempdir().unwrap();
@@ -10321,7 +10339,7 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
 /// it belongs before the marker with a parity row.
 const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("count_mismatch", 2),
-    ("invalid_artifacts_index", 1),
+    ("invalid_artifacts_index", 2),
     ("invalid_computation_definitions", 2),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
@@ -10329,6 +10347,8 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("invalid_withheld", 1),
     ("manifest_window_mismatch", 1),
     ("policy_revision_unbound", 1),
+    ("var policy_trace_reason", 1),
+    ("var attempt_trace_reason", 1),
     ("withheld_count_mismatch", 1),
 ];
 
@@ -14974,6 +14994,212 @@ fn default_only_sdk_originators_excludes_foreign_tokens_sessions_and_principal_n
     let sdk_kinds: Vec<&str> =
         rows.iter().filter(|r| r.kind.starts_with("sdk.")).map(|r| r.kind.as_str()).collect();
     assert_eq!(sdk_kinds, vec!["sdk.def_unique_row"], "only default-only sdk row should emit: {rows:?}");
+}
+
+/// `#3431` Part A: with org-local agent labels (`#2790`), two organizations may
+/// hold the same label (or ASCII case variant). In a `default` org bundle,
+/// `default`-partition `sdk.*` rows from any colliding originator must
+/// deterministically fail closed (kept as bare `unlisted_payload` stubs in
+/// `ledger/events.jsonl`, omitted from `evidence/rows.jsonl`), while
+/// non-colliding `default` originators, non-default `org` bundles, and `hub`
+/// bundles still emit their `client_asserted` metadata rows with their own
+/// `org_id`.
+#[test]
+fn colliding_sdk_originator_across_orgs_fails_closed_in_default_bundle_only() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_dir, db) = open_test_db();
+    db.write(|tx| {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at)
+             VALUES ('org-b', 'org-b', 'Org B', '2026-11-20T00:00:00Z');
+             CREATE TABLE IF NOT EXISTS agents (org_id TEXT NOT NULL, label TEXT NOT NULL);
+             INSERT INTO agents (org_id, label) VALUES
+                 ('default', 'builder-1'),
+                 ('org-b',   'builder-1'),
+                 ('default', 'reviewer-1'),
+                 ('org-b',   'Reviewer-1'),
+                 ('default', 'default-only-builder');",
+        )?;
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-25T00:00:00Z", None)?;
+        // Default-partition sdk.* rows: exact collision, ASCII case collision, and unique default-only.
+        append_legacy_actor_row(tx, "default", "sdk.def_colliding_exact", &json!({ "k": 1 }), "builder-1");
+        append_legacy_actor_row(tx, "default", "sdk.def_colliding_case", &json!({ "k": 2 }), "reviewer-1");
+        append_legacy_actor_row(tx, "default", "sdk.def_unique", &json!({ "k": 3 }), "default-only-builder");
+        // Non-default org-b partition sdk.* rows with the colliding labels.
+        append_legacy_actor_row(tx, "org-b", "sdk.orgb_colliding_exact", &json!({ "k": 4 }), "builder-1");
+        append_legacy_actor_row(tx, "org-b", "sdk.orgb_colliding_case", &json!({ "k": 5 }), "Reviewer-1");
+        Ok(())
+    })
+    .unwrap();
+
+    let (cp_default, cp_orgb, cp_hub) = db
+        .write(|tx| {
+            let (head_seq, head_hash): (i64, String) = tx.query_row(
+                "SELECT seq, entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let org_chain = |org: &str| -> ua_core::UaResult<(String, i64)> {
+                let mut chain = String::new();
+                let mut count = 0i64;
+                let mut stmt = tx.prepare(
+                    "SELECT entry_hash FROM event_log WHERE org_id = ?1 AND entry_hash IS NOT NULL ORDER BY seq ASC",
+                )?;
+                for h in stmt.query_map([org], |r| r.get::<_, String>(0))? {
+                    chain = org_chain_fold(&chain, &h?);
+                    count += 1;
+                }
+                Ok((chain, count))
+            };
+            let (def_chain, def_count) = org_chain("default")?;
+            let (orgb_chain, orgb_count) = org_chain("org-b")?;
+
+            let mk_org_cp = |id: &str, org: &str, chain: String, count: i64| Checkpoint {
+                checkpoint_id: id.into(),
+                class: CheckpointClass::Org,
+                org_id: Some(org.into()),
+                window: Some(Window {
+                    start: "2026-01-01T00:00:00Z".into(),
+                    end: "2027-01-01T00:00:00Z".into(),
+                }),
+                seq: None,
+                hash: None,
+                global_from_hash: Some(GENESIS_HASH.into()),
+                global_head_hash: Some(head_hash.clone()),
+                org_row_count: Some(count),
+                org_chain_hash: Some(chain),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+
+            let cp_def = mk_org_cp("cp-default-3431", "default", def_chain, def_count);
+            let cp_b = mk_org_cp("cp-orgb-3431", "org-b", orgb_chain, orgb_count);
+            let cp_h = Checkpoint {
+                checkpoint_id: "cp-hub-3431".into(),
+                class: CheckpointClass::Hub,
+                org_id: None,
+                window: None,
+                seq: Some(head_seq),
+                hash: Some(head_hash.clone()),
+                global_from_hash: None,
+                global_head_hash: None,
+                org_row_count: None,
+                org_chain_hash: None,
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            for cp in [&cp_def, &cp_b, &cp_h] {
+                let digest = checkpoint_write(tx, cp, "2026-11-25T12:00:00Z")?;
+                checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &digest))?;
+                snapshot_checkpoint(tx, &cp.checkpoint_id, "2026-11-25T12:00:00Z")?;
+            }
+            Ok((cp_def.checkpoint_id, cp_b.checkpoint_id, cp_h.checkpoint_id))
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+
+    // 1. Default org bundle: colliding sdk.* originators fail closed (bare stubs, no EvidenceRow),
+    //    and repeated exports of the same frozen checkpoint are byte-identical.
+    let def_dir_1 = out.path().join("default_org_1");
+    let def_dir_2 = out.path().join("default_org_2");
+    export_signed(&db, &cp_default, &def_dir_1, &sk);
+    export_signed(&db, &cp_default, &def_dir_2, &sk);
+    assert!(verify_bundle_dir(&def_dir_1, &trust).unwrap().ok);
+    assert!(verify_bundle_dir(&def_dir_2, &trust).unwrap().ok);
+
+    let def_rows_raw_1 = std::fs::read_to_string(def_dir_1.join("evidence/rows.jsonl")).unwrap();
+    let def_rows_raw_2 = std::fs::read_to_string(def_dir_2.join("evidence/rows.jsonl")).unwrap();
+    assert_eq!(def_rows_raw_1, def_rows_raw_2, "default bundle rows.jsonl must be deterministic");
+    assert_eq!(
+        std::fs::read_to_string(def_dir_1.join("ledger/events.jsonl")).unwrap(),
+        std::fs::read_to_string(def_dir_2.join("ledger/events.jsonl")).unwrap(),
+        "default bundle ledger/events.jsonl must be deterministic"
+    );
+
+    let def_rows: Vec<EvidenceRow> = def_rows_raw_1
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let def_sdk_kinds: Vec<&str> =
+        def_rows.iter().filter(|r| r.kind.starts_with("sdk.")).map(|r| r.kind.as_str()).collect();
+    assert_eq!(
+        def_sdk_kinds,
+        vec!["sdk.def_unique"],
+        "colliding default sdk.* originators must fail closed in default org bundle: {def_rows:?}"
+    );
+    let def_unique_row = def_rows.iter().find(|r| r.kind == "sdk.def_unique").expect("sdk.def_unique row");
+    assert!(def_unique_row.labels.contains(&"author:default-only-builder".to_string()));
+    assert!(def_unique_row.labels.contains(&"client_asserted".to_string()));
+    assert!(def_unique_row.labels.contains(&"untrusted".to_string()));
+    let def_ledger: Vec<BundleLedgerEvent> = std::fs::read_to_string(def_dir_1.join("ledger/events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let def_unlisted: Vec<&BundleLedgerEvent> = def_ledger
+        .iter()
+        .filter(|e| e.redacted && e.redacted_class.as_deref() == Some(CLASS_UNLISTED_PAYLOAD))
+        .collect();
+    assert_eq!(
+        def_unlisted.len(),
+        3,
+        "all 3 default-partition sdk.* rows must stay as unlisted_payload stubs: {def_unlisted:?}"
+    );
+
+    // 2. Non-default org-b bundle: unaffected by label collisions with default.
+    let orgb_dir = out.path().join("orgb_org");
+    export_signed(&db, &cp_orgb, &orgb_dir, &sk);
+    assert!(verify_bundle_dir(&orgb_dir, &trust).unwrap().ok);
+    let orgb_rows: Vec<EvidenceRow> = std::fs::read_to_string(orgb_dir.join("evidence/rows.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let orgb_sdk: Vec<(&str, &str)> = orgb_rows
+        .iter()
+        .filter(|r| r.kind.starts_with("sdk."))
+        .map(|r| (r.org_id.as_str(), r.kind.as_str()))
+        .collect();
+    assert_eq!(
+        orgb_sdk,
+        vec![("org-b", "sdk.orgb_colliding_exact"), ("org-b", "sdk.orgb_colliding_case")],
+        "org-b org bundle must still emit its colliding-label sdk.* metadata rows: {orgb_rows:?}"
+    );
+    assert!(orgb_rows.iter().any(|r| r.labels.contains(&"author:builder-1".to_string())));
+    assert!(orgb_rows.iter().any(|r| r.labels.contains(&"author:Reviewer-1".to_string())));
+
+    // 3. Hub bundle: emits all 5 sdk.* metadata rows with distinct org_id attribution.
+    let hub_dir = out.path().join("hub");
+    export_signed(&db, &cp_hub, &hub_dir, &sk);
+    assert!(verify_bundle_dir(&hub_dir, &trust).unwrap().ok);
+    let hub_rows: Vec<EvidenceRow> = std::fs::read_to_string(hub_dir.join("evidence/rows.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let hub_sdk: Vec<(&str, &str)> = hub_rows
+        .iter()
+        .filter(|r| r.kind.starts_with("sdk."))
+        .map(|r| (r.org_id.as_str(), r.kind.as_str()))
+        .collect();
+    assert_eq!(
+        hub_sdk,
+        vec![
+            ("default", "sdk.def_colliding_exact"),
+            ("default", "sdk.def_colliding_case"),
+            ("default", "sdk.def_unique"),
+            ("org-b", "sdk.orgb_colliding_exact"),
+            ("org-b", "sdk.orgb_colliding_case"),
+        ],
+        "hub bundle must emit all sdk.* metadata rows with distinct org_id: {hub_rows:?}"
+    );
 }
 
 /// `#3174` regression: ephemeral org exports must allow a `window_to` preceding

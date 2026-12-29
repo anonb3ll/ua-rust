@@ -286,6 +286,55 @@ it("offers no Approve button on inbox cards (arguments stripped), links Review t
   expect(denyReq.body).toEqual({ id: 2, decision: "deny", reason: "too broad" });
 });
 
+it("shows what a delete would change and what the requester says it is doing", async () => {
+  const session = { session_id: "s1", task_id: 7, task_title: "Tidy the queue", doing: "Removing finished epics" };
+  const display = {
+    effect: { kind: "task_delete", task_id: 12, found: true, title: "Old epic", status: "open", subtasks: 2 },
+    requester: { agent: "builder-1", live_sessions: 1, sessions: [session] },
+  };
+  const show = (over: Partial<ApprovalListRow>[]) => {
+    const pending = over.map((o, i) => pendingRow(i + 1, { tool: "task_delete", ...o }));
+    listResp = [200, { ...(listResp[1] as ApprovalsListResponse), pending }];
+  };
+  show([
+    { display },
+    {
+      display: {
+        effect: { kind: "task_delete", task_id: 9, found: false },
+        requester: { live_sessions: 4, sessions: [session, { session_id: "s2" }] },
+      },
+    },
+    { display: { effect: { error: "could not be read" }, requester: { live_sessions: 0, sessions: [] } } },
+  ]);
+  renderRoute("/approvals");
+  await screen.findByRole("heading", { name: "Pending approvals (3)" });
+  const card = (n: number) => document.getElementById(`approval-${n}`)!;
+  expect(card(1).textContent).toContain("Would delete task #12 Old epic (open) and its 2 subtasks.");
+  expect(card(1).textContent).toContain("its own words, not checked");
+  // Another agent's words are kept apart from the page's own text.
+  expect(screen.getAllByText("Removing finished epics")[0]?.tagName).toBe("BDI");
+  expect(card(2).textContent).toContain("Would delete task #9: not found.");
+  expect(card(2).textContent).toContain("It has 4 live sessions; which one asked is not recorded");
+  expect(card(2).textContent).toContain("not said");
+  expect(card(2).textContent).toContain("Showing the 2 seen last.");
+  expect(card(3).textContent).toContain("What this would change could not be read.");
+  expect(card(3).textContent).toContain("no live session");
+  // The list still offers no Approve button.
+  expect(screen.queryByRole("button", { name: /Approve/i })).toBeNull();
+});
+
+it("shows the same detail on the approval's own page", async () => {
+  const [, row] = detailResp("42") as [number, ApprovalDetailResponse];
+  row.tool = "task_delete";
+  row.display = {
+    effect: { kind: "task_delete", task_id: 12, found: true, title: "Old epic", status: "done", subtasks: 0 },
+  };
+  detailResp = () => [200, row];
+  renderRoute("/approvals/42");
+  await screen.findByRole("heading", { name: /#42/ });
+  expect(document.body.textContent).toContain("Would delete task #12 Old epic (done), which has no subtasks.");
+});
+
 it("shows a '+' suffix on the pending heading when the list hits the 100-row cap", async () => {
   const capped = Array.from({ length: 100 }, (_, i) => pendingRow(i + 1));
   listResp = [

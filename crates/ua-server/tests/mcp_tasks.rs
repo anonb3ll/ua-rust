@@ -514,8 +514,11 @@ async fn active_task_cap_enforces_16_per_owner_with_resource_exhausted() {
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
-    });
+    })
+    .unwrap();
     let now = "2026-12-27T10:00:00+00:00";
     let exp = mcp_tasks::add_ms_to_ts(now, DEFAULT_TTL_MS);
 
@@ -740,8 +743,11 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
-    });
+    })
+    .unwrap();
 
     // 1. Seed tasks at T0 = 10:00:00Z with 60s TTL.
     let t0 = "2026-12-27T10:00:00+00:00";
@@ -1026,9 +1032,11 @@ async fn in_process_cancel_with_policy_reservation_stops_handler_and_records_too
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let owner = CallerOwner::from_identity(&id);
+    let owner = CallerOwner::from_identity(&id).unwrap();
     let caller = Caller {
         label: "builder-1".into(),
         kind: ActorKind::Agent,
@@ -1218,9 +1226,11 @@ async fn cancel_racing_before_dispatch_backing_id_stored_cancels_backing_run() {
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let owner = CallerOwner::from_identity(&id);
+    let owner = CallerOwner::from_identity(&id).unwrap();
     let caller = Caller {
         label: "builder-1".into(),
         kind: ActorKind::Agent,
@@ -1397,8 +1407,11 @@ async fn finished_dispatch_polled_after_ttl_returns_completed_and_expired_in_pro
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
-    });
+    })
+    .unwrap();
 
     // Part A: A `dispatch_run` that finished before being polled past TTL must
     // return `completed`, NOT a false TTL expiry `failed`.
@@ -1495,9 +1508,11 @@ async fn finished_dispatch_polled_after_ttl_returns_completed_and_expired_in_pro
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let owner = CallerOwner::from_identity(&id);
+    let owner = CallerOwner::from_identity(&id).unwrap();
     let caller = Caller {
         label: "builder-1".into(),
         kind: ActorKind::Agent,
@@ -1788,8 +1803,11 @@ steps:
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
-    });
+    })
+    .unwrap();
     let now = ua_core::time::now();
     let exp = mcp_tasks::add_ms_to_ts(&now, DEFAULT_DURABLE_TTL_MS);
     hub.db()
@@ -1861,8 +1879,11 @@ async fn capacity_exhausted_race_preserves_one_time_approval_pass() {
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
-    });
+    })
+    .unwrap();
     let now = ua_core::time::now();
     let exp = mcp_tasks::add_ms_to_ts(&now, DEFAULT_TTL_MS);
     hub.db()
@@ -2153,8 +2174,11 @@ async fn live_durable_dispatch_past_ttl_stays_working_across_get_reap_and_insert
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
-    });
+    })
+    .unwrap();
 
     // Clock is at 10:05:00Z, strictly past the task's `expires_at` (10:01:00Z).
     let mut cfg = tasks_config(dir.path(), &ws, true);
@@ -2266,11 +2290,13 @@ async fn overdue_workflow_lapsed_lease_ends_and_frees_slot_while_live_lease_stay
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let b1_owner = CallerOwner::from_identity(&b1_id).unwrap();
     let b2_id = AuthIdentity { label: "builder-2".into(), ..b1_id.clone() };
-    let b2_owner = CallerOwner::from_identity(&b2_id);
+    let b2_owner = CallerOwner::from_identity(&b2_id).unwrap();
 
     // Fill builder-1's full 16-task per-owner cap with backed workflow tasks
     // whose TTL elapsed (`11:00 < 11:30`), whose workflow lease lapsed
@@ -2424,9 +2450,11 @@ async fn workflow_approval_denied_revoked_pending_and_approved_unresumed_lifecyc
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let b1_owner = CallerOwner::from_identity(&b1_id).unwrap();
     let now_seed = "2026-12-27T10:00:00+00:00";
 
     let seed_paused = |tx: &mut ua_store::WriteTx<'_>,
@@ -2625,9 +2653,11 @@ async fn direct_workflow_resume_followed_by_tasks_update_never_fails_running_tas
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let b1_owner = CallerOwner::from_identity(&b1_id).unwrap();
     let now_seed = "2026-12-27T10:00:00+00:00";
 
     // Simulate a workflow paused on approval that the client resumed directly
@@ -2848,9 +2878,11 @@ async fn late_approval_after_ttl_resumes_and_completes_while_unresumed_expires_a
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let b1_owner = CallerOwner::from_identity(&b1_id).unwrap();
     hub_b
         .db()
         .write(|tx| {
@@ -2943,9 +2975,11 @@ async fn direct_resume_second_gate_denial_reaper_settlement_and_abandoned_expiry
         org_id: DEFAULT_ORG.into(),
         principal: None,
         hub_bearer: true,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: ua_server::uds::Transport::Tcp,
     };
-    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let b1_owner = CallerOwner::from_identity(&b1_id).unwrap();
     let now_seed = "2026-12-27T10:00:00+00:00";
 
     // 1. Approve A (consumed via direct resume), workflow hits second gate B which

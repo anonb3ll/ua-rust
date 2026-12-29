@@ -1251,10 +1251,11 @@ pub struct EvidenceBundleExportArgs {
     /// caller's organization.
     pub checkpoint_id: Option<String>,
     /// Optional bundle format (`"v3"` default; `"v4"` opt-in for RFC 8785 JCS
-    /// + offline DSSE/in-toto signing).
+    /// and offline DSSE/in-toto signing; `"v5"` opt-in for recorded policy and
+    /// run-attempt bindings).
     pub format: Option<String>,
     /// Optional RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
-    /// `ua.evidence.merkle.v1`). Requires `format: "v4"`; defaults to `false`.
+    /// `ua.evidence.merkle.v1`). Requires `format: "v4"` or `"v5"`; defaults to `false`.
     #[serde(default)]
     pub merkle: bool,
 }

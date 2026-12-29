@@ -153,11 +153,11 @@ pub struct ActivityArgs {
     /// Exact agent label (the ledger originator). A label is local to one
     /// organization, so a hub-wide reader pairs it with `org_id`.
     pub agent: Option<String>,
-    /// Only events of this organization, for a hub-wide reader; anyone else
-    /// reads their own organization's in any case. A session or lifecycle
-    /// event of an agent outside the default organization is still recorded
-    /// in the default one, as `system`, so it is not among that
-    /// organization's.
+    /// Only events of this organization, for a hub-wide reader; any other
+    /// reader may pass only its own organization id (another is refused with
+    /// `org_forbidden`). Pre-migration session and lifecycle rows written
+    /// before `#3431` remain under `default` as `system`; new rows are
+    /// recorded in their own organization.
     pub org_id: Option<String>,
     /// ISO-8601 lower bound, e.g. `2026-07-10` or `2026-07-10T12:00:00+00:00`.
     pub since: Option<String>,
@@ -168,6 +168,7 @@ pub struct ActivityArgs {
 }
 
 fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaResult<Value> {
+    let org_filter = reader.check_org_filter(a.org_id.as_deref())?;
     let mut sql =
         String::from("SELECT seq, originator, created_at, channel, payload, org_id FROM event_log WHERE 1=1");
     let mut args: Vec<String> = Vec::new();
@@ -175,9 +176,9 @@ fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaRe
         sql.push_str(" AND originator = ?");
         args.push(agent.to_string());
     }
-    if let Some(org) = a.org_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(org) = org_filter {
         sql.push_str(" AND org_id = ?");
-        args.push(org.to_string());
+        args.push(org);
     }
     if let Some(since) = a.since.as_deref() {
         sql.push_str(" AND created_at >= ?");
@@ -1232,6 +1233,9 @@ struct DbFacts {
     /// Downstream MCP server `read_profiles` audit against known assignable
     /// profiles. Hub-wide: default-organization readers only.
     mcp_servers: Option<Result<crate::families::mcp::ReadProfilesAudit, String>>,
+    /// Live policy drift against `config_revisions` (`kind = 'policy'`).
+    /// Hub-wide: default-organization readers only (`#3416`).
+    policy_drift: Option<Result<crate::policy_binding::PolicyDriftStatus, String>>,
 }
 
 /// Database facts for `system_doctor`. The memory counts and the fleet are
@@ -1328,6 +1332,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
             .then(|| ua_store::ledger_anchor::doctor_facts(c).map_err(|e| e.to_string())),
         mcp_servers: hub_reader
             .then(|| crate::families::mcp::audit_read_profiles(cfg, Some(c)).map_err(|e| e.to_string())),
+        policy_drift: hub_reader
+            .then(|| crate::policy_binding::inspect_policy_drift(Some(c), cfg).map_err(|e| e.to_string())),
     })
 }
 
@@ -2476,10 +2482,29 @@ fn mcp_servers_check(facts: &DbFacts) -> Value {
     }
 }
 
+#[cfg(test)]
 fn policy_check(cfg: &Config) -> Value {
+    policy_check_with_drift(cfg, None)
+}
+
+fn policy_check_with_drift(
+    cfg: &Config,
+    drift: Option<&Result<crate::policy_binding::PolicyDriftStatus, String>>,
+) -> Value {
     let gate = "UA_POLICY_FILE";
     match &cfg.policy_file {
-        None => finding("policy_file", DORMANT, "no policy file is configured", gate),
+        None => {
+            if cfg.require_captured_policy {
+                finding(
+                    "policy_file",
+                    MISCONFIGURED,
+                    "require_captured_policy is enabled, but no policy file is configured",
+                    gate,
+                )
+            } else {
+                finding("policy_file", DORMANT, "no policy file is configured", gate)
+            }
+        }
         Some(p) => match crate::policy::load(p) {
             Err(err) => {
                 let detail = if err.starts_with("policy file does not exist") {
@@ -2497,14 +2522,60 @@ fn policy_check(cfg: &Config) -> Value {
             Ok(policy) => {
                 let actions = crate::policy::unknown_action_keys(&policy);
                 let mut problems = Vec::new();
+                let mut notes = Vec::new();
                 if !actions.is_empty() {
                     problems.push(format!("rules name no known tool action: {}", actions.join("; ")));
                 }
+                let mut drift_fail = false;
+                if let Some(d) = drift {
+                    match d {
+                        Ok(crate::policy_binding::PolicyDriftStatus::UncapturedDrift {
+                            digest,
+                            latest_captured_revision,
+                        }) => {
+                            if cfg.require_captured_policy {
+                                let latest = latest_captured_revision
+                                    .map(|r| format!("revision {r}"))
+                                    .unwrap_or_else(|| "none".into());
+                                problems.push(format!(
+                                    "uncaptured policy drift (live sha256={}..., latest captured: {latest}; \
+                                     run config_revision_manage capture kind=policy)",
+                                    &digest[..12]
+                                ));
+                                drift_fail = true;
+                            } else if let Some(rev) = latest_captured_revision {
+                                problems.push(format!(
+                                    "uncaptured policy drift (live sha256={}..., latest captured: revision {rev}; \
+                                     run config_revision_manage capture kind=policy)",
+                                    &digest[..12]
+                                ));
+                            } else {
+                                notes.push(format!(
+                                    "policy has not been captured yet (live sha256={}...; \
+                                     run config_revision_manage capture kind=policy)",
+                                    &digest[..12]
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            problems.push(format!("policy drift check failed: {e}"));
+                            if cfg.require_captured_policy {
+                                drift_fail = true;
+                            }
+                        }
+                        Ok(_) => {}
+                    }
+                }
                 if problems.is_empty() {
-                    finding("policy_file", LIVE, "policy file present", gate)
+                    let detail = if notes.is_empty() {
+                        "policy file present".to_string()
+                    } else {
+                        format!("policy file present; {}", notes.join("; "))
+                    };
+                    finding("policy_file", LIVE, detail, gate)
                 } else {
                     let detail = format!("policy file present; {}", problems.join("; "));
-                    finding("policy_file", DEGRADED, detail, gate)
+                    finding("policy_file", if drift_fail { MISCONFIGURED } else { DEGRADED }, detail, gate)
                 }
             }
         },
@@ -2706,7 +2777,9 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         ),
         hub_resource_check(&ctx.caller, "slack", SLACK_GATE, || slack_check(cfg)),
         github,
-        hub_resource_check(&ctx.caller, "policy_file", "UA_POLICY_FILE", || policy_check(cfg)),
+        hub_resource_check(&ctx.caller, "policy_file", "UA_POLICY_FILE", || {
+            policy_check_with_drift(cfg, facts.policy_drift.as_ref())
+        }),
         hub_resource_check(&ctx.caller, "mcp_servers", "mcp_servers, profile_definitions", || {
             mcp_servers_check(&facts)
         }),

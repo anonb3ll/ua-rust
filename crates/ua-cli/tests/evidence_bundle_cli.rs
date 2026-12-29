@@ -1264,11 +1264,22 @@ fn cli_evidence_export_sets_owner_only_modes_under_permissive_umask() {
     assert_tree_private(&pre_existing);
 }
 
-/// Slice S3 (#3376): CLI `export --format v4`, offline `sign --bundle` writing
+#[test]
+fn evidence_help_describes_opt_in_policy_export_and_offline_signing() {
+    let home = tempdir().unwrap();
+    for (command, expected) in [("export", "--format v5"), ("sign", "attestation.dsse.json")] {
+        let help = run_ua(home.path(), &["evidence", command, "--help"]);
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// CLI v4 and v5 export, offline `sign --bundle` writing
 /// `attestation.dsse.json`, offline `verify --bundle`, and offline
 /// `key-export-pem` (verifying `$UA_HOME` stays completely untouched).
 #[test]
-fn cli_v4_export_dsse_sign_verify_and_offline_key_export_pem() {
+fn cli_v4_v5_export_dsse_sign_verify_and_offline_key_export_pem() {
     let hub_home = tempdir().unwrap();
     let offline_home = tempdir().unwrap();
     let work = tempdir().unwrap();
@@ -1376,72 +1387,72 @@ fn cli_v4_export_dsse_sign_verify_and_offline_key_export_pem() {
     assert_eq!(exp_v3.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&exp_v3.stderr));
     assert_eq!(json_stdout(&exp_v3)["format"].as_str(), Some("ua.evidence.bundle.v3"));
 
-    // 4. Opt-in --format v4 export writes ua.evidence.bundle.v4 without any signature file.
+    // 4–6. Use the same signed checkpoint for both opt-in formats.
+    // The expected predicate must match the selected format, even though
+    // both use the same envelope filename and offline signing command.
+    for version in ["v4", "v5"] {
+        let dir = work.path().join(format!("bundle-{version}"));
+        let path = dir.to_str().unwrap();
+        let format = format!("ua.evidence.bundle.{version}");
+        let export = run_ua(
+            hub_home.path(),
+            &["evidence", "export", "--checkpoint", "cp-v4-cli", "--out", path, "--format", version],
+        );
+        assert!(export.status.success(), "{}", String::from_utf8_lossy(&export.stderr));
+        assert_eq!(json_stdout(&export)["format"], format);
+        assert!(!dir.join("attestation.dsse.json").exists());
+        assert!(!dir.join("manifest.sig").exists());
+
+        let sign = run_ua(
+            offline_home.path(),
+            &["evidence", "sign", "--key-file", key_file.to_str().unwrap(), "--bundle", path],
+        );
+        assert!(sign.status.success(), "{}", String::from_utf8_lossy(&sign.stderr));
+        let signed = json_stdout(&sign);
+        assert_eq!(signed["format"], format);
+        assert_eq!(signed["predicate_type"], format!("https://anonb3ll.dev/evidence/bundle/{version}"));
+        assert!(dir.join("attestation.dsse.json").is_file());
+        assert!(!dir.join("manifest.sig").exists());
+
+        let verify = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "verify",
+                "--bundle",
+                path,
+                "--anchor-key",
+                &pub_key,
+                "--anchor-key-id",
+                "k-v4-cli",
+            ],
+        );
+        assert!(verify.status.success(), "{version}: {verify:?}");
+        let verified = json_stdout(&verify);
+        assert_eq!(verified["ok"], true);
+        assert_eq!(verified["authorship"]["status"], "verified");
+        // This checkpoint has a registered key but no release. A valid
+        // signature alone cannot prove the policy behind a release.
+        if version == "v5" {
+            let trace = &verified["policy_trace"];
+            assert_eq!(trace["result"], "missing-legacy");
+            assert_eq!(trace["reason"], "no_released_artifact");
+            assert_eq!(trace["independently_verified"], false);
+        } else {
+            assert!(verified.get("policy_trace").is_none());
+        }
+        let nc: Vec<&str> =
+            verified["not_checked"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for check in ["merkle_consistency", "external_transparency_log", "rfc3161_timestamp"] {
+            assert!(nc.contains(&check), "{version}: not_checked={nc:?}");
+        }
+        assert!(
+            std::fs::read_dir(offline_home.path()).unwrap().next().is_none(),
+            "UA_HOME must remain completely empty after all offline {version} CLI commands"
+        );
+    }
+
     let v4_dir = work.path().join("bundle-v4");
-    let exp_v4 = run_ua(
-        hub_home.path(),
-        &[
-            "evidence",
-            "export",
-            "--checkpoint",
-            "cp-v4-cli",
-            "--out",
-            v4_dir.to_str().unwrap(),
-            "--format",
-            "v4",
-        ],
-    );
-    assert_eq!(exp_v4.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&exp_v4.stderr));
-    assert_eq!(json_stdout(&exp_v4)["format"].as_str(), Some("ua.evidence.bundle.v4"));
-    assert!(!v4_dir.join("attestation.dsse.json").exists());
-    assert!(!v4_dir.join("manifest.sig").exists());
-
-    // 5. Offline `sign --bundle` writes `attestation.dsse.json` (NOT `manifest.sig`).
-    let sign_v4 = run_ua(
-        offline_home.path(),
-        &["evidence", "sign", "--key-file", key_file.to_str().unwrap(), "--bundle", v4_dir.to_str().unwrap()],
-    );
-    assert_eq!(sign_v4.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&sign_v4.stderr));
-    let sign_json = json_stdout(&sign_v4);
-    assert_eq!(sign_json["format"].as_str(), Some("ua.evidence.bundle.v4"));
-    assert_eq!(sign_json["predicate_type"].as_str(), Some("https://anonb3ll.dev/evidence/bundle/v4"));
-    assert!(v4_dir.join("attestation.dsse.json").exists());
-    assert!(!v4_dir.join("manifest.sig").exists());
-
-    // 6. Offline `verify --bundle` returns exit 0, ok: true, and honest v4 not_checked.
-    let ver_v4 = run_ua(
-        offline_home.path(),
-        &[
-            "evidence",
-            "verify",
-            "--bundle",
-            v4_dir.to_str().unwrap(),
-            "--anchor-key",
-            &pub_key,
-            "--anchor-key-id",
-            "k-v4-cli",
-        ],
-    );
-    assert_eq!(
-        ver_v4.status.code(),
-        Some(0),
-        "stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&ver_v4.stdout),
-        String::from_utf8_lossy(&ver_v4.stderr)
-    );
-    let ver_json = json_stdout(&ver_v4);
-    assert_eq!(ver_json["ok"], true);
-    assert_eq!(ver_json["authorship"]["status"], "verified");
-    let nc: Vec<&str> =
-        ver_json["not_checked"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(nc.contains(&"merkle_consistency"), "not_checked={nc:?}");
-    assert!(nc.contains(&"external_transparency_log"), "not_checked={nc:?}");
-    assert!(nc.contains(&"rfc3161_timestamp"), "not_checked={nc:?}");
-    assert!(
-        std::fs::read_dir(offline_home.path()).unwrap().next().is_none(),
-        "UA_HOME must remain completely empty after all offline v4 CLI commands"
-    );
-
     // 7. Offline `sign --bundle` refuses v4 bundles with missing canonicalization,
     //    pretty-printed manifest.json, non-canonical file, or out-of-range integer.
     {

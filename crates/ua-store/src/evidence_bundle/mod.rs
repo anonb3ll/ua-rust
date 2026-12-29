@@ -38,11 +38,12 @@ pub use ua_verify::anchor::{
     parse_ssh_ed25519_public_key, ssh_fingerprint,
 };
 pub use ua_verify::dsse::{
-    self, ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS,
-    DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, DsseEnvelope, DsseSignature,
-    IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, InTotoSubject, LEGACY_MANIFEST_SIG_FILE, UaV4BundlePredicate,
-    UaV4CheckpointSummary, UaV4MerkleRef, build_v4_subjects, dsse_pae, ed25519_public_key_hex_to_pem,
-    ed25519_spki_pem_to_public_key_hex, is_strict_lower_sha256_hex, sign_dsse_ed25519,
+    self, ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, BUNDLE_FORMAT_V5, CANONICALIZATION_RFC8785_JCS,
+    DEFAULT_UA_V4_PREDICATE_TYPE, DEFAULT_UA_V5_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, DsseEnvelope,
+    DsseSignature, IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, InTotoSubject, LEGACY_MANIFEST_SIG_FILE,
+    UaV4BundlePredicate, UaV4CheckpointSummary, UaV4MerkleRef, build_v4_subjects,
+    default_predicate_type_for_format, dsse_pae, ed25519_public_key_hex_to_pem,
+    ed25519_spki_pem_to_public_key_hex, is_jcs_bundle_format, is_strict_lower_sha256_hex, sign_dsse_ed25519,
 };
 pub use ua_verify::jcs::{
     self, BundleJcsFailure, JcsError, is_opaque_bundle_file, to_jcs_bytes, to_jcs_string, to_jcs_value_bytes,
@@ -90,10 +91,11 @@ pub use snapshot::{
     snapshot_checkpoint, snapshot_load,
 };
 pub use verify::{
-    AnchorReport, BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, ComputationsReport,
-    HubCrossCheck, LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead,
-    PinnedOrgHead, RedactedEventsReport, StoreEgressPolicy, load_verified_hub_cross_check, verify_bundle_dir,
-    verify_bundle_dir_with_limits,
+    AnchorReport, AttemptTraceReport, BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus,
+    ComputationsReport, HubCrossCheck, LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES,
+    PinnedHubHead, PinnedOrgHead, PolicyTraceReport, RedactedEventsReport, StoreEgressPolicy, TraceResult,
+    load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
+    verify_bundle_dir_with_options,
 };
 
 /// The first bundle format: receipts carry no principal pairs, and
@@ -117,7 +119,10 @@ pub const BUNDLE_FORMAT: &str = BUNDLE_FORMAT_V3;
 
 /// Whether this build can verify (and sign) a bundle of manifest `format`.
 pub fn is_known_bundle_format(format: &str) -> bool {
-    matches!(format, BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4)
+    matches!(
+        format,
+        BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5
+    )
 }
 
 /// Whether a receipt in a bundle of manifest `format` may carry principal
@@ -125,27 +130,27 @@ pub fn is_known_bundle_format(format: &str) -> bool {
 /// (`requester_pair_source`, `requester_pair_ref`,
 /// `resolver_is_requester_source`).
 pub fn receipts_carry_pairs(format: &str) -> bool {
-    matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4)
+    matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5)
 }
 
 /// Serialize a bundle JSON record according to `format`: RFC 8785 safe-integer
-/// JCS for [`BUNDLE_FORMAT_V4`] (refusing floats with `unsupported_json_float`
-/// and integers outside `[-(2^53 - 1), 2^53 - 1]` with
+/// JCS for [`BUNDLE_FORMAT_V4`] and [`BUNDLE_FORMAT_V5`] (refusing floats with
+/// `unsupported_json_float` and integers outside `[-(2^53 - 1), 2^53 - 1]` with
 /// `integer_out_of_safe_range`), and legacy bundle canonical JSON for
 /// `v1`–`v3`.
 pub fn serialize_bundle_json<T: Serialize>(value: &T, format: &str) -> UaResult<Vec<u8>> {
-    if format == BUNDLE_FORMAT_V4 {
+    if is_jcs_bundle_format(format) {
         to_jcs_bytes(value).map_err(|e| UaError::invalid_code(e.code(), e.to_string()))
     } else {
         to_canonical_bytes(value)
     }
 }
 
-/// Build an in-toto Statement v1 carrying [`UaV4BundlePredicate`] from a `v4`
+/// Build an in-toto Statement v1 carrying [`UaV4BundlePredicate`] from a `v4` or `v5`
 /// [`BundleManifest`], its raw bytes on disk, and its [`BundleCheckpointFile`].
 ///
-/// Refuses a manifest whose `format` is not [`BUNDLE_FORMAT_V4`] or whose
-/// `canonicalization` is missing or not [`CANONICALIZATION_RFC8785_JCS`]
+/// Refuses a manifest whose `format` is not [`BUNDLE_FORMAT_V4`] or [`BUNDLE_FORMAT_V5`]
+/// or whose `canonicalization` is missing or not [`CANONICALIZATION_RFC8785_JCS`]
 /// (never silently fills in `"rfc8785-jcs"`).
 pub fn build_v4_attestation_statement(
     manifest: &BundleManifest,
@@ -153,11 +158,11 @@ pub fn build_v4_attestation_statement(
     cp_file: &BundleCheckpointFile,
     predicate_type: &str,
 ) -> UaResult<InTotoStatement<UaV4BundlePredicate>> {
-    if manifest.format != BUNDLE_FORMAT_V4 {
+    if !is_jcs_bundle_format(&manifest.format) {
         return Err(UaError::invalid_code(
             "invalid_manifest",
             format!(
-                "v4 attestation statement requires format {BUNDLE_FORMAT_V4:?}, got {:?}",
+                "v4/v5 attestation statement requires format {BUNDLE_FORMAT_V4:?} or {BUNDLE_FORMAT_V5:?}, got {:?}",
                 manifest.format
             ),
         ));
@@ -291,7 +296,7 @@ pub const REQUIRED_BUNDLE_FILES_V3: &[&str] = &[
 
 /// Required hashed relative paths for a bundle of manifest `format`.
 pub fn required_bundle_files(format: &str) -> &'static [&'static str] {
-    if matches!(format, BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4) {
+    if matches!(format, BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5) {
         REQUIRED_BUNDLE_FILES_V3
     } else {
         REQUIRED_BUNDLE_FILES
@@ -598,6 +603,7 @@ pub fn neutral_originator_family(channel: &str) -> bool {
 /// a row of any other channel is of unknown owner.
 pub fn has_ownership_arm(channel: &str) -> bool {
     channel == CONFIG_REVISION_CHANNEL
+        || channel == "agent.policy.observed"
         || channel == crate::ledger::ACTOR_MARKER_CHANNEL
         || channel == "agent.mcp_server"
         || channel.starts_with("agent.oauth.")
@@ -617,6 +623,7 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         || channel == "agent.git.merged"
         || channel == "agent.github.pr_merged"
         || channel.starts_with("agent.github.policy_authorization.")
+        || channel == "agent.dispatch.transition"
         || channel == "agent.delegation.created"
         || channel == "agent.delegation.claimed"
         || neutral_originator_family(channel)
@@ -679,6 +686,7 @@ pub fn row_owner(
         };
     }
     if channel == CONFIG_REVISION_CHANNEL
+        || channel == "agent.policy.observed"
         || channel == crate::ledger::ACTOR_MARKER_CHANNEL
         || channel == "agent.mcp_server"
         || channel.starts_with("agent.oauth.")
@@ -710,7 +718,9 @@ pub fn row_owner(
             owner_of_all(facts, E::Deliverable, payload.get("deliverable_id"))
         }
         c if c.starts_with("agent.task.") => owner_of_all(facts, E::Task, payload.get("task_id")),
-        "agent.git.merged" | "agent.github.pr_merged" => owner_of_all(facts, E::Task, payload.get("task_id")),
+        "agent.git.merged" | "agent.github.pr_merged" | "agent.dispatch.transition" => {
+            owner_of_all(facts, E::Task, payload.get("task_id"))
+        }
         // A delegation is always its task's organization's.
         "agent.delegation.created" | "agent.delegation.claimed" => {
             owner_of_all(facts, E::Task, payload.get("task_id"))
@@ -1553,6 +1563,24 @@ pub struct ArtifactIndexEntry {
     /// [`RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE`].
     pub release_status: String,
     pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_document_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_binding_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_authorization_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_approval_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_fence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_binding_origin: Option<String>,
 }
 
 /// One entry in `computations/definitions.json` (`ua.evidence.bundle.v3`,

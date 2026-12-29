@@ -145,6 +145,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `record_decision_routed` (task #3100): a gateway denial is written to
     // the denied caller's own organization, never the default organization.
     ("ua-tools/src/registry.rs", "&org_id", 1),
+    // `agents::{emit_ulid, lifecycle_record}` (task #3431 Part B): agents-family
+    // events and lifecycle observations land on the affected row's own org ledger.
+    ("ua-tools/src/families/agents.rs", "org", 1),
+    ("ua-tools/src/families/agents.rs", "&org", 1),
     // `ua_store::board::insert_with_event` (task #3192): `agent.board.posted`
     // carries the organization of the `board_entries` row it pairs with.
     ("ua-store/src/board.rs", "org", 1),
@@ -262,8 +266,14 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-store/src/ledger_anchor.rs", 1),
     ("ua-store/src/people.rs", 1),
     ("ua-tools/src/config_revisions.rs", 1),
+    // Policy files are hub-wide; `agent.policy.observed` records unregistered
+    // live policy digests once at the hub level like `config_revisions.rs`.
+    ("ua-tools/src/policy_binding.rs", 1),
     ("ua-tools/src/families/audit/mod.rs", 1),
     ("ua-tools/src/families/dispatch/halt.rs", 1),
+    // Cross-org hub recovery audit events (`agent.governance.hub_recovery`,
+    // retire + forget) are intentionally written to DEFAULT_ORG like `nodes.rs`.
+    ("ua-tools/src/families/governance/lifecycle.rs", 2),
     ("ua-tools/src/families/mcp/gateway.rs", 1),
     ("ua-tools/src/families/mcp/mod.rs", 3),
     ("ua-tools/src/families/nodes.rs", 1),
@@ -417,7 +427,7 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-memory/src/note.rs", 1),
     ("ua-memory/src/save.rs", 3),
     ("ua-store/src/graph.rs", 1),
-    ("ua-tools/src/families/agents.rs", 8),
+    ("ua-tools/src/families/agents.rs", 1),
     ("ua-tools/src/families/code/lint.rs", 1),
     ("ua-tools/src/families/continuity/conversation.rs", 1),
     ("ua-tools/src/families/continuity/handoff.rs", 7),
@@ -433,7 +443,7 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/governance/bindings.rs", 2),
     ("ua-tools/src/families/governance/claim_release.rs", 2),
     ("ua-tools/src/families/governance/holds.rs", 1),
-    ("ua-tools/src/families/governance/lifecycle.rs", 6),
+    ("ua-tools/src/families/governance/lifecycle.rs", 1),
     ("ua-tools/src/families/governance/proposals.rs", 7),
     ("ua-tools/src/families/governance/worktrees.rs", 1),
     ("ua-tools/src/families/graph.rs", 2),

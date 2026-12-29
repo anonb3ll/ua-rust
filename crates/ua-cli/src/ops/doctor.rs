@@ -743,8 +743,15 @@ fn check_mcp_servers(cfg: &Config, db_path: &Path) -> CheckResult {
     }
 }
 
-fn check_policy(cfg: &Config) -> CheckResult {
+fn check_policy(cfg: &Config, db_path: Option<&Path>) -> CheckResult {
     let Some(path) = &cfg.policy_file else {
+        if cfg.require_captured_policy {
+            return check(
+                "policy_file",
+                Status::Fail,
+                "require_captured_policy is enabled, but no policy_file is configured",
+            );
+        }
         return check("policy_file", Status::Pass, "no policy_file configured (default allow policy)");
     };
     match ua_tools::policy::load(path) {
@@ -757,18 +764,77 @@ fn check_policy(cfg: &Config) -> CheckResult {
                 path.display()
             ),
         ),
-        Ok(policy) => check(
-            "policy_file",
-            Status::Pass,
-            format!(
+        Ok(policy) => {
+            let base = format!(
                 "{} loaded ({} rule(s), preset={}, enabled={}, default_action={})",
                 path.display(),
                 policy.rules.len(),
                 policy.preset.map(|p| p.as_str()).unwrap_or("none"),
                 policy.enabled,
                 if policy.default_deny { "deny" } else { "allow" }
-            ),
-        ),
+            );
+            let conn = db_path.filter(|p| p.is_file()).and_then(|p| open_ro(p).ok());
+            match ua_tools::policy_binding::inspect_policy_drift(conn.as_ref(), cfg) {
+                Ok(ua_tools::policy_binding::PolicyDriftStatus::Captured { revision, digest }) => check(
+                    "policy_file",
+                    Status::Pass,
+                    format!("{base}; captured revision {revision} (sha256={}...)", &digest[..12]),
+                ),
+                Ok(ua_tools::policy_binding::PolicyDriftStatus::UncapturedDrift {
+                    digest,
+                    latest_captured_revision,
+                }) => {
+                    if cfg.require_captured_policy {
+                        let latest = latest_captured_revision
+                            .map(|r| format!("revision {r}"))
+                            .unwrap_or_else(|| "none".into());
+                        check(
+                            "policy_file",
+                            Status::Fail,
+                            format!(
+                                "{base}; uncaptured policy drift (live sha256={}..., latest captured: {latest}; \
+                                 run config_revision_manage capture kind=policy)",
+                                &digest[..12]
+                            ),
+                        )
+                    } else if let Some(rev) = latest_captured_revision {
+                        check(
+                            "policy_file",
+                            Status::Warn,
+                            format!(
+                                "{base}; uncaptured policy drift (live sha256={}..., latest captured: revision {rev}; \
+                                 run config_revision_manage capture kind=policy)",
+                                &digest[..12]
+                            ),
+                        )
+                    } else {
+                        check(
+                            "policy_file",
+                            Status::Pass,
+                            format!(
+                                "{base}; policy has not been captured yet (live sha256={}...; \
+                                 run config_revision_manage capture kind=policy)",
+                                &digest[..12]
+                            ),
+                        )
+                    }
+                }
+                Ok(_) => {
+                    if cfg.require_captured_policy {
+                        check(
+                            "policy_file",
+                            Status::Fail,
+                            format!(
+                                "{base}; require_captured_policy is enabled but no database exists to verify capture"
+                            ),
+                        )
+                    } else {
+                        check("policy_file", Status::Pass, base)
+                    }
+                }
+                Err(e) => check("policy_file", Status::Fail, format!("{base}; drift check failed: {e}")),
+            }
+        }
         Err(e) => check("policy_file", Status::Fail, format!("{} failed validation: {e}", path.display())),
     }
 }
@@ -787,6 +853,33 @@ fn check_rehearsal(db_path: &Path) -> CheckResult {
         Err(e) => {
             check("rehearsal_marker", Status::Fail, format!("could not read the rehearsal marker: {e}"))
         }
+    }
+}
+
+/// Agents holding a name the hub sends its own messages under. New ones are
+/// refused; these were stored before that rule and keep working, so the owner
+/// is told which mail could be mistaken for the hub's.
+fn check_reserved_labels(db_path: &Path, cfg: &Config) -> CheckResult {
+    let found = open_ro(db_path).and_then(|c| {
+        // A hub owner's own token is a person's, as the server judges it.
+        let person = |l: &str| ua_tools::people::hub_owner_label(&c, cfg, l).unwrap_or(false);
+        Ok(ua_store::identity::stored_reserved_labels(&c, &ua_core::time::now(), person)?)
+    });
+    match found {
+        Ok(l) if l.is_empty() => {
+            check("reserved_labels", Status::Pass, "no agent holds a name kept for the hub's own messages")
+        }
+        Ok(l) => check(
+            "reserved_labels",
+            Status::Warn,
+            format!(
+                "agent label(s) {} look like the hub's own senders; they keep working, but rename or retire \
+                 them (coordination_manage agent_rename / agent_retire) so their messages are not mistaken \
+                 for the hub's",
+                l.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        ),
+        Err(e) => check("reserved_labels", Status::Warn, format!("could not read agent labels: {e}")),
     }
 }
 
@@ -967,7 +1060,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 Some(w) => check("cargo_config", Status::Warn, w),
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
-            checks.push(check_policy(&cfg));
+            checks.push(check_policy(&cfg, Some(&db_path)));
             checks.push(check_mcp_servers(&cfg, &db_path));
             checks.push(check_telemetry(&cfg));
             checks.extend(super::posture::checks(&cfg));
@@ -1009,6 +1102,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                     ));
                     checks.push(check_schema(&db_path));
                     checks.push(check_rehearsal(&db_path));
+                    checks.push(check_reserved_labels(&db_path, &cfg));
                     checks.push(match h.ledger {
                         None => check("ledger", Status::Fail, "database is missing the event_log table"),
                         Some(l) if l.ok => check(
@@ -1276,19 +1370,38 @@ mod tests {
     }
 
     #[test]
+    fn reserved_labels_names_the_agents_that_look_like_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ua.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default');",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let clean = check_reserved_labels(&db_path, &cfg);
+        assert_eq!(clean.status, Status::Pass, "{}", clean.detail);
+        conn.execute("INSERT INTO agents VALUES ('hub-old', 'default')", []).unwrap();
+        let found = check_reserved_labels(&db_path, &cfg);
+        assert_eq!(found.status, Status::Warn, "{}", found.detail);
+        assert!(found.detail.contains("hub-old") && !found.detail.contains("builder-1"), "{}", found.detail);
+    }
+
+    #[test]
     fn check_policy_enforces_three_state_ruling() {
         let dir = tempfile::tempdir().unwrap();
 
         // 1. Unset policy_file -> Pass (default allow policy).
         let mut cfg = Config::for_home(dir.path());
         cfg.policy_file = None;
-        let unset = check_policy(&cfg);
+        let unset = check_policy(&cfg, None);
         assert_eq!(unset.status, Status::Pass, "{}", unset.detail);
 
         // 2. Missing configured policy_file -> Fail (never Warn).
         let missing = dir.path().join("missing-policy.yaml");
         cfg.policy_file = Some(missing);
-        let res = check_policy(&cfg);
+        let res = check_policy(&cfg, None);
         assert_eq!(res.status, Status::Fail, "{}", res.detail);
         assert!(res.detail.contains("does not exist"), "{}", res.detail);
 
@@ -1299,7 +1412,7 @@ mod tests {
             let p = dir.path().join(format!("empty-{i}.yaml"));
             fs::write(&p, content).unwrap();
             cfg.policy_file = Some(p);
-            let res = check_policy(&cfg);
+            let res = check_policy(&cfg, None);
             assert_eq!(res.status, Status::Fail, "{content:?}: {}", res.detail);
             assert!(res.detail.contains("MISCONFIGURED"), "{content:?}: {}", res.detail);
         }
@@ -1308,24 +1421,78 @@ mod tests {
         let disabled = dir.path().join("disabled.yaml");
         fs::write(&disabled, "enabled: false\nrules: []\n").unwrap();
         cfg.policy_file = Some(disabled);
-        let res = check_policy(&cfg);
+        let res = check_policy(&cfg, None);
         assert_eq!(res.status, Status::Pass, "{}", res.detail);
 
         // 5. Valid non-empty policy -> Pass.
         let valid = dir.path().join("valid.yaml");
         fs::write(&valid, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n").unwrap();
         cfg.policy_file = Some(valid);
-        let res = check_policy(&cfg);
+        let res = check_policy(&cfg, None);
         assert_eq!(res.status, Status::Pass, "{}", res.detail);
 
         // 6. A key that is not a setting -> Fail, naming the key, not its value.
         let typo = dir.path().join("typo.yaml");
         fs::write(&typo, "rules:\n  - {name: a, type: tool, tool: x, aciton: secret-value}\n").unwrap();
         cfg.policy_file = Some(typo);
-        let res = check_policy(&cfg);
+        let res = check_policy(&cfg, None);
         assert_eq!(res.status, Status::Fail, "{}", res.detail);
         assert!(res.detail.contains("rules[0].aciton"), "{}", res.detail);
         assert!(!res.detail.contains("secret-value"), "{}", res.detail);
+    }
+
+    #[test]
+    fn check_policy_reports_uncaptured_drift_and_respects_require_captured_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ua.db");
+        let db = ua_store::Db::open(&db_path, &ua_tools::schema_parts()).unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        let text_v1 = "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n";
+        fs::write(&policy_path, text_v1).unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path.clone());
+
+        // No captured policy revision yet -> Pass with capture note when flag is off,
+        // Fail when require_captured_policy = true.
+        let uncaptured_pass = check_policy(&cfg, Some(&db_path));
+        assert_eq!(uncaptured_pass.status, Status::Pass, "{}", uncaptured_pass.detail);
+        assert!(uncaptured_pass.detail.contains("has not been captured yet"), "{}", uncaptured_pass.detail);
+        assert!(
+            uncaptured_pass.detail.contains("config_revision_manage capture kind=policy"),
+            "{}",
+            uncaptured_pass.detail
+        );
+        cfg.require_captured_policy = true;
+        let fail = check_policy(&cfg, Some(&db_path));
+        assert_eq!(fail.status, Status::Fail, "{}", fail.detail);
+
+        // Capture rev 1 matching live file -> Pass even with require_captured_policy = true.
+        let sha_v1 = ua_tools::policy_binding::policy_text_sha256(text_v1).unwrap();
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, \
+                 raw, raw_sha256, diff, created_at) \
+                 VALUES ('policy', 1, 'capture', 'operator', '{}', ?1, '', ?1, '', '2026-12-28T00:00:00+00:00')",
+                [&sha_v1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let pass = check_policy(&cfg, Some(&db_path));
+        assert_eq!(pass.status, Status::Pass, "{}", pass.detail);
+        assert!(pass.detail.contains("captured revision 1"), "{}", pass.detail);
+
+        // Edit file out-of-band -> Fail with require_captured_policy = true, Warn when false.
+        let text_v2 =
+            "rules:\n  - {name: deny_x, type: tool, tool: \"task_delete\", action: require_approval}\n";
+        fs::write(&policy_path, text_v2).unwrap();
+        ua_tools::policy::invalidate(&policy_path);
+        let drifted_fail = check_policy(&cfg, Some(&db_path));
+        assert_eq!(drifted_fail.status, Status::Fail, "{}", drifted_fail.detail);
+        cfg.require_captured_policy = false;
+        let drifted_warn = check_policy(&cfg, Some(&db_path));
+        assert_eq!(drifted_warn.status, Status::Warn, "{}", drifted_warn.detail);
+        assert!(drifted_warn.detail.contains("latest captured: revision 1"), "{}", drifted_warn.detail);
     }
 
     #[test]

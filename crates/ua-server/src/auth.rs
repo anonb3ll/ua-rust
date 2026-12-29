@@ -79,6 +79,14 @@ pub struct AuthIdentity {
     /// session credential, or anonymous access. Bearer-only hook endpoints
     /// (`/api/inbox/*`) require this.
     pub hub_bearer: bool,
+    /// OAuth grant family identifier (`oauth_grants.family_id`) when this
+    /// identity authenticated with an OAuth access token (`uao_…`). `None`
+    /// for every other credential class.
+    pub oauth_grant_id: Option<String>,
+    /// OAuth client identifier (`oauth_tokens.client_id`) when this identity
+    /// authenticated with an OAuth access token (`uao_…`). `None` for every
+    /// other credential class.
+    pub oauth_client_id: Option<String>,
     /// How the request reached the hub (docs/executor.md, section 6.1). A
     /// Unix-socket connection carries the listener that accepted it and the
     /// kernel's peer record; a node credential is bound to both. TCP requests
@@ -97,6 +105,8 @@ impl AuthIdentity {
             org_id: ua_core::DEFAULT_ORG.to_string(),
             principal: None,
             hub_bearer: false,
+            oauth_grant_id: None,
+            oauth_client_id: None,
             transport: Transport::Tcp,
         }
     }
@@ -239,6 +249,8 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
             org_id,
             principal,
             hub_bearer: true,
+            oauth_grant_id: None,
+            oauth_client_id: None,
             transport: Transport::Tcp,
         });
     }
@@ -246,6 +258,11 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         return None;
     }
     let access = oauth::store::lookup_access(state, token)?;
+    // Fail closed if the grant row is missing a non-empty grant family id or
+    // client id so no OAuth request can enter without grant attribution.
+    if access.family_id.trim().is_empty() || access.client_id.trim().is_empty() {
+        return None;
+    }
     // Slice I7a: a grant bound to an agent id signs in as that agent, under
     // the label it holds now; the agent must be in the grant's organization.
     // A legacy grant whose id is still `NULL` signs in by its subject label.
@@ -291,6 +308,8 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         oauth::store::touch_grant_last_used(state, &access.family_id, access.last_used_at.as_deref());
         AuthIdentity {
             principal: agent_principal(true, access.subject_id),
+            oauth_grant_id: Some(access.family_id),
+            oauth_client_id: Some(access.client_id),
             ..AuthIdentity::in_default(subject, ActorKind::Agent, true)
         }
     })
@@ -327,6 +346,8 @@ async fn resolve_session_credential(
             org_id: v.org,
             principal: v.principal,
             hub_bearer: false,
+            oauth_grant_id: None,
+            oauth_client_id: None,
             transport: Transport::Tcp,
         }),
         Ok(Err(refused)) => Err(Box::new(unauthorized(
@@ -574,6 +595,8 @@ pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
         org_id: session.org_id.clone(),
         principal: Some((PrincipalKind::User, session.user_id.clone())),
         hub_bearer: false,
+        oauth_grant_id: None,
+        oauth_client_id: None,
         transport: Transport::Tcp,
     }
 }

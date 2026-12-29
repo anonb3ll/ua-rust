@@ -226,6 +226,7 @@ pub fn neutral_originator_family(channel: &str) -> bool {
 /// Whether [`row_owner`] has a rule for `channel`.
 pub fn has_ownership_arm(channel: &str) -> bool {
     channel == CONFIG_REVISION_CHANNEL
+        || channel == "agent.policy.observed"
         || channel == ACTOR_MARKER_CHANNEL
         || channel == "agent.mcp_server"
         || channel.starts_with("agent.oauth.")
@@ -242,6 +243,7 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         || channel == "agent.git.merged"
         || channel == "agent.github.pr_merged"
         || channel.starts_with("agent.github.policy_authorization.")
+        || channel == "agent.dispatch.transition"
         || channel == "agent.delegation.created"
         || channel == "agent.delegation.claimed"
         || neutral_originator_family(channel)
@@ -284,6 +286,7 @@ pub fn row_owner(
         };
     }
     if channel == CONFIG_REVISION_CHANNEL
+        || channel == "agent.policy.observed"
         || channel == ACTOR_MARKER_CHANNEL
         || channel == "agent.mcp_server"
         || channel.starts_with("agent.oauth.")
@@ -315,7 +318,9 @@ pub fn row_owner(
             owner_of_all(facts, E::Deliverable, payload.get("deliverable_id"))
         }
         c if c.starts_with("agent.task.") => owner_of_all(facts, E::Task, payload.get("task_id")),
-        "agent.git.merged" | "agent.github.pr_merged" => owner_of_all(facts, E::Task, payload.get("task_id")),
+        "agent.git.merged" | "agent.github.pr_merged" | "agent.dispatch.transition" => {
+            owner_of_all(facts, E::Task, payload.get("task_id"))
+        }
         // A delegation is always its task's organization's.
         "agent.delegation.created" | "agent.delegation.claimed" => {
             owner_of_all(facts, E::Task, payload.get("task_id"))
@@ -1290,7 +1295,8 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
     withheld: &Withheld,
     policy_absence_provable: bool,
 ) -> Result<(), ()> {
-    let pairs_in_receipts = matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4);
+    let pairs_in_receipts =
+        matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5);
     for ev in events {
         if !ev.hash_verified() || !ev.channel.starts_with("agent.approval.") {
             continue;
@@ -2772,7 +2778,8 @@ pub(crate) fn verify_computations(
     file_bytes: &BTreeMap<String, Vec<u8>>,
     events: &[Event],
 ) -> Result<(), ()> {
-    let has_computations = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4);
+    let has_computations =
+        matches!(manifest.format.as_str(), BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5);
     let is_hex_64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
 
     let defs: Vec<ComputationDefinition> = if has_computations {

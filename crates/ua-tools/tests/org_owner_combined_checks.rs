@@ -186,10 +186,12 @@ async fn org_owner_pauses_and_resumes_own_org_agent_and_agent_cannot_self_resume
             .as_deref(),
         Some("b-owner")
     );
-    // Note: `agents::emit_ulid` is still ORG-EVENT-DEFAULT (scrubbed
-    // originator = "system" in DEFAULT_ORG until agents.rs leaves
-    // LEGACY_DEFAULT_EVENT_FILES).
-    assert_eq!(h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.lifecycle'"), 1);
+    // Same-org lifecycle events land on the organization's own ledger partition
+    // with the owner's real originator (`#3431` Part B).
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.lifecycle' AND originator = 'b-owner'"),
+        1
+    );
 
     // The paused agent cannot lift an owner's stop.
     let e = h.manage_err(&agent_b, "agent_resume", json!({ "agent": "agent-b" })).await;

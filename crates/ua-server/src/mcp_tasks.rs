@@ -2390,6 +2390,8 @@ mod tests {
             org_id: org.into(),
             principal: principal_id.map(|id| (PrincipalKind::Agent, id.into())),
             hub_bearer: true,
+            oauth_grant_id: None,
+            oauth_client_id: None,
             transport: crate::uds::Transport::Tcp,
         }
     }
@@ -2404,11 +2406,11 @@ mod tests {
             McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
 
         let id_a = agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"));
-        let owner_a = CallerOwner::from_identity(&id_a);
+        let owner_a = CallerOwner::from_identity(&id_a).unwrap();
         let id_b = agent_identity(DEFAULT_ORG, "builder-2", Some("ag-2"));
-        let owner_b = CallerOwner::from_identity(&id_b);
+        let owner_b = CallerOwner::from_identity(&id_b).unwrap();
         let id_org_b = agent_identity("org-b", "builder-1", Some("ag-1"));
-        let owner_org_b = CallerOwner::from_identity(&id_org_b);
+        let owner_org_b = CallerOwner::from_identity(&id_org_b).unwrap();
 
         let now = "2026-12-27T10:00:00+00:00";
         let exp = mcp_tasks::add_ms_to_ts(now, DEFAULT_TTL_MS);
@@ -2455,7 +2457,7 @@ mod tests {
         cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:00:00Z").unwrap();
         let hub = Hub::open(cfg.clone()).unwrap();
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
 
         let now = "2026-12-27T10:00:00+00:00";
         let exp = mcp_tasks::add_ms_to_ts(now, DEFAULT_TTL_MS);
@@ -2518,7 +2520,7 @@ mod tests {
             McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
 
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
 
         // Seed one overdue active task (`expires_at = 10:01:00`) and one
         // expired terminal task (`expires_at = 10:02:00`).
@@ -2640,7 +2642,7 @@ mod tests {
 
         let bridge = McpTaskBridge::new(hub.clone(), Arc::new(reg), TaskTracker::new());
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
         let caller = Caller {
             label: "builder-1".into(),
             kind: ActorKind::Agent,
@@ -2788,7 +2790,7 @@ mod tests {
 
         let bridge = Arc::new(McpTaskBridge::new(hub.clone(), Arc::new(reg), TaskTracker::new()));
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
         let caller = Caller {
             label: "builder-1".into(),
             kind: ActorKind::Agent,
@@ -2890,7 +2892,7 @@ mod tests {
 
         let bridge = McpTaskBridge::new(hub.clone(), Arc::new(reg), TaskTracker::new());
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
         let caller = Caller {
             label: "builder-1".into(),
             kind: ActorKind::Agent,
@@ -2944,7 +2946,7 @@ mod tests {
         let bridge =
             McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
 
         hub.db()
             .write(|tx| {
@@ -3029,7 +3031,7 @@ mod tests {
             McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
 
         let id = agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"));
-        let owner = CallerOwner::from_identity(&id);
+        let owner = CallerOwner::from_identity(&id).unwrap();
 
         hub.db()
             .write(|tx| {
@@ -3133,8 +3135,10 @@ mod tests {
             McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new())
                 .with_reaper_backed_batch_limit(2);
 
-        let owner_a = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1")));
-        let owner_b = CallerOwner::from_identity(&agent_identity("org-b", "builder-2", Some("ag-2")));
+        let owner_a =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"))).unwrap();
+        let owner_b =
+            CallerOwner::from_identity(&agent_identity("org-b", "builder-2", Some("ag-2"))).unwrap();
 
         hub.db()
             .write(|tx| {
@@ -3257,9 +3261,9 @@ mod tests {
         .with_reaper_backed_batch_limit(2);
 
         let other_id = agent_identity(DEFAULT_ORG, "other-agent", Some("ag-other"));
-        let other_owner = CallerOwner::from_identity(&other_id);
+        let other_owner = CallerOwner::from_identity(&other_id).unwrap();
         let target_id = agent_identity(DEFAULT_ORG, "target-agent", Some("ag-target"));
-        let target_owner = CallerOwner::from_identity(&target_id);
+        let target_owner = CallerOwner::from_identity(&target_id).unwrap();
 
         hub.db()
             .write(|tx| {

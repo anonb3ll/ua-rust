@@ -33,7 +33,7 @@ use super::snapshot::{
 use super::{
     ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, ARTIFACT_CONTENT_HASH_ONLY,
     ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT_V3, BUNDLE_FORMAT_V4,
-    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CANONICALIZATION_RFC8785_JCS,
+    BUNDLE_FORMAT_V5, BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CANONICALIZATION_RFC8785_JCS,
     COMPUTATION_DEFINITIONS_FILE, ComputationDefinitionRecord, CoveredArtifact,
     DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
     DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow, GitCommitAnchor, LABEL_PLACEHOLDER,
@@ -50,7 +50,7 @@ use super::{
     requested_approval_id_and_source, revised_event_positions, row_owner, serialize_bundle_json,
 };
 
-/// Target bundle format for export (`v3` default; `v4` opt-in).
+/// Target bundle format for export (`v3` default; `v4` and `v5` opt-in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BundleExportFormat {
@@ -59,32 +59,42 @@ pub enum BundleExportFormat {
     V3,
     /// `ua.evidence.bundle.v4` (opt-in RFC 8785 JCS + offline DSSE/in-toto signing).
     V4,
+    /// `ua.evidence.bundle.v5` (opt-in RFC 8785 JCS + DSSE/in-toto + recorded policy/attempt bindings).
+    V5,
 }
 
 impl BundleExportFormat {
-    /// Full manifest format identifier (`ua.evidence.bundle.v3` or `ua.evidence.bundle.v4`).
+    /// Full manifest format identifier (`ua.evidence.bundle.v3`, `v4`, or `v5`).
     pub fn as_manifest_format(self) -> &'static str {
         match self {
             Self::V3 => BUNDLE_FORMAT_V3,
             Self::V4 => BUNDLE_FORMAT_V4,
+            Self::V5 => BUNDLE_FORMAT_V5,
         }
     }
 
-    /// Short CLI/tool format name (`"v3"` or `"v4"`).
+    /// Short CLI/tool format name (`"v3"`, `"v4"`, or `"v5"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::V3 => "v3",
             Self::V4 => "v4",
+            Self::V5 => "v5",
         }
     }
 
-    /// Parse a CLI or tool format string (`"v3"`, `"v4"`, or full manifest format URI).
+    /// Whether this format uses RFC 8785 JCS + DSSE/in-toto + optional Merkle (`v4` or `v5`).
+    pub fn is_jcs(self) -> bool {
+        matches!(self, Self::V4 | Self::V5)
+    }
+
+    /// Parse a CLI or tool format string (`"v3"`, `"v4"`, `"v5"`, or full manifest format URI).
     pub fn parse(raw: &str) -> UaResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "v3" | "ua.evidence.bundle.v3" => Ok(Self::V3),
             "v4" | "ua.evidence.bundle.v4" => Ok(Self::V4),
+            "v5" | "ua.evidence.bundle.v5" => Ok(Self::V5),
             other => Err(UaError::invalid(format!(
-                "unsupported bundle export format {other:?}; expected \"v3\" or \"v4\""
+                "unsupported bundle export format {other:?}; expected \"v3\", \"v4\", or \"v5\""
             ))),
         }
     }
@@ -428,10 +438,10 @@ pub fn export_org_bundle_in_memory(
 }
 
 fn validate_merkle_export_option(format: BundleExportFormat, merkle: bool) -> UaResult<()> {
-    if merkle && format != BundleExportFormat::V4 {
+    if merkle && !format.is_jcs() {
         return Err(UaError::invalid_code(
             "merkle_requires_v4",
-            "opt-in --merkle checkpoints are only supported for ua.evidence.bundle.v4 (pass --format v4)",
+            "opt-in --merkle checkpoints are only supported for ua.evidence.bundle.v4 or v5 (pass --format v4 or --format v5)",
         ));
     }
     Ok(())
@@ -794,6 +804,68 @@ fn assemble_bundle_files(
     );
 
     // 3. Collect window-scoped artifacts, approval receipts, and evidence rows.
+    let mut recorded_merge_policies: HashMap<(i64, String), RecordedMergePolicy> = HashMap::new();
+    let mut recorded_merge_attempts: HashMap<(i64, String), RecordedMergeAttempt> = HashMap::new();
+    if export_format == BundleExportFormat::V5 {
+        for (ev_pos, ev) in ledger_data.events.iter().enumerate() {
+            if ev.redacted {
+                continue;
+            }
+            if ev.channel == "agent.git.merged"
+                && let Ok(p) = parse_strict_json(&ev.payload)
+                && let (Some(tid), Some(head)) =
+                    (p.get("task_id").and_then(Value::as_i64), p.get("head").and_then(Value::as_str))
+            {
+                let key = (tid, head.to_ascii_lowercase());
+                let binding = RecordedMergePolicy {
+                    merge_pos: ev_pos,
+                    policy_revision: p.get("policy_revision").and_then(Value::as_i64),
+                    policy_document_sha256: p
+                        .get("policy_document_sha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    policy_binding_mode: p
+                        .get("policy_binding_mode")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    policy_authorization_id: p.get("policy_authorization_id").and_then(Value::as_i64),
+                    approval_id: p.get("approval_id").and_then(Value::as_i64),
+                };
+                recorded_merge_policies.insert(key.clone(), binding);
+                if let Some(rid) = p.get("run_id").and_then(Value::as_str) {
+                    recorded_merge_attempts.insert(
+                        key,
+                        RecordedMergeAttempt {
+                            merge_pos: ev_pos,
+                            run_id: Some(rid.to_string()),
+                            attempt: p.get("attempt").and_then(Value::as_i64),
+                            fence: p.get("fence").and_then(Value::as_i64),
+                            binding_origin: p
+                                .get("binding_origin")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        },
+                    );
+                }
+            } else if ev.channel == "agent.github.pr_merged"
+                && let Ok(p) = parse_strict_json(&ev.payload)
+                && let (Some(tid), Some(head), Some(rid)) = (
+                    p.get("task_id").and_then(Value::as_i64),
+                    p.get("head").and_then(Value::as_str),
+                    p.get("run_id").and_then(Value::as_str),
+                )
+            {
+                let key = (tid, head.to_ascii_lowercase());
+                recorded_merge_attempts.entry(key).or_insert(RecordedMergeAttempt {
+                    merge_pos: ev_pos,
+                    run_id: Some(rid.to_string()),
+                    attempt: p.get("attempt").and_then(Value::as_i64),
+                    fence: p.get("fence").and_then(Value::as_i64),
+                    binding_origin: p.get("binding_origin").and_then(Value::as_str).map(str::to_string),
+                });
+            }
+        }
+    }
     let (artifacts, covers_by_raw_approval) = collect_artifacts(
         conn,
         &ArtifactInputs {
@@ -812,6 +884,8 @@ fn assemble_bundle_files(
             has_legacy_approvals,
             id_mapper: &id_mapper,
             snapshot,
+            recorded_merge_policies: &recorded_merge_policies,
+            recorded_merge_attempts: &recorded_merge_attempts,
         },
         &mut filter,
     )?;
@@ -867,6 +941,26 @@ fn assemble_bundle_files(
     for e in &evidence_rows {
         if let Some(rev) = e.policy_revision {
             cited_policy_revs.insert(rev);
+        }
+    }
+    if export_format == BundleExportFormat::V5 {
+        for ev in &ledger_data.events {
+            if ev.redacted {
+                continue;
+            }
+            if matches!(
+                ev.channel.as_str(),
+                "agent.git.merged"
+                    | "agent.github.policy_authorization.recorded"
+                    | "agent.github.policy_authorization.consumed"
+                    | "agent.approval.requested"
+                    | "agent.approval.resolved"
+                    | "agent.approval.consumed"
+            ) && let Ok(p) = parse_strict_json(&ev.payload)
+                && let Some(rev) = p.get("policy_revision").and_then(Value::as_i64)
+            {
+                cited_policy_revs.insert(rev);
+            }
         }
     }
     let policy_revisions: Vec<PolicyRevisionRecord> = all_policy_revisions
@@ -1064,8 +1158,7 @@ fn assemble_bundle_files(
 
     let mut manifest = BundleManifest {
         format: format_str.to_string(),
-        canonicalization: (export_format == BundleExportFormat::V4)
-            .then(|| CANONICALIZATION_RFC8785_JCS.to_string()),
+        canonicalization: export_format.is_jcs().then(|| CANONICALIZATION_RFC8785_JCS.to_string()),
         class: checkpoint.class,
         org_id: checkpoint.org_id.clone(),
         artifact_content: ARTIFACT_CONTENT_HASH_ONLY.to_string(),
@@ -1150,6 +1243,25 @@ struct ApprovalEventRef {
     requested: Option<Value>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RecordedMergePolicy {
+    merge_pos: usize,
+    policy_revision: Option<i64>,
+    policy_document_sha256: Option<String>,
+    policy_binding_mode: Option<String>,
+    policy_authorization_id: Option<i64>,
+    approval_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordedMergeAttempt {
+    merge_pos: usize,
+    run_id: Option<String>,
+    attempt: Option<i64>,
+    fence: Option<i64>,
+    binding_origin: Option<String>,
+}
+
 struct ArtifactInputs<'a> {
     class: CheckpointClass,
     org_id: Option<&'a str>,
@@ -1171,6 +1283,8 @@ struct ArtifactInputs<'a> {
     has_legacy_approvals: bool,
     id_mapper: &'a IdMapper<'a>,
     snapshot: &'a ExportSnapshot,
+    recorded_merge_policies: &'a HashMap<(i64, String), RecordedMergePolicy>,
+    recorded_merge_attempts: &'a HashMap<(i64, String), RecordedMergeAttempt>,
 }
 
 /// Maps hub-wide autoincrement ids to dense per-organization ordinals
@@ -2129,6 +2243,16 @@ fn collect_artifacts(
         };
         let artifact_id = format!("deliverable:{mapped_deliv_id}");
 
+        let rev_pos_opt = inp.revised_pos.get(&rev_row_id).copied();
+        let rec_policy = inp
+            .recorded_merge_policies
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+        let rec_attempt = inp
+            .recorded_merge_attempts
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+        let include_raw_auth_ids = inp.class == CheckpointClass::Hub;
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),
             revision: rev_no,
@@ -2147,6 +2271,23 @@ fn collect_artifacts(
             approval_id: mapped_approval_id,
             release_status: release_status.to_string(),
             recorded_at: normalize_ts_utc(&recorded_at),
+            recorded_policy_revision: rec_policy.and_then(|p| p.policy_revision),
+            recorded_policy_document_sha256: rec_policy.and_then(|p| p.policy_document_sha256.clone()),
+            recorded_policy_binding_mode: rec_policy.and_then(|p| p.policy_binding_mode.clone()),
+            recorded_policy_authorization_id: if include_raw_auth_ids {
+                rec_policy.and_then(|p| p.policy_authorization_id)
+            } else {
+                None
+            },
+            recorded_approval_id: if include_raw_auth_ids {
+                rec_policy.and_then(|p| p.approval_id)
+            } else {
+                None
+            },
+            recorded_run_id: rec_attempt.and_then(|a| a.run_id.clone()),
+            recorded_attempt: rec_attempt.and_then(|a| a.attempt),
+            recorded_fence: rec_attempt.and_then(|a| a.fence),
+            recorded_binding_origin: rec_attempt.and_then(|a| a.binding_origin.clone()),
         };
         let val = serde_json::to_value(&entry).map_err(|e| UaError::internal(e.to_string()))?;
         if find_forbidden_in_value(&val).is_some() {

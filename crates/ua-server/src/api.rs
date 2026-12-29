@@ -199,8 +199,13 @@ const STREAM_CHANNELS_MAX: usize = 50;
 #[derive(Deserialize)]
 struct StreamQuery {
     channel_prefix: Option<String>,
-    /// Channel names separated by commas, unioned with `channel_prefix`.
+    /// Channel names separated by commas, unioned with `channel_prefix`. A
+    /// trailing `*` makes a name a prefix, as in `event_log_query`.
     channels: Option<String>,
+    /// Only events of this organization (hub-wide readers may pass any
+    /// organization id; any other caller may pass only its own, else 403
+    /// `org_forbidden`).
+    org_id: Option<String>,
     /// Resume after this seq when no `Last-Event-ID` header is sent.
     after_seq: Option<i64>,
 }
@@ -231,6 +236,7 @@ async fn event_stream(
     let scope = EventScope {
         channels: (!channels.is_empty()).then_some(channels),
         channel_prefix: q.channel_prefix.filter(|p| !p.is_empty()),
+        org_id: q.org_id.map(|o| o.trim().to_string()).filter(|o| !o.is_empty()),
     };
     let resume = events::resume_point(&headers, q.after_seq);
     let auth = events::StreamAuth::from_request(&headers, &caller, "/api/events/stream");

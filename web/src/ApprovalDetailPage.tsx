@@ -10,7 +10,14 @@ import {
   formatTransport,
   resolveApproval,
 } from "./approvals";
-import { AttestationStrip, AuthOrFetchError, DiffBlock, LiveBanner, SecondApprovalCard } from "./ApprovalsPage";
+import {
+  ApprovalContext,
+  AttestationStrip,
+  AuthOrFetchError,
+  DiffBlock,
+  LiveBanner,
+  SecondApprovalCard,
+} from "./ApprovalsPage";
 import { POLL_FALLBACK_MS, useApprovalsLive } from "./live";
 import { timeAgo } from "./time";
 
@@ -192,6 +199,7 @@ function ApprovalDetailBody({ id }: { id: string }) {
             )}
           </dl>
 
+          <ApprovalContext display={a.display} />
           <DiffBlock display={a.display} />
 
           <details open className="rounded-md border border-line bg-raised p-3">

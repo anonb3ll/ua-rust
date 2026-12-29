@@ -297,7 +297,7 @@ async fn a_stream_can_name_several_channels() {
     let resp = hub.send(get("/api/events/stream?channels=test.keep,test.also", None, Some(AGENT_A))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let one = append(&hub, "test.keep", 0);
-    // Names are exact: a longer name is another channel.
+    // A name without a trailing `*` is exact: a longer name is another channel.
     append(&hub, "test.keep.not", 1);
     let two = append(&hub, "test.also", 2);
     let text = read_sse(resp, |t| t.contains(&format!("id: {two}"))).await;

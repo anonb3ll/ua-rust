@@ -261,9 +261,8 @@ const REFERENCES: &[Reference] = &[
 /// reference.
 const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 
-/// Hub-internal service sender labels (`docs/organization.md` §"Reserved
-/// senders", `ua-tools/src/families/messaging.rs`: `RESERVED_SENDERS` and
-/// `RESERVED_SENDER_PREFIX`): the hub writes these directly into
+/// Hub-internal service sender labels (`docs/organization.md` §3, "Names the
+/// hub keeps for itself"): the hub writes these directly into
 /// `message_index.sender` via `send_system` without an `agents` row.
 ///
 /// Exempt on `message_index.sender` only — never on recipients, task claims,
@@ -271,6 +270,78 @@ const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 pub fn is_hub_reserved_sender(name: &str) -> bool {
     name.eq_ignore_ascii_case("pr-watch")
         || (name.len() > 4 && name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hub-")))
+}
+
+/// Whether `name` is kept for the hub's own messages, so no new agent may
+/// take it and no unverified caller may send as it: `system`, `pr-watch` and
+/// everything starting with `hub-`, ignoring ASCII case. The whole prefix is
+/// kept, so a hub sender added later is covered before it ships. The one rule
+/// for every path that creates an agent label, for `message_send` and for the
+/// importer; [`is_hub_reserved_sender`] is the narrower set the identity
+/// report exempts on stored senders.
+pub fn is_reserved_agent_label(name: &str) -> bool {
+    name.eq_ignore_ascii_case("system")
+        || name.eq_ignore_ascii_case("pr-watch")
+        || name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hub-"))
+}
+
+/// The distinct labels [`is_reserved_agent_label`] keeps for the hub that an
+/// agent already holds, in any organization: an agent row that is not retired,
+/// or an active, unexpired managed token bound to no agent (a bound one speaks
+/// as its agent's current label, whatever label the token row recorded). They
+/// were stored before the rule and keep working; `ua doctor` lists them. A
+/// default-organization token whose label `is_person` accepts is a person's,
+/// not an agent's. Empty when the tables do not exist.
+pub fn stored_reserved_labels(
+    conn: &Connection,
+    now: &str,
+    is_person: impl Fn(&str) -> bool,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let mut add = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(r) = rows.next()? {
+            if let Value::Text(s) = r.get::<_, Value>(0)?
+                && is_reserved_agent_label(&s)
+                && !(r.get::<_, bool>(1)? && is_person(&s))
+            {
+                out.insert(s);
+            }
+        }
+        Ok(())
+    };
+    if table_exists(conn, "agents")? {
+        if table_exists(conn, "agent_lifecycle")? {
+            let scoped = columns(conn, "agents")?.contains("org_id")
+                && columns(conn, "agent_lifecycle")?.contains("org_id");
+            let org = if scoped { "l.org_id = a.org_id AND" } else { "" };
+            add(
+                &format!(
+                    "SELECT a.label, 0 FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle l \
+                     WHERE {org} l.agent = a.label AND l.state = 'retired')"
+                ),
+                &[],
+            )?;
+        } else {
+            add("SELECT label, 0 FROM agents", &[])?;
+        }
+    }
+    if table_exists(conn, "agent_tokens")? {
+        // A store not yet upgraded may have neither column: its tokens are
+        // bound to no agent and all belong to the default organization.
+        let cols = columns(conn, "agent_tokens")?;
+        let unbound = if cols.contains("agent_id") { "agent_id IS NULL" } else { "1" };
+        let default_org = if cols.contains("org_id") { "org_id = ?2" } else { "?2 IS NOT NULL" };
+        add(
+            &format!(
+                "SELECT agent_label, {default_org} FROM agent_tokens WHERE status = 'active' \
+                 AND (expires_at IS NULL OR expires_at > ?1) AND {unbound}"
+            ),
+            &[&now, &ua_core::DEFAULT_ORG],
+        )?;
+    }
+    Ok(out)
 }
 
 /// Whether a stored name passes the rule for a new name of `kind`
@@ -772,30 +843,47 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
     }
     // Ledger order is `seq`; a store without it (a Python hub source, which
     // `ua import python-hub` points here) is read in rowid order, and an
-    // event without a `ulid` is named by its rowid.
+    // event without a `ulid` is named by its rowid. When `event_log` has an
+    // `org_id` column, key events by `(org_id, folded_label)` so one
+    // organization's registration or forget never flags a same-named agent in
+    // another organization; when absent (a legacy Python-hub DB), fall back to
+    // label-only matching across rows.
     let log_cols = columns(conn, "event_log")?;
     let order = if log_cols.contains("seq") { "seq" } else { "rowid" };
     let id = if log_cols.contains("ulid") { "ulid" } else { "'rowid:' || rowid" };
+    let has_log_org = log_cols.contains("org_id");
+    let log_org = if has_log_org { "org_id" } else { "NULL" };
     let mut stmt = conn.prepare(&format!(
         "SELECT {order}, CAST({id} AS TEXT), created_at, channel = 'agent.lifecycle', \
                 CASE WHEN channel = 'agent.lifecycle' THEN json_extract(payload, '$.agent') \
-                     ELSE json_extract(payload, '$.label') END \
+                     ELSE json_extract(payload, '$.label') END, \
+                {log_org} \
          FROM event_log \
          WHERE (channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten') \
             OR channel = 'agent.agent.registered' \
          ORDER BY {order}"
     ))?;
-    // By folded label: (ulid, at, is_forget), in ledger (`seq`) order.
-    let mut events: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    // By (Some(org_id) when event_log has org_id else None, folded label):
+    // (ulid, at, is_forget), in ledger (`seq`) order.
+    type ReuseEventKey = (Option<String>, String);
+    type ReuseEventRow = (String, String, bool);
+    let mut events: BTreeMap<ReuseEventKey, Vec<ReuseEventRow>> = BTreeMap::new();
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(1)?, r.get::<_, Value>(2)?, r.get::<_, bool>(3)?, r.get::<_, Value>(4)?))
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, Value>(2)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, Value>(4)?,
+            r.get::<_, Value>(5)?,
+        ))
     })?;
     for row in rows {
-        let (ulid, at, is_forget, label) = row?;
-        // A value that is not text names no label (and no time). Outside
-        // the default organization the hub writes no label into the event.
+        let (ulid, at, is_forget, label, ev_org) = row?;
+        // A value that is not text names no label (and no time).
         if let (Ok(label), Ok(at)) = (name_of(label), name_of(at)) {
-            events.entry(label.to_ascii_lowercase()).or_default().push((ulid, at, is_forget));
+            let org_key =
+                has_log_org.then(|| org_of(ev_org).unwrap_or_else(|| ua_core::DEFAULT_ORG.to_string()));
+            events.entry((org_key, label.to_ascii_lowercase())).or_default().push((ulid, at, is_forget));
         }
     }
     if events.is_empty() {
@@ -816,11 +904,13 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
         ))
     })? {
         let (rowid, label, created, row_org, has_id) = row?;
-        let default_org = org_of(row_org).as_deref() == Some(ua_core::DEFAULT_ORG);
+        let row_org_str = org_of(row_org).unwrap_or_else(|| ua_core::DEFAULT_ORG.to_string());
+        let default_org = row_org_str == ua_core::DEFAULT_ORG;
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
         };
-        let Some(history) = events.get(&label.to_ascii_lowercase()) else {
+        let lookup_key = (has_log_org.then_some(row_org_str), label.to_ascii_lowercase());
+        let Some(history) = events.get(&lookup_key) else {
             continue;
         };
         let earlier = |at: &str, is_forget: bool| -> bool {
@@ -1132,6 +1222,65 @@ mod tests {
         assert_eq!(claimed.dangling.names, ["hub-approvals", "pr-watch"]);
     }
 
+    #[test]
+    fn labels_kept_for_the_hub_are_matched_whole_or_by_prefix_in_any_case() {
+        for kept in ["system", "System", "pr-watch", "PR-Watch", "hub-node", "HUB-anything", "hub-"] {
+            assert!(is_reserved_agent_label(kept), "{kept}");
+        }
+        for free in ["", "hub", "hubble-1", "my-hub-node", "systems", "pr-watcher", "Ré—Bot", "builder-1"]
+        {
+            assert!(!is_reserved_agent_label(free), "{free}");
+        }
+    }
+
+    #[test]
+    fn stored_reserved_labels_lists_live_agents_and_tokens_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        let person = |l: &str| l == "hub-owner";
+        assert!(stored_reserved_labels(&conn, "2026-01-01", person).unwrap().is_empty(), "no tables yet");
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT, org_id TEXT NOT NULL);
+             CREATE TABLE agent_lifecycle (agent TEXT COLLATE NOCASE, org_id TEXT NOT NULL, state TEXT);
+             CREATE TABLE agent_tokens (agent_label TEXT, status TEXT, expires_at TEXT, org_id TEXT, agent_id TEXT);
+             INSERT INTO agents VALUES ('hub-live', 'default'), ('Hub-Gone', 'default'), ('builder-1', 'default'),
+                 ('hub-paused', 'org-b');
+             INSERT INTO agent_lifecycle VALUES ('hub-gone', 'default', 'retired'), ('hub-live', 'org-b', 'retired'),
+                 ('hub-paused', 'org-b', 'paused');
+             INSERT INTO agent_tokens VALUES ('hub-token', 'active', NULL, 'default', NULL),
+                 ('hub-old', 'revoked', NULL, 'default', NULL), ('hub-past', 'active', '2020-01-01', 'default', NULL),
+                 ('builder-2', 'active', NULL, 'default', NULL), ('hub-renamed', 'active', NULL, 'default', 'agt_1'),
+                 ('hub-owner', 'active', NULL, 'default', NULL);",
+        )
+        .unwrap();
+        let got = |person: &dyn Fn(&str) -> bool| -> Vec<_> {
+            stored_reserved_labels(&conn, "2026-01-01", person).unwrap().into_iter().collect()
+        };
+        assert_eq!(got(&person), ["hub-live", "hub-paused", "hub-token"]);
+        // Only the default organization has hub owners, and an agent row
+        // under a person's name is still an agent's.
+        conn.execute("UPDATE agent_tokens SET org_id = 'org-b' WHERE agent_label = 'hub-owner'", []).unwrap();
+        assert_eq!(got(&person), ["hub-live", "hub-owner", "hub-paused", "hub-token"]);
+        assert_eq!(got(&|_| true), ["hub-live", "hub-owner", "hub-paused"]);
+    }
+
+    /// `ua doctor` also reads a store a newer build has not upgraded yet, whose
+    /// tables have neither `org_id` nor `agent_id`.
+    #[test]
+    fn stored_reserved_labels_reads_a_store_from_before_organizations() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT);
+             CREATE TABLE agent_lifecycle (agent TEXT COLLATE NOCASE, state TEXT);
+             CREATE TABLE agent_tokens (agent_label TEXT, status TEXT, expires_at TEXT);
+             INSERT INTO agents VALUES ('hub-live'), ('hub-gone');
+             INSERT INTO agent_lifecycle VALUES ('hub-gone', 'retired');
+             INSERT INTO agent_tokens VALUES ('hub-old', 'active', NULL), ('hub-owner', 'active', NULL);",
+        )
+        .unwrap();
+        let got = stored_reserved_labels(&conn, "2026-01-01", |l| l == "hub-owner").unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["hub-live", "hub-old"]);
+    }
+
     /// A store with `agents` and the ledger, for the forget-and-reuse and
     /// budget checks.
     fn ledgered() -> Connection {
@@ -1251,6 +1400,88 @@ mod tests {
         let with_ids = forget_reuse(&conn, true).unwrap();
         assert_eq!((with_ids.count, with_ids.dangling.count), (1, 0), "{with_ids:?}");
         assert_eq!(with_ids.forget_events, [forget]);
+    }
+
+    /// `#3431` Part B regression: once non-default organizations record their
+    /// own labels in `event_log` (with `org_id`), an earlier registration or
+    /// forget in `org-b` must NOT flag a later `default` agent with the same
+    /// label as a reuse candidate, while `org-b`'s own forget-and-reuse stays
+    /// isolated to `org-b`.
+    #[test]
+    fn org_b_events_do_not_flag_default_same_name_agent_as_reuse_candidate() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT NOT NULL, org_id TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE event_log (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ulid TEXT NOT NULL,
+                 channel TEXT NOT NULL,
+                 payload TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 org_id TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        const T0: &str = "2026-01-01T00:00:00+00:00";
+        const T1: &str = "2026-01-02T00:00:00+00:00";
+        const T2: &str = "2026-01-03T00:00:00+00:00";
+        // org-b registers `shared-x` at T0, forgets it at T1, and re-registers at T2.
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01BREG00000000000000000001",
+                "agent.agent.registered",
+                r#"{"label":"shared-x"}"#,
+                T0,
+                "org-b"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01BFORGET00000000000000002",
+                "agent.lifecycle",
+                r#"{"kind":"lifecycle.forgotten","agent":"shared-x"}"#,
+                T1,
+                "org-b"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01BREG00000000000000000003",
+                "agent.agent.registered",
+                r#"{"label":"shared-x"}"#,
+                T2,
+                "org-b"
+            ],
+        )
+        .unwrap();
+        // default registers its first-ever `shared-x` at T2 (must NOT be flagged by org-b's history).
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01DREG00000000000000000004",
+                "agent.agent.registered",
+                r#"{"label":"shared-x"}"#,
+                T2,
+                "default"
+            ],
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO agents (label, org_id, created_at) VALUES
+                 ('shared-x', 'default', '{T2}'),
+                 ('shared-x', 'org-b',   '{T2}');"
+        ))
+        .unwrap();
+
+        let candidates = forget_reuse_candidates(&conn).unwrap();
+        assert_eq!(candidates.len(), 1, "only org-b's reused row is a candidate: {candidates:?}");
+        assert_eq!(candidates[0].rowid, 2, "default's row (rowid 1) must not be flagged: {candidates:?}");
+        assert_eq!(candidates[0].label, "shared-x");
     }
 
     #[test]

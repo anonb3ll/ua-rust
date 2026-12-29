@@ -959,3 +959,147 @@ vectors (`primitives.json`), pinned RFC 6962 Merkle primitive vectors
 (`merkle.json`), Merkle trust pins (`trust/`), plus deterministic `v4` bundle
 vectors (`bundles/` and `expected.json`) signed with the published
 `k-fixture-1` test seed (`0x42 * 32`).
+
+## 15. Bundle format v5 (`ua.evidence.bundle.v5`), `policy_trace`, and `attempt_trace`
+
+`ua.evidence.bundle.v5` is an additive opt-in bundle format beside `v1`–`v4`
+(which stay immutable; default export remains `v3`). It inherits every `v4`
+rule (RFC 8785 safe-integer JCS, strict 64-lowercase-hex `manifest.files`
+digests, DSSE v1.0 + in-toto Statement v1 in `attestation.dsse.json`, and
+optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
+
+- `manifest.format` = `"ua.evidence.bundle.v5"`.
+- in-toto Statement `predicateType` = `"https://anonb3ll.dev/evidence/bundle/v5"`.
+- **Explicit labeling of `v1`–`v4` time-inferred fields (R7):** In `v1`–`v4`
+  bundles, `ArtifactIndexEntry.policy_revision`, `.run_id`, and `.attempt`
+  (and `Receipt.policy_revision`) are populated by time-based inference at
+  export time (`PolicyTimeline` at `recorded_at` and latest run `<= recorded_at`).
+  `v1`–`v4` bundles MUST NOT carry `v5` `recorded_policy_*` or
+  `recorded_run_*` (`recorded_run_id`, `recorded_attempt`, `recorded_fence`,
+  `recorded_binding_origin`) fields on `artifacts/index.json`
+  (`invalid_artifacts_index`, exit `1`). When checked for provenance
+  (`--require-proven-match`), every `v1`–`v4` bundle resolves both
+  `policy_trace` and `attempt_trace` to the single pinned answer
+  `missing-legacy` (`inferred_pre_v5_bundle`, exit `2`) and is never upgraded
+  to `proven-match`.
+- **Recorded policy bindings in `v5`:** Clear `agent.git.merged`,
+  `agent.github.policy_authorization.{recorded,consumed}`, and
+  `agent.approval.{requested,resolved,consumed}` events carry recorded
+  `policy_document_sha256`, optional `policy_revision`, and closed
+  `policy_binding_mode` (`config_revision`, `unregistered_drift`,
+  `unregistered_builtin`, `legacy_label_only`). Historical pre-S1 approval rows
+  with `NULL` `policy_digest` remain spendable under `legacy_label_only` and
+  resolve to `missing-legacy` offline rather than failing closed on upgrade.
+  `artifacts/index.json` entries in `v5` MAY carry matching
+  `recorded_policy_revision`, `recorded_policy_document_sha256`,
+  `recorded_policy_binding_mode`, `recorded_policy_authorization_id`, and
+  `recorded_approval_id` fields, which the verifier checks against
+  `agent.git.merged`.
+- **Recorded run-attempt bindings in `v5` (R5/R6):** Clear
+  `agent.dispatch.transition`, `agent.deliverable.revised`,
+  `agent.git.merged`, `agent.github.pr_merged`, and
+  `agent.github.policy_authorization.{recorded,consumed}` events carry recorded
+  run-attempt provenance (`run_id`, positive `attempt`, positive `fence`, and
+  closed `binding_origin`: `run_credential`, `live_run`,
+  `carried_from_revision`, or `operator_cited`). `artifacts/index.json` entries
+  in `v5` MAY carry matching `recorded_run_id`, `recorded_attempt`,
+  `recorded_fence`, and `recorded_binding_origin` fields populated from clear
+  `agent.git.merged` / `agent.github.pr_merged` rows, which the verifier checks
+  against the merge event.
+- **Offline `policy_trace` (emitted by default on `v5`; `v1`–`v3` verdict JSON
+  unchanged without `--require-proven-match`):** Resolves to a closed
+  four-state enum. The canonical `policy_document_sha256` digest is the
+  identity: revision numbers may differ across lifecycle events when the
+  canonical policy document is identical (for example, a comment-only capture
+  or a rollback to an identical policy document, or capturing an uncaptured
+  policy between request and consume).
+  - `proven-match` (`independently_verified: true`): `v5` `hub` bundle where
+    `agent.git.merged` and its referenced authorization/approval events agree
+    on `policy_document_sha256`, `PolicyTimeline` confirms a captured policy
+    revision with that exact canonical digest was in force at both decision
+    and spend (including when decision and spend carry different revision
+    numbers whose canonical documents share the same digest), and the clear
+    `document` in `policy/revisions.json` recomputes to
+    `policy_document_sha256`.
+  - `hub-assertion` (`independently_verified: false`): digests agree, but
+    independent proof is unavailable because (a) the bundle is an `org` bundle
+    withholding `PolicyRevisionRecord.document`
+    (`org_bundle_policy_withheld`), (b) any lifecycle step ran under
+    `unregistered_drift` or `unregistered_builtin` (including an approval
+    requested under `unregistered_drift` before the identical policy file was
+    captured), (c) the merge is forge-reported (`forge_merge_assertion`),
+    (d) a corroborating lifecycle or `agent.config.revision` event sits
+    outside an incremental/windowed bundle's range starting after genesis
+    (`outside_bundle_window`), (e) a redacted hash-only stub precedes the
+    merge so the verifier cannot distinguish a redacted corroborating event
+    from an omitted one (`redacted_corroborating_event`), or (f) bundle
+    authorship is not verified (unsigned or untrusted key,
+    `bundle_authorship_unverified`; mismatches still refuse with exit `1`).
+  - `mismatch` (`independently_verified: false`, always exits `1`): digest
+    recomputation fails, recorded/consumed/merge digests disagree, an
+    `artifacts/index.json` entry carrying `recorded_policy_*` fields has no
+    matching clear `agent.git.merged` row or disagrees with it
+    (`artifact_policy_binding_mismatch`, never softened), required
+    corroborating ledger events are missing inside a full-range unredacted
+    bundle, a revision with a different digest was in force at decision/spend,
+    or a cross-org / wrong-head splice occurred.
+  - `missing-legacy` (`independently_verified: false`): historical
+    `legacy_label_only` / unbound merge, no released artifact, or a `v1`–`v4`
+    time-inferred bundle (`inferred_pre_v5_bundle`).
+- **Offline `attempt_trace` (emitted by default on `v5`; `v1`–`v3` verdict JSON
+  unchanged without `--require-proven-match`):** Resolves to the same closed
+  four-state enum. Unlike `policy_trace`, every corroborating row
+  (`agent.dispatch.transition`, `agent.deliverable.revised`,
+  `agent.git.merged`, and `agent.github.policy_authorization.{recorded,consumed}`)
+  is organization-scoped, so both `hub` and `org` `v5` bundles can independently
+  achieve `proven-match`.
+  - `proven-match` (`independently_verified: true`): `v5` `hub` or `org` bundle
+    with verified authorship where clear `agent.git.merged` carries a
+    non-`operator_cited` `(run_id, attempt, fence, binding_origin)` tuple,
+    corroborated in the same organization by an earlier bound
+    `agent.deliverable.revised` (strictly preceding the merge and carrying the
+    matching tuple) for the same `(task_id, head_sha)`, by an
+    `agent.dispatch.transition` row strictly preceding that bound revision
+    proving `(run_id, attempt, fence)` existed for `task_id` without a higher
+    fence already superseding it before that revision, and by any referenced
+    `agent.github.policy_authorization.{recorded,consumed}` rows agreeing on
+    `(run_id, attempt, fence)` with non-`operator_cited` origin. When no bound
+    pre-merge revision exists (unbound or absent revision), transition
+    existence is checked before the merge (without applying the
+    prior-higher-fence check against the merge) and the trace caps at
+    `hub-assertion` while still refusing conflicting attempt/fence pairs,
+    wrong task, and cross-org splices.
+  - `hub-assertion` (`independently_verified: false`): records agree, but
+    independent proof is unavailable because (a) any corroborating event used
+    `binding_origin = "operator_cited"` (`operator_cited_attempt`, never
+    upgraded by carry-forward, including when no prior revision exists), (b) a
+    merge cited a live run (`live_run` or `run_credential`) against an unbound
+    or absent deliverable revision (`uncorroborated_revision_attempt`, while
+    still refusing any visible contradiction or mismatched revision tuple as
+    `mismatch`), (c) the merge is forge-reported (`forge_merge_assertion`),
+    (d) a corroborating revision or dispatch transition sits outside a windowed
+    bundle (`outside_bundle_window`), (e) a redacted hash-only stub precedes
+    the merge (`redacted_corroborating_event`), or (f) bundle authorship is not
+    verified (`bundle_authorship_unverified`; mismatches still refuse with
+    exit `1`).
+  - `mismatch` (`independently_verified: false`, always exits `1`): closed
+    reason set `artifact_attempt_binding_mismatch` (an `artifacts/index.json`
+    entry carrying `recorded_run_*` fields has no matching merge or disagrees
+    with it — never softened in windowed/redacted bundles), `artifact_mismatch`
+    (revision commit disagrees with merge `head`), `attempt_fence_mismatch`
+    (cited fence disagrees or was already superseded by a higher fence before
+    the revision), `attempt_org_mismatch` (cross-org splice),
+    `attempt_task_mismatch` (dispatch run belongs to another task),
+    `missing_dispatch_transition` / `missing_revision_event` (dropped
+    corroborating ledger row inside a full-range unredacted bundle), or
+    `run_attempt_mismatch` (disagreeing or malformed tuple across merge,
+    authorization, and revision).
+  - `missing-legacy` (`independently_verified: false`): unbound historical or
+    non-dispatch merge, no released artifact, or a `v1`–`v4` time-inferred
+    bundle (`inferred_pre_v5_bundle`).
+- **`--require-proven-match`:** Any `mismatch` on either `policy_trace` or
+  `attempt_trace` exits `1` (`Refused`); otherwise exit `0` requires BOTH
+  `policy_trace` AND `attempt_trace` to be `proven-match`. Any `hub-assertion`
+  or `missing-legacy` on either trace (including `v1`–`v4` bundles and `org`
+  `v5` bundles whose policy document is withheld) exits `2`
+  (`proven_match_required`).

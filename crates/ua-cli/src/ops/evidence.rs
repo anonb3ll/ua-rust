@@ -29,12 +29,12 @@ use ua_store::evidence::{
 };
 use ua_store::evidence_bundle::{
     ATTESTATION_DSSE_FILE, BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, BUNDLE_FORMAT_V4,
-    BundleCheckpointFile, BundleExportFormat, BundleManifest, BundleVerifyTrust,
-    CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, ExportAnchor,
-    ExportBundleOptions, LEGACY_MANIFEST_SIG_FILE, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES,
-    PinnedHubHead, PinnedMerkleHead, PinnedOrgHead, build_v4_attestation_statement,
-    compute_org_window_checkpoint, ed25519_public_key_hex_to_pem, export_bundle_anchored,
-    is_known_bundle_format, is_strict_lower_sha256_hex, load_verified_hub_cross_check,
+    BUNDLE_FORMAT_V5, BundleCheckpointFile, BundleExportFormat, BundleManifest, BundleVerifyTrust,
+    CANONICALIZATION_RFC8785_JCS, DSSE_PAYLOAD_TYPE_IN_TOTO, ExportAnchor, ExportBundleOptions,
+    LEGACY_MANIFEST_SIG_FILE, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedMerkleHead,
+    PinnedOrgHead, build_v4_attestation_statement, compute_org_window_checkpoint,
+    default_predicate_type_for_format, ed25519_public_key_hex_to_pem, export_bundle_anchored,
+    is_jcs_bundle_format, is_known_bundle_format, is_strict_lower_sha256_hex, load_verified_hub_cross_check,
     parse_ssh_ed25519_public_key, sha256_hex, sign_dsse_ed25519, snapshot_checkpoint, snapshot_load,
     to_canonical_bytes, to_jcs_bytes, verify_bundle_dir, verify_v4_bundle_file_jcs,
 };
@@ -110,12 +110,12 @@ pub enum EvidenceCmd {
         /// Output directory for the bundle (must not exist or must be empty).
         #[arg(long)]
         out: PathBuf,
-        /// Bundle format (`v3` default; `v4` opt-in for RFC 8785 JCS + offline
-        /// DSSE/in-toto signing).
+        /// Bundle format. Use `--format v5` for recorded policy bindings.
+        /// Both v4 and v5 use RFC 8785 JCS and offline DSSE/in-toto signing.
         #[arg(long, default_value = "v3")]
         format: String,
         /// Opt-in RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
-        /// `ua.evidence.merkle.v1`). Requires `--format v4`.
+        /// `ua.evidence.merkle.v1`). Requires `--format v4` or `--format v5`.
         #[arg(long, default_value_t = false)]
         merkle: bool,
         /// Optional exclusive start global `seq` for incremental `hub` exports.
@@ -148,8 +148,8 @@ pub enum EvidenceCmd {
         checkpoint_file: Option<PathBuf>,
         /// Exported evidence bundle directory to sign offline. Recomputes
         /// `manifest.json`'s digest and verifies every file hash before
-        /// writing `manifest.sig` (or `--out`). Mutually exclusive with
-        /// `--checkpoint-file`.
+        /// writing `attestation.dsse.json` for v4/v5 or `manifest.sig` for
+        /// earlier formats. Mutually exclusive with `--checkpoint-file`.
         #[arg(long, conflicts_with = "checkpoint_file")]
         bundle: Option<PathBuf>,
         /// The JSON reply of `handoff_receipt_grant`. Recomputes the
@@ -161,8 +161,8 @@ pub enum EvidenceCmd {
         /// display its head and verify continuity before signing the new one.
         #[arg(long)]
         prev_checkpoint: Option<PathBuf>,
-        /// Write the signature hex to this file (for `--checkpoint-file`,
-        /// defaults to stdout; for `--bundle`, defaults to `<bundle>/manifest.sig`).
+        /// Override the output path. Checkpoint signatures default to stdout.
+        /// Bundle signatures or DSSE envelopes default to the bundle directory.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -218,11 +218,11 @@ pub enum EvidenceCmd {
         /// `--anchor-key`, which pins the checkpoint signing key.
         #[arg(long = "git-anchor-key")]
         git_anchor_keys: Vec<String>,
-        /// For `--bundle` (`v4` Merkle bundles): verifier-pinned prior RFC 6962
+        /// For `--bundle` (v4/v5 Merkle bundles): verifier-pinned prior RFC 6962
         /// Merkle tree size. Requires `--pinned-merkle-root`.
         #[arg(long, requires = "pinned_merkle_root")]
         pinned_merkle_size: Option<u64>,
-        /// For `--bundle` (`v4` Merkle bundles): verifier-pinned prior RFC 6962
+        /// For `--bundle` (v4/v5 Merkle bundles): verifier-pinned prior RFC 6962
         /// Merkle root hash (64 lowercase hex). Requires `--pinned-merkle-size`.
         #[arg(long, requires = "pinned_merkle_size")]
         pinned_merkle_root: Option<String>,
@@ -472,9 +472,9 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             git_anchor_ref,
         } => {
             let export_format = BundleExportFormat::parse(&format).map_err(|e| anyhow::anyhow!("{e}"))?;
-            if merkle && export_format != BundleExportFormat::V4 {
+            if merkle && !export_format.is_jcs() {
                 anyhow::bail!(
-                    "opt-in --merkle checkpoints are only supported for ua.evidence.bundle.v4 (pass --format v4)"
+                    "opt-in --merkle checkpoints are only supported for ua.evidence.bundle.v4 or v5 (pass --format v4 or --format v5)"
                 );
             }
             let anchor = match (git_anchor_repo.as_deref(), git_anchor_ref.as_deref()) {
@@ -1095,7 +1095,7 @@ pub fn run_key_export_pem(
 /// database. Recomputes `manifest.json`'s digest, refuses symlinks/path
 /// traversal/oversized files, verifies every hashed file listed in
 /// `manifest.files`, displays summary fields on stderr, and writes
-/// `manifest.sig` (for `v1`–`v3`) or `attestation.dsse.json` (for `v4`), or
+/// `manifest.sig` (for `v1`–`v3`) or `attestation.dsse.json` (for v4/v5), or
 /// `--out`.
 pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -> anyhow::Result<()> {
     let root_meta = std::fs::symlink_metadata(bundle_dir)
@@ -1112,16 +1112,17 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         .with_context(|| format!("parsing bundle manifest {}", bundle_dir.join("manifest.json").display()))?;
     if !is_known_bundle_format(&manifest.format) {
         anyhow::bail!(
-            "unsupported bundle format {:?} in {} (expected {:?}, {:?}, {:?}, or {:?})",
+            "unsupported bundle format {:?} in {} (expected {:?}, {:?}, {:?}, {:?}, or {:?})",
             manifest.format,
             bundle_dir.join("manifest.json").display(),
             BUNDLE_FORMAT_V1,
             BUNDLE_FORMAT_V2,
             BUNDLE_FORMAT,
-            BUNDLE_FORMAT_V4
+            BUNDLE_FORMAT_V4,
+            BUNDLE_FORMAT_V5
         );
     }
-    let is_v4 = manifest.format == BUNDLE_FORMAT_V4;
+    let is_v4 = is_jcs_bundle_format(&manifest.format);
     if is_v4 {
         if manifest.canonicalization.as_deref() != Some(CANONICALIZATION_RFC8785_JCS) {
             anyhow::bail!(
@@ -1202,30 +1203,27 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         );
     }
 
-    if manifest.format == BUNDLE_FORMAT_V4 {
+    if is_jcs_bundle_format(&manifest.format) {
+        let predicate_type = default_predicate_type_for_format(&manifest.format);
         let key_id = cp_file.checkpoint.key_id.trim();
         if key_id.is_empty() {
-            anyhow::bail!("refusing to sign v4 bundle: ledger/checkpoint.json carries an empty key_id");
+            anyhow::bail!("refusing to sign v4/v5 bundle: ledger/checkpoint.json carries an empty key_id");
         }
         let (signing_key, public_key) = load_signing_key(key_file)?;
-        let statement = build_v4_attestation_statement(
-            &manifest,
-            &manifest_bytes,
-            &cp_file,
-            DEFAULT_UA_V4_PREDICATE_TYPE,
-        )
-        .map_err(|e| anyhow::anyhow!("building v4 in-toto statement: {e}"))?;
+        let statement = build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, predicate_type)
+            .map_err(|e| anyhow::anyhow!("building v4/v5 in-toto statement: {e}"))?;
         let payload_bytes =
-            to_jcs_bytes(&statement).map_err(|e| anyhow::anyhow!("canonicalizing v4 statement: {e}"))?;
+            to_jcs_bytes(&statement).map_err(|e| anyhow::anyhow!("canonicalizing statement: {e}"))?;
         let envelope = sign_dsse_ed25519(&signing_key, key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
         let envelope_bytes =
             to_jcs_bytes(&envelope).map_err(|e| anyhow::anyhow!("canonicalizing DSSE envelope: {e}"))?;
 
         eprintln!(
-            "signing v4 evidence bundle (DSSE + in-toto statement, manifest and file hashes verified locally):"
+            "signing {} evidence bundle (DSSE + in-toto statement, manifest and file hashes verified locally):",
+            manifest.format
         );
         eprintln!("  format:            {}", manifest.format);
-        eprintln!("  predicate_type:    {DEFAULT_UA_V4_PREDICATE_TYPE}");
+        eprintln!("  predicate_type:    {predicate_type}");
         eprintln!("  class:             {}", manifest.class.as_str());
         if let Some(org_id) = &manifest.org_id {
             eprintln!("  org_id:            {org_id}");
@@ -1262,7 +1260,7 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
                 "checkpoint_id": cp_file.checkpoint.checkpoint_id,
                 "key_id": key_id,
                 "digest": recomputed,
-                "predicate_type": DEFAULT_UA_V4_PREDICATE_TYPE,
+                "predicate_type": predicate_type,
                 "attestation_sha256": sha256_hex(&envelope_bytes),
                 "out": target.display().to_string(),
             })

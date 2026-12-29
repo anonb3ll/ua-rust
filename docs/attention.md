@@ -1,8 +1,6 @@
 # People and agents working in parallel
 
-> **Status.** Design for epic #3404. Slices 1 to 3 are built. Slice 4 is not:
-> it changes what an approver is shown, so the maintainer reads it at its exact
-> version.
+> **Status.** Design for epic #3404. All four slices are built.
 
 One person runs several agents at once. The hub coordinates the agents well,
 but it does not look after the person's attention. Three things are missing:
@@ -138,7 +136,10 @@ withdraw.
 combines three sources for a verified person:
 
 1. pending approvals the caller may approve, by the checks `approval_resolve`
-   makes (it decides again when the person acts);
+   makes (it decides again when the person acts). A person whose profile has no
+   `approval_resolve` gets a total of 0. The list does not read the policy
+   file: a policy that denies `approval_resolve` refuses the decision, not the
+   row;
 2. open questions;
 3. tasks whose `next_owner` is that person, or whose lane is `operator-only`,
    and that are not finished, parked or archived.
@@ -159,20 +160,47 @@ buttons; one click never covers two of them. Another agent's words are shown
 with their text direction isolated. When nobody could be told of an answer, the
 page says so.
 
+Who may decide is the rule of `approval_resolve`, in the browser too: in an
+organization other than the default one, a person whose role is in its
+`approval_roles` and whose profile allows the tool. The default
+`allowed_profiles` of a new organization give its owner `lead`, which does not,
+so a hub owner must allow a wider profile there first. The approval's own page says
+beforehand why a person may not approve it. A person whose access is read only
+(an auditor, or an owner of a suspended organization) or whose profile leaves
+out the queue reads the approvals below it and is told that nothing waits for
+them.
+
 The page keeps one live stream, which names the approval, question and task
 events it needs (`/api/events/stream?channels=…`), and the polling fallback.
+A trailing `*` makes a name a prefix there, as in `event_log_query`.
 Task events refresh the queue at most every 15 seconds.
 
 ## Slice 4: approvals that explain themselves
 
-`ApprovalRow.display` already carries display-only detail for some tools. This
-slice adds it for the gated tools that show only an id today, starting with
-`task_delete`: the title, status and number of subtasks of the row that would
-go. The approver also sees the requester's session, its task and its `doing`
-line, marked as the agent's own words.
+`ApprovalRow.display` already carries display-only detail for some tools. A
+pending approval now adds two parts to it, on the list (`approval_pending`) and
+on the approval's own page:
 
-The approval still binds the payload alone. `display` is never compared, and a
-row that cannot be read is shown as "not found", not left out.
+- `effect`: what the call would change now, for a gated tool whose arguments
+  are only an id. `task_delete` is the first: the title and status of the task
+  and the number of subtasks that would go with it, counted by the walk the
+  delete itself uses. A task that is gone, or is another organization's, is
+  shown as "not found".
+- `requester`: the live sessions of the agent that asked, each with its task
+  and its `doing` line, marked untrusted and shown as the agent's own words.
+  They are found by the agent id the approval recorded, never by label. The
+  approval does not record which session asked, so the page says how many there
+  are and never picks one. An approval without a recorded agent id has no such
+  part.
+
+Whoever may read an approval in their organization sees both parts, because
+they explain what is being approved. That includes a custom profile with
+`approval_pending` but without `task_list` or `session_list`.
+
+The approval still binds the payload alone. Neither part is stored or compared,
+and both are read when the page loads, so they can change before the decision.
+A part that cannot be read says so and does not hide the approval. The code
+that decides or uses an approval reads the row without them.
 
 ## Measuring it
 

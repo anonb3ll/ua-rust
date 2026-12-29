@@ -51,10 +51,14 @@ use tokio_util::sync::CancellationToken;
 use ua_core::{ActorKind, Caller, Config, Profile, UaError, identity::Transport};
 use ua_server::AppState;
 use ua_server::auth::{caller_for, resolve_bearer_blocking};
-use ua_store::evidence::TrustAnchor;
+use ua_store::evidence::{Checkpoint, CheckpointClass, TrustAnchor, checkpoint_attach, checkpoint_write};
 use ua_store::evidence_bundle::{
-    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, BundleVerifyTrust, CLASS_UNLISTED_PAYLOAD,
-    ClaimStatus, EvidenceRow, sha256_hex as bundle_sha256_hex, to_canonical_bytes, verify_bundle_dir,
+    ATTESTATION_DSSE_FILE, BundleCheckpointFile, BundleExportFormat, BundleLedgerEvent, BundleManifest,
+    BundleVerifyTrust, CLASS_UNLISTED_PAYLOAD, ClaimStatus, DSSE_PAYLOAD_TYPE_IN_TOTO, EvidenceRow,
+    ExportBundleOptions, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, TraceResult,
+    build_v4_attestation_statement, default_predicate_type_for_format, export_bundle, is_jcs_bundle_format,
+    serialize_bundle_json, sha256_hex as bundle_sha256_hex, sign_dsse_ed25519, snapshot_checkpoint,
+    to_canonical_bytes, to_jcs_bytes, verify_bundle_dir, verify_bundle_dir_with_options,
 };
 use ua_tools::ci::{CiOutcome, CiRun, CiVerifier, Verdict, VerifyFuture};
 use ua_tools::families::dispatch::reap_expired_leases;
@@ -525,6 +529,13 @@ impl Scenario {
         let ws = Scratch::new("ws");
         init_repo(&ws.0);
         let mut cfg = Config::for_home(&home.0);
+        let policy_path = home.0.join("factory-policy.yaml");
+        std::fs::write(
+            &policy_path,
+            "rules:\n  - {name: allow_factory, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
+        cfg.policy_file = Some(policy_path);
         cfg.workspace = Some(ws.0.clone());
         let org_ws = if org != ua_core::DEFAULT_ORG {
             let dir = Scratch::new("ws-org");
@@ -793,6 +804,7 @@ enum Grant {
 #[derive(Default)]
 struct Ctx {
     task: i64,
+    run_id: String,
     head: String,
     worktree: String,
     branch: String,
@@ -968,6 +980,24 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         .await;
     cx.builder_session = session["session_id"].as_str().unwrap().to_string();
     s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    // Dispatch the task to builder-1, interrupt attempt 1, and resume attempt 2
+    // (fence 2) so the recorded deliverable revision is bound to a live run
+    // attempt that carries through handoff, authorization, and merge.
+    let dispatched = s
+        .gated(&s.builder(), "dispatch_task", json!({ "task_id": cx.task, "agent": "builder-1" }))
+        .await
+        .expect("dispatch_task for scenario task");
+    cx.run_id = dispatched["run_id"].as_str().unwrap().to_string();
+    s.sql(&format!(
+        "UPDATE dispatch_runs SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{}'",
+        cx.run_id
+    ));
+    reap_expired_leases(s.hub()).expect("reap expired lease for scenario task");
+    let resumed = s
+        .gated(&s.builder(), "dispatch_resume", json!({ "run_id": cx.run_id }))
+        .await
+        .expect("dispatch_resume for scenario task");
+    assert_eq!(resumed["fence"], 2);
     let recorded = async {
         let made = s
             .ok(
@@ -981,7 +1011,12 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
             .ok(
                 &s.builder(),
                 "deliverable_revise",
-                json!({ "deliverable_id": id, "commit": cx.head, "summary": "first version" }),
+                json!({
+                    "deliverable_id": id,
+                    "commit": cx.head,
+                    "summary": "first version",
+                    "run_id": cx.run_id,
+                }),
             )
             .await?;
         let wf = s.act_ok(&s.builder(), "task_workflow_get", json!({ "task_id": cx.task })).await?;
@@ -1523,6 +1558,12 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 // --- step 3: approve and release --------------------------------------------------------
 
 async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
+    // Capture policy revision 1 as the hub operator before recording the
+    // standing policy authorization (`#3397` S1 / `#3416`).
+    let mut hub_op = Caller::local("operator", Transport::Http);
+    hub_op.kind = ActorKind::Human;
+    hub_op.profile = Profile::Coordinator;
+    s.must(&hub_op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" })).await;
     s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
     let record = |head: &str| json!({ "repo": REPO, "head_sha": head, "task_id": cx.task, "policy_ref": "release-policy-1" });
 
@@ -2590,21 +2631,35 @@ fn sign_exported_bundle_offline(dir: &Path, sk: &SigningKey) {
     let cp_path = dir.join("ledger/checkpoint.json");
     let mut cp_file: BundleCheckpointFile =
         serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
-    let cp_digest = cp_file.checkpoint.digest();
-    cp_file.digest = cp_digest.clone();
-    cp_file.signature = Some(sign_hex_digest_offline(sk, &cp_digest));
-    let cp_bytes = to_canonical_bytes(&cp_file).unwrap();
-    std::fs::write(&cp_path, &cp_bytes).unwrap();
-
     let manifest_path = dir.join("manifest.json");
     let mut manifest: BundleManifest =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+
+    let cp_digest = cp_file.checkpoint.digest();
+    cp_file.digest = cp_digest.clone();
+    cp_file.signature = Some(sign_hex_digest_offline(sk, &cp_digest));
+    let cp_bytes = serialize_bundle_json(&cp_file, &manifest.format).unwrap();
+    std::fs::write(&cp_path, &cp_bytes).unwrap();
+
     manifest.files.insert("ledger/checkpoint.json".into(), bundle_sha256_hex(&cp_bytes));
     manifest.digest = manifest.recompute_digest().unwrap();
-    std::fs::write(&manifest_path, to_canonical_bytes(&manifest).unwrap()).unwrap();
+    let manifest_bytes = serialize_bundle_json(&manifest, &manifest.format).unwrap();
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
 
-    let sig = sign_hex_digest_offline(sk, &manifest.digest);
-    std::fs::write(dir.join("manifest.sig"), sig.as_bytes()).unwrap();
+    if is_jcs_bundle_format(&manifest.format) {
+        let pred = default_predicate_type_for_format(&manifest.format);
+        let stmt = build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, pred).unwrap();
+        let env = sign_dsse_ed25519(
+            sk,
+            &cp_file.checkpoint.key_id,
+            DSSE_PAYLOAD_TYPE_IN_TOTO,
+            &to_jcs_bytes(&stmt).unwrap(),
+        );
+        std::fs::write(dir.join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+    } else {
+        let sig = sign_hex_digest_offline(sk, &manifest.digest);
+        std::fs::write(dir.join("manifest.sig"), sig.as_bytes()).unwrap();
+    }
 }
 
 /// Recompute `manifest.files` hashes, `manifest.counts`, and `manifest.digest`
@@ -2958,10 +3013,111 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
             ))
         })(),
     );
-    card.not_built(
+    let v5_org_exported =
+        s.ok(&s.auditor(), "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID, "format": "v5" })).await;
+    let v5_hub_cp = s.hub().db().write(|tx| {
+        let now = ua_core::time::now();
+        let (seq, hash): (i64, String) =
+            tx.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let cp = Checkpoint {
+            checkpoint_id: "cp-factory-v5-hub".into(),
+            class: CheckpointClass::Hub,
+            org_id: None,
+            seq: Some(seq),
+            hash: Some(hash),
+            window: None,
+            global_from_hash: None,
+            global_head_hash: None,
+            org_row_count: None,
+            org_chain_hash: None,
+            key_id: TEST_KEY_ID.into(),
+            signed_at: now.clone(),
+        };
+        let digest = checkpoint_write(tx, &cp, &now)?;
+        checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest_offline(&sk, &digest))?;
+        snapshot_checkpoint(tx, &cp.checkpoint_id, &now)?;
+        Ok(cp.checkpoint_id)
+    });
+    let v5_verdicts = (|| {
+        let cp_id = v5_hub_cp.map_err(|e| format!("hub checkpoint failed: {e}"))?;
+        let hub_v5_dir = Scratch::new("auditor-bundle-v5-hub");
+        s.hub()
+            .db()
+            .read(|c| {
+                export_bundle(
+                    c,
+                    &hub_v5_dir.0,
+                    &ExportBundleOptions {
+                        checkpoint_id: cp_id,
+                        exported_at: ua_core::time::now(),
+                        host: "factory".into(),
+                        tool_version: env!("CARGO_PKG_VERSION").into(),
+                        format: BundleExportFormat::V5,
+                        ..ExportBundleOptions::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .map_err(|e| format!("hub v5 export failed: {e}"))?;
+        sign_exported_bundle_offline(&hub_v5_dir.0, &sk);
+        let hub_v5_verdict = verify_bundle_dir_with_options(
+            &hub_v5_dir.0,
+            &trust,
+            MAX_BUNDLE_FILE_BYTES,
+            MAX_BUNDLE_TOTAL_BYTES,
+            true,
+        )
+        .map_err(|e| format!("hub v5 verify failed: {e}"))?;
+
+        let org_v5 = v5_org_exported.map_err(|e| format!("org v5 export failed: {e}"))?;
+        let org_v5_files = org_v5["files"].as_object().ok_or("org v5 export missing files map")?;
+        let org_v5_dir = Scratch::new("auditor-bundle-v5-org");
+        materialize_bundle(&org_v5_dir.0, org_v5_files);
+        sign_exported_bundle_offline(&org_v5_dir.0, &sk);
+        let org_v5_verdict = verify_bundle_dir(&org_v5_dir.0, &trust).map_err(|e| format!("{e}"))?;
+        Ok::<_, String>((hub_v5_verdict, org_v5_verdict))
+    })();
+    card.check(
         5,
         "verify.trace-artifact-to-policy",
-        "the approval carries a caller-supplied policy reference label; no resolvable policy record exists yet",
+        (|| {
+            let (hub_v5_verdict, org_v5_verdict) = v5_verdicts.as_ref().map_err(Clone::clone)?;
+            ensure(
+                hub_v5_verdict.ok && hub_v5_verdict.exit_code == 0,
+                format!("hub v5 strict verify failed: {hub_v5_verdict:?}"),
+            )?;
+            let hub_pt = hub_v5_verdict
+                .policy_trace
+                .as_ref()
+                .ok_or("hub v5 verdict missing policy_trace")?;
+            ensure(
+                hub_pt.result == TraceResult::ProvenMatch
+                    && hub_pt.independently_verified
+                    && hub_pt.policy_revision == Some(1)
+                    && hub_pt.policy_document_sha256.is_some(),
+                format!("hub v5 policy_trace not proven-match: {hub_pt:?}"),
+            )?;
+
+            let org_pt = org_v5_verdict
+                .policy_trace
+                .as_ref()
+                .ok_or("org v5 verdict missing policy_trace")?;
+            ensure(
+                org_v5_verdict.ok
+                    && org_pt.result == TraceResult::HubAssertion
+                    && org_pt.reason == "org_bundle_policy_withheld"
+                    && !org_pt.independently_verified,
+                format!("org v5 policy_trace did not cap at hub-assertion: {org_pt:?}"),
+            )?;
+
+            Ok(format!(
+                "verified v5 hub bundle proves policy revision 1 ({}...) offline under --require-proven-match \
+                 while org v5 bundle withholds document and caps at hub-assertion",
+                &hub_pt.policy_document_sha256.as_deref().unwrap_or("")[..12]
+            ))
+        })(),
     );
     card.check(
         5,
@@ -2976,11 +3132,45 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
             Ok("the exported approval row carries the policy reference label (release-policy-1)".into())
         })(),
     );
-    card.not_built(
+    card.check(
         5,
         "verify.trace-artifact-to-run-attempt",
-        "a merge or release is not recorded against a run attempt: git_merge_task takes no run, and its ledger event \
-         names none",
+        (|| {
+            let (hub_v5_verdict, org_v5_verdict) = v5_verdicts.as_ref().map_err(Clone::clone)?;
+            ensure(
+                hub_v5_verdict.ok && hub_v5_verdict.exit_code == 0,
+                format!("hub v5 strict verify failed: {hub_v5_verdict:?}"),
+            )?;
+            let hub_at = hub_v5_verdict
+                .attempt_trace
+                .as_ref()
+                .ok_or("hub v5 verdict missing attempt_trace")?;
+            ensure(
+                hub_at.result == TraceResult::ProvenMatch
+                    && hub_at.independently_verified
+                    && hub_at.run_id.as_deref() == Some(cx.run_id.as_str())
+                    && hub_at.attempt == Some(2)
+                    && hub_at.fence == Some(2),
+                format!("hub v5 attempt_trace not proven-match: {hub_at:?}"),
+            )?;
+            let org_at = org_v5_verdict
+                .attempt_trace
+                .as_ref()
+                .ok_or("org v5 verdict missing attempt_trace")?;
+            ensure(
+                org_v5_verdict.ok
+                    && org_at.result == TraceResult::ProvenMatch
+                    && org_at.independently_verified
+                    && org_at.run_id.as_deref() == Some(cx.run_id.as_str())
+                    && org_at.attempt == Some(2)
+                    && org_at.fence == Some(2),
+                format!("org v5 attempt_trace not proven-match: {org_at:?}"),
+            )?;
+            Ok(format!(
+                "verified v5 hub and org bundles prove released artifact trace to run {} attempt 2 fence 2 offline",
+                cx.run_id
+            ))
+        })(),
     );
     card.check(
         5,

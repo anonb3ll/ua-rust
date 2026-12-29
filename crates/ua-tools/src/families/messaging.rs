@@ -785,23 +785,13 @@ fn parent(conn: &Connection, org: &str, message_id: &str) -> UaResult<Option<Par
         .optional()?)
 }
 
-/// Sender labels the hub itself sends as. An unverified caller may not claim
-/// one: it could take a hub client id first (`node-command-…` under
+/// `label`, unless it is one the hub itself sends as
+/// ([`ua_store::identity::is_reserved_agent_label`]). An unverified caller may
+/// not claim one: it could take a hub client id first (`node-command-…` under
 /// `hub-node`) or pass as hub mail. The hub's own sends (`send_system`) carry
 /// the label as their identity and never reach this check.
-pub(crate) const RESERVED_SENDERS: [&str; 3] =
-    [crate::families::node_queue::command::NOTICE_SENDER, "system", "pr-watch"];
-
-/// Every label starting with this prefix is reserved for the hub's own
-/// senders, so a later hub sender (`hub-github`, say) is covered before it ships.
-pub(crate) const RESERVED_SENDER_PREFIX: &str = "hub-";
-
-/// `label`, unless it is a reserved hub sender (compared ignoring ASCII case).
 fn unreserved(label: String) -> UaResult<String> {
-    let lower = label.to_ascii_lowercase();
-    if RESERVED_SENDERS.iter().any(|r| r.eq_ignore_ascii_case(&label))
-        || lower.starts_with(RESERVED_SENDER_PREFIX)
-    {
+    if ua_store::identity::is_reserved_agent_label(&label) {
         return Err(UaError::denied(
             "reserved_sender",
             format!("from_agent {label:?} is reserved for the hub's own messages; send as your own label"),
@@ -2004,7 +1994,18 @@ async fn message_send(ctx: ToolCtx, a: SendArgs) -> UaResult<Value> {
     let v = Viewer::of(&ctx)?;
     let crew = CREW_DELIVERY.try_with(Clone::clone).ok();
     let minimize_body = ctx.hub.cfg().retention.messages_days_for(&v.org).is_some();
-    ctx.hub.db().write_async(move |tx| send(tx, &v, a, crew.as_deref(), minimize_body)).await
+    // A static configuration token authenticates its agent without any
+    // registration, so a verified agent is held to the same names here.
+    let agent = if ua_org::authz::person(&ctx.caller) { None } else { v.identity.clone() };
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            if let Some(label) = &agent {
+                agents::require_unreserved(tx, &v.org, label)?;
+            }
+            send(tx, &v, a, crew.as_deref(), minimize_body)
+        })
+        .await
 }
 
 tokio::task_local! {

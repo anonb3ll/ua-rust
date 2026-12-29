@@ -5,6 +5,7 @@
 //! line to each list below. Keep the lists alphabetical to make merges easy.
 
 pub mod agents;
+pub(crate) mod approval_detail;
 pub mod audit;
 pub mod board;
 pub mod capability;

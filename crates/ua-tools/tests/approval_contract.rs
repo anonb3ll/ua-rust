@@ -300,7 +300,17 @@ fn every_tool_that_gates_in_its_handler_is_marked() {
         if rel == "registry.rs" || rel == "approvals.rs" {
             continue;
         }
-        let n = std::fs::read_to_string(&f).unwrap().matches("approvals::gate(").count();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let n: usize = [
+            "approvals::gate(",
+            "approvals::gate_via(",
+            "approvals::gate_via_with_options(",
+            "approvals::gate_via_with_policy(",
+            "approvals::gate_via_with_policy_detail(",
+        ]
+        .iter()
+        .map(|pat| text.matches(pat).count())
+        .sum();
         if n > 0 {
             found.insert(rel, n);
         }

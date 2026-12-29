@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-## [0.2.0] - 2026-12-28
+## [0.2.0] - 2026-12-29
 
 Everything on `main` since 0.1.1, newest task first.
 
@@ -30,6 +30,41 @@ code index starts empty.
 
 ### Added
 
+- Propose per-organization limits and a repeatable fairness check for
+  shared hubs (task #3442). Admission behavior is unchanged.
+- Serialize `org_id` on `event_log_query` and `/api/events/stream` events, add `org_id` filtering with a uniform `org_forbidden` refusal (no org-existence oracle) across `event_log_query`, `/api/events/stream`, and `agent_activity`, prefix foreign-org originators in `/ui/activity`, attribute new `agents`-family, same-org `agent.lifecycle`, and `lifecycle_record` (including `handoff_hook`) ledger events to their own organization with org-scoped dedupe keys, and key `forget_reuse_candidates` by `(org_id, folded_label)` (task #3431 Part B).
+- Add a factory drill runbook and a preflight that checks the expected
+  revision and named test results before a supervised run (task #3430).
+- A person who may decide approvals in their organization can now do so in the
+  browser (task #3428). `POST /api/action/approval` and
+  `/api/action/approval-pass` refused every person who is not a hub owner with
+  403; they now pass a verified person on, and `approval_resolve` and
+  `approval_pass_revoke` decide by the role, as they already did. The approval's
+  page (`approver` in `GET /api/approvals/{id}`) reports that same rule. Agents
+  are still refused at the endpoint. An organization with the default
+  `allowed_profiles` gives its owner the `lead` profile, which still cannot
+  decide approvals.
+- The Needs you page tells a person with read-only access that nothing waits for
+  them there, instead of showing a load error.
+- A pending approval shows more about what it asks (task #3408,
+  `docs/attention.md`). For `task_delete`: the title and status of the task and
+  how many subtasks would go with it. For every request of an agent with a
+  recorded id: what its live sessions say they are doing, marked as the agent's
+  own words. Both are for display only, in `display.effect` and
+  `display.requester` of `approval_pending` and `GET /api/approvals/{id}`; the
+  approval still binds the call's arguments alone.
+- Added exact run-attempt provenance binding (`attempt_binding.v1`, `#3397` S2):
+  `deliverable_revise`, `session_handoff_seal`, `policy_authorization_record`,
+  `git_merge_task`, and forge `close_merged` now validate and carry
+  `(run_id, attempt, fence, binding_origin)` under R5 (`run_credential`,
+  `live_run`, `carried_from_revision`, `operator_cited`), refusing non-operator
+  citations of ended/fenced runs (`run_attempt_not_live`) and conflicting tuples
+  (`run_attempt_mismatch`).
+- Added clear structured export of `agent.dispatch.transition` (when free-text
+  fields are empty), `v5` `recorded_run_*` artifact index fields, and offline
+  `ua-verify` `attempt_trace` four-state verification (`proven-match`,
+  `hub-assertion`, `mismatch`, `missing-legacy`) enforced alongside
+  `policy_trace` under `--require-proven-match`.
 - Check distinct agent identities, shared tasks and private note visibility
   through the factory fixture's HTTP router across two organizations
   (task #3429).
@@ -523,6 +558,8 @@ code index starts empty.
 
 ### Fixed
 
+- Explain v5 policy exports, Merkle options and offline signature files
+  in the evidence command help (task #3437).
 - Build MCP MRTR approval links (`mcp_mrtr::approval_url`, task #3386) from the
   normalized parsed `public_url` rather than the raw string, rejecting inner
   control characters (tabs/newlines), and avoid cloning `tools/call` arguments
@@ -699,6 +736,8 @@ code index starts empty.
 
 ### Changed
 
+- Run standalone policy verification controls in the factory preflight
+  and document strict offline verification of a v5 hub export (task #3436).
 - `fs_search_symbols` takes several words (task #3379): `agent identity` finds
   `agent_identity`, and `verify agent identity token principal` ranks the
   declarations that hold at least half of the words in their name, qualified
@@ -894,6 +933,54 @@ code index starts empty.
 
 ### Security
 
+- No agent can register under a name the hub sends its own messages as
+  (`system`, `pr-watch` or anything starting with `hub-`, in any letter case), so
+  an agent's message can no longer pass as the hub's (task #3435). Before, only
+  unverified senders were stopped. Heartbeats, sessions, profile changes, node
+  registration and reassignment, agent tokens (tool and `ua token issue`),
+  renames and `message_send` now answer `reserved_sender` and write nothing. An
+  agent that already holds such a name keeps working, and the new
+  `reserved_labels` check in `ua doctor` warns about it (so `ua doctor --strict`
+  fails until it is renamed or retired).
+- Bound OAuth `AuthIdentity` resolution to each grant's `family_id` and `client_id` (failing closed if either is blank) and upgraded OAuth `CallerOwner` derivation to `ua-mcp-owner-v2`, hashing the per-grant digest so distinct OAuth clients sharing an `oauth_identities` agent label cannot share or hijack MCP sessions (`Mcp-Session-Id`), stateless `2026-07-28` context handles (`X-UA-Context-Handle`), MCP tasks (`tasks/*`), or `session`-scoped reusable approval passes. Non-OAuth callers keep the `ua-mcp-owner-v1` digest unchanged across upgrades; only pre-upgrade (`ua-mcp-owner-v1`) persisted OAuth MCP sessions, context handles, and task bindings fail closed on reload and require a fresh `initialize` handshake or handle mint.
+- Closed the admission-versus-gate policy snapshot race in `Registry` ->
+  `approvals::gate`: if the live policy document changes between admission
+  evaluation and approval-gate consumption, the gate fails closed
+  (`binding_changed`, `detail: "policy_changed_during_admission"`) without
+  spending a pass, and wired immediate `notify_pending` on `git_merge_task`
+  one-time approval reparks.
+- Added gateway policy identity and immutable policy binding for approvals,
+  standing policy authorizations, and merges (tasks `#3416`, `#3397` S1):
+  - Recorded evaluated `(policy_digest, policy_revision, policy_binding_mode,
+    policy_rule)` on `tool_calls`, `approvals`, `policy_authorizations`, and
+    `agent.git.merged` via additive schema part `policy_binding.v1`, plus one
+    deduplicated `agent.policy.observed` ledger event per newly observed
+    uncaptured policy-file digest (`unregistered_drift`; `unregistered_builtin`
+    does not append a ledger event; hubs configured with an uncaptured policy
+    file write that one event on their first call, so catch-up imports must
+    finish before that).
+  - Re-evaluated the live policy at approval and policy-authorization consume
+    time: when the canonical policy document digest changes between request and
+    spend, retired the stale one-shot or reusable pass (and stale pending
+    cards), parked a fresh pending approval request under the live policy,
+    recorded a deduplicated refusal carrying both digests, and returned
+    `binding_changed` (`detail: "policy_changed"`) naming the new approval ID.
+  - Added opt-in `require_captured_policy = true` (default `false`) and
+    uncaptured policy drift reporting in `ua doctor` and `system_doctor`
+    (never-captured with flag off stays `Pass`/`LIVE` with a capture hint;
+    drift after a captured revision reports `Warn`/`DEGRADED`; either state
+    with `require_captured_policy = true` reports `Fail`/`MISCONFIGURED`,
+    while exempting `config_revision_manage(action="capture", kind="policy")`,
+    `approval_pending`, `approval_resolve`, and `system_doctor` at admission so
+    operators can diagnose drift and approve/run policy capture while non-capture
+    approvals remain refused).
+  - Added opt-in evidence bundle format `ua.evidence.bundle.v5` (`--format v5`)
+    and offline `ua-verify` `policy_trace` (`proven-match` / `hub-assertion` /
+    `mismatch` / `missing-legacy`) with `--require-proven-match` (refused with
+    `--handoff-target`/`--handoff-receipt`, and capped at `hub-assertion`
+    `bundle_authorship_unverified` when bundle authorship is not verified),
+    keeping `v1`–`v4` formats immutable and classifying pre-`v5` time-inferred
+    bundles as `missing-legacy`.
 - Hardened OAuth 2.1 authorization and redirect handling across DCR and CIMD
   clients (tasks #3422, #3423, #3424):
   - Restricted `redirect_uri` registration and authorization to `https` with a

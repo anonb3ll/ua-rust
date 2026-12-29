@@ -297,6 +297,10 @@ pub struct Refusal {
     pub detail: Option<&'static str>,
     /// The tool the call came through, when it reached `tool` through another.
     pub via: Option<String>,
+    /// Policy digest bound on the approval / authorization (`#3416`, `#3397` R4).
+    pub approved_policy_sha256: Option<String>,
+    /// Live policy digest evaluated at consume / spend time (`#3416`, `#3397` R4).
+    pub presented_policy_sha256: Option<String>,
 }
 
 impl Refusal {
@@ -314,6 +318,8 @@ impl Refusal {
             expired_at: None,
             detail: None,
             via: None,
+            approved_policy_sha256: None,
+            presented_policy_sha256: None,
         }
     }
 
@@ -363,13 +369,19 @@ impl Refusal {
         self
     }
 
+    pub fn policy_hashes(mut self, approved: Option<String>, presented: Option<String>) -> Self {
+        self.approved_policy_sha256 = approved;
+        self.presented_policy_sha256 = presented;
+        self
+    }
+
     fn payload(&self, requested_by: &str) -> Value {
         let mut out = json!({
             "tool": self.tool,
             "reason": self.reason.code(),
             "requested_by": requested_by,
         });
-        let fields: [(&str, Option<Value>); 10] = [
+        let fields: [(&str, Option<Value>); 12] = [
             ("approval_id", self.approval_id.map(Value::from)),
             ("authorization_id", self.authorization_id.map(Value::from)),
             ("task_id", self.task_id.map(Value::from)),
@@ -380,6 +392,8 @@ impl Refusal {
             ("expired_at", self.expired_at.clone().map(Value::from)),
             ("detail", self.detail.map(Value::from)),
             ("via", self.via.clone().map(Value::from)),
+            ("approved_policy_sha256", self.approved_policy_sha256.clone().map(Value::from)),
+            ("presented_policy_sha256", self.presented_policy_sha256.clone().map(Value::from)),
         ];
         for (k, v) in fields {
             if let Some(v) = v {
@@ -590,12 +604,83 @@ pub fn gate_via_with_options(
     reusable_pass_allowed: bool,
     session_anchor: Option<&str>,
 ) -> UaResult<GateOutcome> {
+    gate_via_with_policy(tx, cfg, caller, tool, args, via, reusable_pass_allowed, session_anchor, None)
+}
+
+/// Outcome when a previously approved pass was retired because the evaluated
+/// policy document changed (`#3416`, `#3397` R4) and a fresh pending approval
+/// was parked under the live policy so the caller can recover without a manual
+/// revoke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyChangedRefusal {
+    pub stale_approval_id: i64,
+    pub approval_id: i64,
+    pub approved_policy_sha256: String,
+    pub presented_policy_sha256: String,
+}
+
+impl PolicyChangedRefusal {
+    pub fn into_error(&self) -> UaError {
+        UaError::denied(
+            "binding_changed",
+            format!(
+                "approval {} was bound to policy digest {}, but the live policy digest is {} \
+                 (policy_changed); approval {} was requested for the current policy",
+                self.stale_approval_id,
+                self.approved_policy_sha256,
+                self.presented_policy_sha256,
+                self.approval_id,
+            ),
+        )
+    }
+}
+
+/// Like [`gate_via_with_options`], recording the matched policy rule name and
+/// returning any [`PolicyChangedRefusal`] after committing the retired pass and
+/// newly parked approval under the live policy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_via_with_policy_detail(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    tool: &str,
+    args: &Value,
+    via: Option<&str>,
+    reusable_pass_allowed: bool,
+    session_anchor: Option<&str>,
+    policy_rule: Option<&str>,
+    expected_admission_digest: Option<&str>,
+) -> UaResult<(GateOutcome, Option<PolicyChangedRefusal>)> {
     let org = caller.org_id.as_str();
     require_org(tx, org)?;
+    let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
+    if !crate::policy_binding::is_policy_capture_exempt(tool, args) {
+        crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    }
+    crate::policy_binding::observe_in_tx(tx, &live_policy)?;
     let canon = canonical_payload(args);
     let sha = payload_sha256(tool, args);
     let now = ua_core::time::now();
     let task_id = args.get("task_id").and_then(Value::as_i64);
+    if let Some(adm_digest) = expected_admission_digest
+        && !adm_digest.eq_ignore_ascii_case(&live_policy.digest)
+    {
+        let r = Refusal::new(tool, RefusalReason::BindingChanged)
+            .task(task_id)
+            .hashes(None, Some(sha))
+            .policy_hashes(Some(adm_digest.to_string()), Some(live_policy.digest.clone()))
+            .detail("policy_changed_during_admission")
+            .via(via);
+        refused(tx, org, &caller.label, &r, None)?;
+        return Err(UaError::denied(
+            "binding_changed",
+            format!(
+                "policy changed between admission ({adm_digest}) and approval gate ({}) \
+                 (policy_changed_during_admission); retry under the live policy",
+                live_policy.digest
+            ),
+        ));
+    }
     let (requester_kind, requester_id) = requester_pair(tx, caller)?;
 
     // A recorded denial of this exact call wins.
@@ -616,25 +701,27 @@ pub fn gate_via_with_options(
             .hashes(Some(sha.clone()), Some(sha))
             .via(via);
         refused(tx, org, &caller.label, &r, None)?;
-        return Ok(GateOutcome::Denied { approval_id, reason });
+        return Ok((GateOutcome::Denied { approval_id, reason }, None));
     }
 
-    // Consume the oldest live pass.
-    let passes: Vec<(i64, Option<String>)> = {
+    // Consume the oldest live pass whose policy binding matches the live policy.
+    let passes: Vec<(i64, Option<String>, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT id, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+            "SELECT id, resolved_at, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
              AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
              AND status = 'approved' ORDER BY id ASC",
         )?;
         stmt.query_map(params![tool, canon, caller.label, org, requester_id, requester_kind], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<Result<_, _>>()?
     };
-    // The newest pass found expired, if no live one covers the call.
+    // The newest pass found expired, or mismatched by policy digest, if no live
+    // matching pass covers the call.
     let mut lapsed: Option<(i64, Option<String>)> = None;
-    for (id, resolved_at) in passes {
+    let mut policy_mismatch: Option<(i64, String, bool)> = None;
+    for (id, resolved_at, req_policy_digest) in passes {
         if ua_store::approvals::has_reusable_pass_for_approval(tx, org, id)? {
             continue;
         }
@@ -646,17 +733,26 @@ pub fn gate_via_with_options(
             lapsed = Some((id, resolved_at));
             continue;
         }
+        if let Some(ref req_digest) = req_policy_digest
+            && !req_digest.eq_ignore_ascii_case(&live_policy.digest)
+        {
+            ua_store::approvals::expire_approval_for_policy_change(tx, org, id, &now)?;
+            policy_mismatch = Some((id, req_digest.clone(), false));
+            continue;
+        }
         tx.execute(
             "UPDATE approvals SET status = 'consumed', consumed_at = ?2, updated_at = ?2 WHERE org_id = ?3 AND id = ?1",
             params![id, now, org],
         )?;
+        crate::policy_binding::stamp_approval_consumed(tx, org, id, &live_policy)?;
         let mut event = json!({ "approval_id": id, "tool": tool, "payload_sha256": sha });
         if let Some(v) = via {
             event["via"] = json!(v);
         }
+        crate::policy_binding::put_event_fields(&mut event, &live_policy);
         ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
         ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
-        return Ok(GateOutcome::Pass { approval_id: id });
+        return Ok((GateOutcome::Pass { approval_id: id }, None));
     }
     if let Some((id, resolved_at)) = lapsed {
         // The call parks a new request below; the expiry that refused it is
@@ -738,31 +834,119 @@ pub fn gate_via_with_options(
                     refused(tx, org, &caller.label, &r, None)?;
                     continue;
                 }
-                ua_store::approvals::consume_pass(tx, &pass, &sha, via, &caller.label, &now)?;
-                return Ok(GateOutcome::Pass { approval_id: pass.source_approval_id });
+                let (src_policy_digest, _, _) =
+                    crate::policy_binding::approval_policy_fields(tx, org, pass.source_approval_id)?;
+                if let Some(req_digest) = src_policy_digest
+                    && !req_digest.eq_ignore_ascii_case(&live_policy.digest)
+                {
+                    ua_store::approvals::expire_pass(tx, org, pass.id, &now)?;
+                    policy_mismatch = Some((pass.source_approval_id, req_digest, true));
+                    continue;
+                }
+                ua_store::approvals::consume_pass(
+                    tx,
+                    &pass,
+                    &sha,
+                    via,
+                    &caller.label,
+                    &now,
+                    &live_policy.digest,
+                    live_policy.revision,
+                    live_policy.mode.as_str(),
+                )?;
+                return Ok((GateOutcome::Pass { approval_id: pass.source_approval_id }, None));
             }
         }
     }
 
-    // Reuse an identical pending request, or park a new one.
-    let pending: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
-             OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
-             AND status = 'pending' ORDER BY id ASC LIMIT 1",
-            params![tool, canon, caller.label, org, requester_id, requester_kind],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(approval_id) = pending {
+    // Reuse the oldest matching `pending` request bound to the same live
+    // policy (or legacy NULL), and retire any stale `pending` cards bound to a
+    // different policy digest by `(org_id, id)`.
+    let pending_rows = matching_pending_rows(
+        tx,
+        org,
+        (&caller.label, requester_kind, requester_id.as_deref()),
+        tool,
+        &canon,
+    )?;
+    let mut pending: Option<i64> = None;
+    for (row_id, row_digest) in pending_rows {
+        let matches_live = row_digest.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&live_policy.digest));
+        if matches_live {
+            if pending.is_none() {
+                pending = Some(row_id);
+            }
+        } else {
+            ua_store::approvals::expire_pending_approval_by_id(tx, org, row_id, &now)?;
+        }
+    }
+    let approval_id = if let Some(approval_id) = pending {
         if reusable_pass_allowed && let Some(anchor) = session_anchor {
             ua_store::approvals::set_requested_session_anchor_if_empty(tx, org, approval_id, anchor)?;
         }
-        return Ok(GateOutcome::Pending { approval_id });
+        approval_id
+    } else {
+        park(
+            tx,
+            caller,
+            tool,
+            &canon,
+            &now,
+            via,
+            reusable_pass_allowed,
+            session_anchor,
+            Some(&live_policy),
+            policy_rule,
+        )?
+    };
+    if let Some((stale_id, req_digest, is_reusable)) = policy_mismatch {
+        let r = Refusal::new(tool, RefusalReason::BindingChanged)
+            .approval(stale_id)
+            .task(task_id)
+            .hashes(if is_reusable { None } else { Some(sha.clone()) }, Some(sha))
+            .policy_hashes(Some(req_digest.clone()), Some(live_policy.digest.clone()))
+            .detail("policy_changed")
+            .via(via);
+        let dedupe = format!("{REFUSED}:policy_changed:{stale_id}:{}", live_policy.digest);
+        refused(tx, org, &caller.label, &r, Some(dedupe))?;
+        return Ok((
+            GateOutcome::Pending { approval_id },
+            Some(PolicyChangedRefusal {
+                stale_approval_id: stale_id,
+                approval_id,
+                approved_policy_sha256: req_digest,
+                presented_policy_sha256: live_policy.digest,
+            }),
+        ));
     }
-    park(tx, caller, tool, &canon, &now, via, reusable_pass_allowed, session_anchor)
-        .map(|approval_id| GateOutcome::Pending { approval_id })
+    Ok((GateOutcome::Pending { approval_id }, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_via_with_policy(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    tool: &str,
+    args: &Value,
+    via: Option<&str>,
+    reusable_pass_allowed: bool,
+    session_anchor: Option<&str>,
+    policy_rule: Option<&str>,
+) -> UaResult<GateOutcome> {
+    gate_via_with_policy_detail(
+        tx,
+        cfg,
+        caller,
+        tool,
+        args,
+        via,
+        reusable_pass_allowed,
+        session_anchor,
+        policy_rule,
+        None,
+    )
+    .map(|(outcome, _)| outcome)
 }
 
 /// [`payload_sha256`] of a payload already in canonical text form.
@@ -785,6 +969,8 @@ fn park(
     via: Option<&str>,
     reusable_eligible: bool,
     session_anchor: Option<&str>,
+    policy_snap: Option<&crate::policy_binding::PolicySnapshot>,
+    policy_rule: Option<&str>,
 ) -> UaResult<i64> {
     let org = caller.org_id.as_str();
     // The requester's verified pair (condition D1): the caller's own, or a
@@ -802,6 +988,9 @@ fn park(
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
     let approval_id = tx.last_insert_rowid();
+    if let Some(snap) = policy_snap {
+        crate::policy_binding::stamp_approval_request(tx, org, approval_id, snap, policy_rule)?;
+    }
     if reusable_eligible {
         ua_store::approvals::mark_requested_reusable(tx, org, approval_id, session_anchor)?;
     }
@@ -816,6 +1005,14 @@ fn park(
     });
     if let Some(v) = via {
         event["via"] = json!(v);
+    }
+    if let Some(snap) = policy_snap {
+        crate::policy_binding::put_event_fields(&mut event, snap);
+    }
+    if let Some(rule) = policy_rule
+        && ua_store::evidence_bundle::export_schema::is_safe_label(rule)
+    {
+        event["policy_rule"] = json!(rule);
     }
     put_pair(&mut event, "requested_by", (kind, id.as_deref()));
     ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
@@ -910,6 +1107,27 @@ impl RequestState {
     }
 }
 
+fn matching_pending_rows(
+    c: &rusqlite::Connection,
+    org: &str,
+    (requester, requester_kind, requester_id): (&str, Option<&str>, Option<&str>),
+    tool: &str,
+    canon: &str,
+) -> UaResult<Vec<(i64, Option<String>)>> {
+    let mut stmt = c.prepare(
+        "SELECT id, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+         AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
+         OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+         AND status = 'pending' ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![tool, canon, requester, org, requester_id, requester_kind], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// The state of `requester`'s approval in organization `org` for this exact
 /// call (`requester_id` is its agent id when it is a verified agent; the
 /// match is [`gate_via`]'s), read-only: a denial wins (as in [`gate`]), then a live pass, then a
@@ -936,20 +1154,26 @@ pub fn peek(
     if let Some((approval_id, reason)) = denied {
         return Ok(Some(RequestState::Denied { approval_id, reason }));
     }
+    let live_digest = crate::policy_binding::resolve_live_fresh(c, cfg)?.digest;
     let mut stmt = c.prepare(
-        "SELECT id, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+        "SELECT id, resolved_at, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
          AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
              AND status = 'approved' ORDER BY id ASC",
     )?;
-    let passes: Vec<(i64, Option<String>)> = stmt
+    let passes: Vec<(i64, Option<String>, Option<String>)> = stmt
         .query_map(params![tool, canon, requester, org, requester_id, requester_kind], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
     let mut live_one_shot = None;
-    for (approval_id, at) in passes {
+    for (approval_id, at, req_digest) in passes {
         if ua_store::approvals::has_reusable_pass_for_approval(c, org, approval_id)? {
+            continue;
+        }
+        if let Some(rd) = req_digest.as_deref()
+            && !rd.eq_ignore_ascii_case(&live_digest)
+        {
             continue;
         }
         if !pass_expired(cfg, at.as_deref()) {
@@ -960,16 +1184,10 @@ pub fn peek(
     if let Some(approval_id) = live_one_shot {
         return Ok(Some(RequestState::Approved { approval_id }));
     }
-    let pending: Option<i64> = c
-        .query_row(
-            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
-             OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
-             AND status = 'pending' ORDER BY id ASC LIMIT 1",
-            params![tool, canon, requester, org, requester_id, requester_kind],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let pending = matching_pending_rows(c, org, (requester, requester_kind, requester_id), tool, &canon)?
+        .into_iter()
+        .find(|(_, d)| d.as_deref().is_none_or(|dig| dig.eq_ignore_ascii_case(&live_digest)))
+        .map(|(id, _)| id);
     Ok(pending.map(|approval_id| RequestState::Pending { approval_id }))
 }
 
@@ -1010,16 +1228,31 @@ pub fn request_with_options(
         return Ok(state);
     }
     let now = ua_core::time::now();
+    let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
+    if !crate::policy_binding::is_policy_capture_exempt(tool, args) {
+        crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    }
+    crate::policy_binding::observe_in_tx(tx, &live_policy)?;
+    let canon = canonical_payload(args);
+    for (row_id, row_digest) in
+        matching_pending_rows(tx, &caller.org_id, (&caller.label, kind, id.as_deref()), tool, &canon)?
+    {
+        if row_digest.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case(&live_policy.digest)) {
+            ua_store::approvals::expire_pending_approval_by_id(tx, &caller.org_id, row_id, &now)?;
+        }
+    }
     let session_anchor = reusable_eligible.then(current_verified_session_anchor).flatten();
     let approval_id = park(
         tx,
         caller,
         tool,
-        &canonical_payload(args),
+        &canon,
         &now,
         None,
         reusable_eligible,
         session_anchor.as_deref(),
+        Some(&live_policy),
+        None,
     )?;
     Ok(RequestState::Pending { approval_id })
 }
@@ -1071,18 +1304,47 @@ pub struct ApprovalRow {
     /// What the approver is shown beside the payload (in `approval_pending`
     /// for pending requests, and in [`get`]) for a tool that keeps more than
     /// its approval binds (the full diff of a
-    /// `harness_config_apply`). Never compared: the payload alone is the
-    /// binding.
+    /// `harness_config_apply`), what the call would change now (`effect`) and
+    /// what the requester says it is doing (`requester`). Never compared: the
+    /// payload alone is the binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<Value>,
     /// Client-asserted (unverified) caller provenance recorded when the
     /// approval was parked (`#3186` Slice 1); `None` when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_provenance: Option<CallerProvenance>,
+    /// Canonical SHA-256 of the policy document evaluated when parked (`#3416`, `#3397` S1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
+    /// Captured `config_revisions` policy revision matching `policy_digest`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<i64>,
+    /// Policy binding mode (`config_revision`, `unregistered_drift`, `unregistered_builtin`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_binding_mode: Option<String>,
+    /// Matched policy rule name, if a policy rule triggered the gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_rule: Option<String>,
 }
 
-/// Display-only detail for a pending approval ([`ApprovalRow::display`]).
+/// Display-only detail for a pending approval ([`ApprovalRow::display`]): the
+/// tool's own, and for a reader that shows the row to a person (it passes
+/// `cfg`) what a pending call would change and who asks. A decision reads the
+/// row without `cfg`, so it never depends on that part.
 fn display(c: &rusqlite::Connection, cfg: Option<&Config>, row: &ApprovalRow) -> UaResult<Option<Value>> {
+    let shown = tool_display(c, cfg, row)?;
+    Ok(if cfg.is_some() && row.status == "pending" {
+        crate::families::approval_detail::add(c, row, shown)
+    } else {
+        shown
+    })
+}
+
+fn tool_display(
+    c: &rusqlite::Connection,
+    cfg: Option<&Config>,
+    row: &ApprovalRow,
+) -> UaResult<Option<Value>> {
     if row.tool == crate::families::harness_config::APPLY_TOOL {
         return crate::families::harness_config::approval_display(c, &row.org_id, row.id, &row.payload);
     }
@@ -1120,6 +1382,10 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
         expires_at: None,
         display: None,
         caller_provenance: ua_store::approvals::provenance_from_row(r)?,
+        policy_digest: r.get("policy_digest").unwrap_or(None),
+        policy_revision: r.get("policy_revision").unwrap_or(None),
+        policy_binding_mode: r.get("policy_binding_mode").unwrap_or(None),
+        policy_rule: r.get("policy_rule").unwrap_or(None),
     })
 }
 
@@ -1166,24 +1432,44 @@ pub(crate) fn resolvable_by(
     let mut out = Vec::new();
     for id in ua_store::approvals::pending_ids(c, org)? {
         let row = stored(c, org, id)?;
-        if may_approve(c, cfg, &row, caller)? {
+        if row_refusal(c, cfg, &row, caller)?.is_none() {
             out.push(row);
         }
     }
     Ok(out)
 }
 
-/// Whether the row's own rules let `caller`, a decider of its organization,
+/// Why `caller` may not approve pending `row`, or `None` when it may. For a
+/// page only: it follows the checks of [`resolve`] for a one-shot approval,
+/// which decides again when the person acts.
+pub fn approve_refusal(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
+    match approver_refusal(c, row, caller)? {
+        Some(e) => Ok(Some(e)),
+        None => row_refusal(c, cfg, row, caller),
+    }
+}
+
+/// Why the row's own rules do not let `caller`, a decider of its organization,
 /// approve pending `row`: who asked, and what a release or a budget override
 /// also needs.
-fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller: &Caller) -> UaResult<bool> {
+fn row_refusal(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
     let requester =
         is_requester(c, row, caller)? || row.requested_by.as_deref() == Some(caller.label.as_str());
     if requester
         && (crate::families::profiles::is_profile_definition_write_tool(&row.tool)
             || !is_org_owner_of(c, caller, &row.org_id)?)
     {
-        return Ok(false);
+        return Ok(Some(UaError::denied("self_approval", "the approver must differ from the requester")));
     }
     if row.tool == crate::families::deliverables::RELEASE_TOOL {
         let requested_by = row.requested_by.as_deref().unwrap_or_default();
@@ -1192,20 +1478,26 @@ fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller
             requested_by,
             &caller.label,
         )
-        .is_ok());
+        .err());
     }
     if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL {
-        return if row.org_id == ua_core::DEFAULT_ORG {
-            Ok(ua_org::authz::Authz::new(cfg).holds(
+        let allowed = if row.org_id == ua_core::DEFAULT_ORG {
+            ua_org::authz::Authz::new(cfg).holds(
                 caller,
                 &[ua_org::authz::Authority::Operator],
                 &caller.org_id,
-            ))
+            )
         } else {
-            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)
+            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)?
         };
+        if !allowed {
+            return Ok(Some(UaError::denied(
+                "operator_authorization_required",
+                "approving a budget override needs an operator, or an owner of the organization",
+            )));
+        }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Set `expires_at` on an approved pass and report whether it is past its TTL.
@@ -1797,6 +2089,12 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             event["self_approved"] = json!(true);
         }
         put_pair(&mut event, "resolved_by", (kind, id));
+        crate::policy_binding::put_stored_event_fields(
+            &mut event,
+            row.policy_digest.as_deref(),
+            row.policy_revision,
+            row.policy_binding_mode.as_deref(),
+        );
         ledger::append(
             tx,
             EventInput::new(&row.org_id, "agent.approval.resolved", event).by(&caller.label),
@@ -1903,4 +2201,119 @@ pub fn register(r: &mut Registry) {
         )
         .family("approvals"),
     );
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+    use ua_core::identity::Transport;
+    use ua_core::{ActorKind, Profile};
+
+    #[test]
+    fn admission_vs_gate_policy_snapshot_race_fails_closed_without_spending_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy_path = tmp.path().join("policy.yaml");
+        std::fs::write(
+            &policy_path,
+            "version: 1\nenabled: true\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n",
+        )
+        .unwrap();
+        let mut cfg = Config::for_home(tmp.path());
+        cfg.policy_file = Some(policy_path);
+        cfg.human_identities = vec!["operator".into()];
+        let hub = Hub::in_memory(cfg).unwrap();
+        crate::people::bootstrap(&hub).unwrap();
+
+        let mut dev = Caller::local("builder-1", Transport::Mcp);
+        dev.kind = ActorKind::Agent;
+        dev.profile = Profile::Developer;
+
+        let mut op = Caller::local("operator", Transport::Http);
+        op.kind = ActorKind::Human;
+        op.profile = Profile::Coordinator;
+
+        let args = json!({ "task_id": 1 });
+        let cfg_clone = hub.cfg().clone();
+        let dev_clone = dev.clone();
+        let args_clone = args.clone();
+        let approval_id = hub
+            .db()
+            .write(move |tx| {
+                let (outcome, _) = gate_via_with_policy_detail(
+                    tx,
+                    &cfg_clone,
+                    &dev_clone,
+                    "git_merge_task",
+                    &args_clone,
+                    Some("merge test"),
+                    false,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok(match outcome {
+                    GateOutcome::Pending { approval_id } => approval_id,
+                    other => panic!("expected pending approval, got {other:?}"),
+                })
+            })
+            .unwrap();
+
+        let ctx = ToolCtx { hub: hub.clone(), caller: op, resolved_profile: None };
+        resolve(
+            &ctx,
+            ResolveArgs {
+                id: approval_id,
+                decision: "approve".into(),
+                resolved_by: None,
+                reason: Some("ok".into()),
+                pass_scope: None,
+                pass_duration_secs: None,
+                pass_max_uses: None,
+            },
+        )
+        .unwrap();
+
+        // Simulate policy drift between admission and the approval gate by passing a stale
+        // admission digest that disagrees with the live policy on disk.
+        let cfg_clone2 = hub.cfg().clone();
+        let stale_digest = "0".repeat(64);
+        let err = hub
+            .db()
+            .write(move |tx| {
+                gate_via_with_policy_detail(
+                    tx,
+                    &cfg_clone2,
+                    &dev,
+                    "git_merge_task",
+                    &args,
+                    Some("merge test"),
+                    false,
+                    None,
+                    None,
+                    Some(stale_digest.as_str()),
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, UaError::Denied { reason_code, .. } if reason_code == "binding_changed"),
+            "expected binding_changed on admission-vs-gate race, got: {err:?}"
+        );
+
+        let (status, refused_count): (String, i64) = hub
+            .db()
+            .read(move |c| {
+                let status: String =
+                    c.query_row("SELECT status FROM approvals WHERE id = ?1", [approval_id], |r| r.get(0))?;
+                let count: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.approval.refused' \
+                     AND json_extract(payload, '$.detail') = 'policy_changed_during_admission'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((status, count))
+            })
+            .unwrap();
+        assert_eq!(status, "approved", "pass must not be spent when admission digest drifted");
+        assert_eq!(refused_count, 1, "expected exactly one admission-race refusal event");
+    }
 }

@@ -52,6 +52,45 @@ pub fn owner(conn: &Connection, org: &str, id: &str) -> UaResult<Option<SessionO
         .optional()?)
 }
 
+/// An open session of one agent: what an approver is shown about a requester.
+#[derive(Debug, Clone)]
+pub struct OpenSession {
+    pub id: String,
+    pub status: String,
+    pub last_heartbeat_at: String,
+    /// The task the session names, and that task's title when it is `org`'s.
+    pub task_id: Option<i64>,
+    pub task_title: Option<String>,
+    pub doing: Option<String>,
+    pub doing_at: Option<String>,
+}
+
+/// The sessions of `org` bound to agent `agent_id` that nobody ended, the last
+/// seen first. Keyed on the id, never on the label: the next holder of a label
+/// must not speak for the agent that asked.
+pub fn open_of_agent(conn: &Connection, org: &str, agent_id: &str) -> UaResult<Vec<OpenSession>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.status, s.last_heartbeat_at, s.task_id, t.title, s.doing, s.doing_at \
+         FROM agent_sessions s LEFT JOIN tasks t ON t.id = s.task_id AND t.org_id = ?1 \
+         WHERE s.org_id = ?1 AND s.agent_id = ?2 AND s.ended_at IS NULL \
+         ORDER BY s.last_heartbeat_at DESC, s.id DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![org, agent_id], |r| {
+            Ok(OpenSession {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                last_heartbeat_at: r.get(2)?,
+                task_id: r.get(3)?,
+                task_title: r.get(4)?,
+                doing: r.get(5)?,
+                doing_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// Apply `change` to session `id` of organization `org` and append one
 /// [`CHANNEL_STATUS`] event when a value changed. Repeating the same line
 /// refreshes `doing_at` without an event. Moving from one task to another

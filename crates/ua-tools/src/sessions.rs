@@ -331,7 +331,11 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
         .write_async(move |tx| {
             let org = org2;
             crate::families::agents::require_org(tx, &org)?;
-            crate::families::agents::require_label_free(tx, &reserved, &org, &label2)?;
+            if is_human {
+                crate::families::agents::require_principal_label_free(tx, &reserved, &org, &label2)?;
+            } else {
+                crate::families::agents::require_label_free(tx, &reserved, &org, &label2)?;
+            }
             if let Some(p) = target_for_tx.as_ref() {
                 if !p.assignable() {
                     return Err(UaError::denied(

@@ -197,7 +197,7 @@ from it and may lag behind it.
 
 ## Current scorecard
 
-65 checks: 59 pass, 0 fail, 6 not-built.
+65 checks: 60 pass, 0 fail, 5 not-built.
 
 ### 1. Plan and delegate
 
@@ -288,9 +288,9 @@ back; see [policy](policy.md#approvals-in-the-audit-record).
 | `verify.trace-artifact-to-assignment` | pass | The bundle names who assigned the task and who took it. |
 | `verify.trace-artifact-to-handoff` | pass | `ua-verify` confirms offline that the hub attests to a sealed handoff at the reviewed head of the release. It is the hub's claim, never independent verification ([how](artifact-handoff.md#how-the-hub-does-it)). |
 | `verify.trace-artifact-to-approval` | pass | |
-| `verify.trace-artifact-to-policy` | not-built | The approval carries a caller-supplied policy reference (free text); no policy record exists to resolve it against. |
+| `verify.trace-artifact-to-policy` | pass | Verified `v5` hub bundle proves the recorded policy revision and canonical SHA-256 offline under `--require-proven-match` (`proven-match`), while the `v5` organization bundle withholds the policy document and caps at `hub-assertion` ([design](artifact-policy-attempt-binding.md)). |
 | `verify.policy-reference-recorded` | pass | A label, not a resolvable policy. |
-| `verify.trace-artifact-to-run-attempt` | not-built | A merge is not recorded against a run attempt. |
+| `verify.trace-artifact-to-run-attempt` | pass | Resumed run attempts (`run_id`, `attempt`, `fence`, `binding_origin`) bind through deliverable revisions, handoffs, authorizations, and merges, and verify offline in `v5` hub and org bundles (`ua-verify` `attempt_trace`). |
 | `verify.trace-artifact-to-checks-at-revision` | pass | |
 | `verify.record-fingerprint-recomputed-offline` | pass | Detects only a record edited without updating the stated fingerprint. |
 | `verify.integrity-an-editor-cannot-recompute` | pass | The organization bundle's manifest is signed offline; recomputing the hashes without the key is refused. |

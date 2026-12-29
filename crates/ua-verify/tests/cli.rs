@@ -85,3 +85,50 @@ fn older_merkle_pin_conflict_fails_and_v3_pin_warns_honestly() {
         "v3 bundle with pin must warn that the pin was not checked: {verdict}"
     );
 }
+
+#[test]
+fn require_proven_match_refuses_handoff_flags() {
+    let tmp_t = std::env::temp_dir().join(format!("ua-verify-cli-ht-{}.json", std::process::id()));
+    let tmp_r = std::env::temp_dir().join(format!("ua-verify-cli-hr-{}.json", std::process::id()));
+    std::fs::write(&tmp_t, "{}").unwrap();
+    std::fs::write(&tmp_r, "{}").unwrap();
+    let out = run(&[
+        "--require-proven-match",
+        "--handoff-target",
+        tmp_t.to_str().unwrap(),
+        "--handoff-receipt",
+        tmp_r.to_str().unwrap(),
+    ]);
+    let _ = std::fs::remove_file(&tmp_t);
+    let _ = std::fs::remove_file(&tmp_r);
+    assert_eq!(out.status.code(), Some(2), "expected usage exit 2: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be combined"),
+        "expected usage error refusing --require-proven-match with handoff flags, got: {stderr}"
+    );
+}
+
+#[test]
+fn strict_policy_distinguishes_legacy_evidence_from_tampering() {
+    let valid = "v4/bundles/v4-valid-hub";
+    let trust = "trust/trust.json";
+    let normal = run(&[valid, "--trust-file", trust, "--json"]);
+    assert_eq!(normal.status.code(), Some(0), "{normal:?}");
+
+    // Usage errors also exit 2. Require a structured verdict from the actual
+    // binary so an unsupported or ignored flag cannot satisfy the drill.
+    let strict = |bundle: &str, code: i32, reason: &str| {
+        let out = run(&[bundle, "--trust-file", trust, "--require-proven-match", "--json"]);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let verdict: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(verdict["exit_code"], code);
+        assert_eq!(verdict["ok"], false);
+        assert_eq!(verdict["reason"], reason);
+        verdict
+    };
+    let legacy = strict(valid, 2, "proven_match_required");
+    assert_eq!(legacy["policy_trace"]["result"], "missing-legacy");
+    assert_eq!(legacy["policy_trace"]["independently_verified"], false);
+    strict("v4/bundles/v4-unsigned-tamper-beats-held-back", 1, "file_digest_mismatch");
+}
