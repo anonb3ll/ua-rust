@@ -2262,6 +2262,7 @@ pub(crate) struct PhaseMetricsInput<'a> {
     pub(crate) steal_pct: Option<f64>,
     pub(crate) peak_kb: Option<u64>,
     pub(crate) wal: Option<(u64, u64, u64)>,
+    pub(crate) wal_restart: Option<ua_store::db::WalRestartStats>,
     pub(crate) db: Option<(u64, u64)>,
     pub(crate) events_appended: Option<i64>,
 }
@@ -2394,12 +2395,33 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         (proc_cpu, proc_rss, Value::Null)
     };
     let wal_json = match inp.wal {
-        Some((before, after, peak)) => json!({
-            "before_bytes": before,
-            "after_bytes": after,
-            "peak_bytes": peak,
-            "growth_bytes": after as i64 - before as i64,
-        }),
+        Some((before, after, peak)) => {
+            let mut m = json!({
+                "before_bytes": before,
+                "after_bytes": after,
+                "peak_bytes": peak,
+                "growth_bytes": after as i64 - before as i64,
+            });
+            if let Some(r) = inp.wal_restart
+                && let Some(obj) = m.as_object_mut()
+            {
+                obj.insert("restart_soft_attempts".into(), json!(r.soft_attempts));
+                obj.insert("restart_soft_ok".into(), json!(r.soft_ok));
+                obj.insert("restart_hard_attempts".into(), json!(r.hard_attempts));
+                obj.insert("restart_hard_ok".into(), json!(r.hard_ok));
+                obj.insert("restart_ok".into(), json!(r.ok));
+                obj.insert("restart_busy".into(), json!(r.busy));
+                obj.insert("restart_max_pause_ms".into(), json!(round3(r.max_pause.as_secs_f64() * 1000.0)));
+                obj.insert(
+                    "restart_total_pause_ms".into(),
+                    json!(round3(r.total_pause.as_secs_f64() * 1000.0)),
+                );
+                obj.insert("passive_runs".into(), json!(r.passive_runs));
+                obj.insert("passive_total_ms".into(), json!(round3(r.total_passive.as_secs_f64() * 1000.0)));
+                obj.insert("passive_max_ms".into(), json!(round3(r.max_passive.as_secs_f64() * 1000.0)));
+            }
+            m
+        }
         None => Value::Null,
     };
     let db_json = match inp.db {
@@ -2465,6 +2487,7 @@ async fn phase_unpaced(
 
     let stop = CancellationToken::new();
     let streams_stop = CancellationToken::new();
+    let wal_restart_before = hub.db().wal_restart_stats();
     let wal_peak = Arc::new(AtomicU64::new(wal_before));
     let sampler = spawn_wal_sampler(wal.clone(), wal_peak.clone(), stop.clone());
 
@@ -2573,6 +2596,22 @@ async fn phase_unpaced(
         steal_pct,
         peak_kb,
         wal: Some((wal_before, wal_after, wal_peak.load(Ordering::Relaxed))),
+        wal_restart: Some({
+            let after = hub.db().wal_restart_stats();
+            ua_store::db::WalRestartStats {
+                soft_attempts: after.soft_attempts.saturating_sub(wal_restart_before.soft_attempts),
+                soft_ok: after.soft_ok.saturating_sub(wal_restart_before.soft_ok),
+                hard_attempts: after.hard_attempts.saturating_sub(wal_restart_before.hard_attempts),
+                hard_ok: after.hard_ok.saturating_sub(wal_restart_before.hard_ok),
+                ok: after.ok.saturating_sub(wal_restart_before.ok),
+                busy: after.busy.saturating_sub(wal_restart_before.busy),
+                max_pause: after.max_pause,
+                total_pause: after.total_pause.saturating_sub(wal_restart_before.total_pause),
+                passive_runs: after.passive_runs.saturating_sub(wal_restart_before.passive_runs),
+                total_passive: after.total_passive.saturating_sub(wal_restart_before.total_passive),
+                max_passive: after.max_passive,
+            }
+        }),
         db: Some((db_before, db_after)),
         events_appended: Some(events_appended),
     }))
@@ -2810,6 +2849,7 @@ async fn phase_paced_local(
     let seq_before: i64 = hub
         .db()
         .read(|c| Ok(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| r.get(0))?))?;
+    let wal_restart_before = hub.db().wal_restart_stats();
     let wal_stop = CancellationToken::new();
     let wal_peak = Arc::new(AtomicU64::new(wal_before));
     let sampler = spawn_wal_sampler(wal.clone(), wal_peak.clone(), wal_stop.clone());
@@ -2845,6 +2885,22 @@ async fn phase_paced_local(
         steal_pct: out.steal_pct,
         peak_kb: out.peak_kb,
         wal: Some((wal_before, wal_after, wal_peak.load(Ordering::Relaxed))),
+        wal_restart: Some({
+            let after = hub.db().wal_restart_stats();
+            ua_store::db::WalRestartStats {
+                soft_attempts: after.soft_attempts.saturating_sub(wal_restart_before.soft_attempts),
+                soft_ok: after.soft_ok.saturating_sub(wal_restart_before.soft_ok),
+                hard_attempts: after.hard_attempts.saturating_sub(wal_restart_before.hard_attempts),
+                hard_ok: after.hard_ok.saturating_sub(wal_restart_before.hard_ok),
+                ok: after.ok.saturating_sub(wal_restart_before.ok),
+                busy: after.busy.saturating_sub(wal_restart_before.busy),
+                max_pause: after.max_pause,
+                total_pause: after.total_pause.saturating_sub(wal_restart_before.total_pause),
+                passive_runs: after.passive_runs.saturating_sub(wal_restart_before.passive_runs),
+                total_passive: after.total_passive.saturating_sub(wal_restart_before.total_passive),
+                max_passive: after.max_passive,
+            }
+        }),
         db: Some((db_before, db_after)),
         events_appended: Some(events_appended),
     }))
@@ -2920,6 +2976,7 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
         steal_pct: out.steal_pct,
         peak_kb: out.peak_kb,
         wal: None,
+        wal_restart: None,
         db: None,
         events_appended: None,
     });

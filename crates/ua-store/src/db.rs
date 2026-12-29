@@ -42,17 +42,31 @@ pub const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// warning threshold.
 pub const WAL_RESTART_TRIGGER_BYTES: u64 = 36 * 1024 * 1024;
 /// Maximum time the writer pauses new in-process reader checkouts while
-/// waiting for active readers to drain before running `RESTART`. Keeps nested
-/// `read -> write` / `read -> read` closures deadlock-free and stays well below
-/// `/readyz`'s 500 ms store probe timeout.
+/// waiting for active readers to drain at [`WAL_RESTART_TRIGGER_BYTES`]. Keeps
+/// short-reader workloads snappy and nested `read -> write` / `read -> read`
+/// closures deadlock-free.
 pub const WAL_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+/// Higher WAL size threshold that escalates the reader-drain timeout to
+/// [`WAL_RESTART_HARD_DRAIN_TIMEOUT`] when moderately slow concurrent reads
+/// (for example 200-350 ms FTS searches under CPU saturation) outlast the soft
+/// 50 ms drain. Kept below the 64 MiB doctor warning threshold so WAL resets
+/// before crossing 64 MiB.
+pub const WAL_RESTART_HARD_TRIGGER_BYTES: u64 = 48 * 1024 * 1024;
+/// Escalated reader-drain timeout used once `-wal` reaches
+/// [`WAL_RESTART_HARD_TRIGGER_BYTES`]. Together with
+/// [`WAL_RESTART_BUSY_TIMEOUT`] (25 ms), stays well below `/readyz`'s 500 ms
+/// store probe timeout while letting in-flight 200-350 ms reads drain cleanly.
+pub const WAL_RESTART_HARD_DRAIN_TIMEOUT: Duration = Duration::from_millis(350);
 /// Short SQLite busy timeout used for `PRAGMA wal_checkpoint(RESTART)` once
 /// in-process readers have drained (handles any external reader process).
 pub const WAL_RESTART_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
-/// Initial backoff after a busy `RESTART` attempt before trying again.
-pub const WAL_RESTART_BACKOFF_MIN: Duration = Duration::from_millis(100);
-/// Upper bound on exponential backoff while a long reader keeps `RESTART` busy.
+/// Initial backoff after a busy `RESTART` attempt before trying again (both tiers).
+pub const WAL_RESTART_BACKOFF_MIN: Duration = Duration::from_millis(500);
+/// Upper bound on exponential backoff in the soft tier (`36..48 MiB`).
 pub const WAL_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// Upper bound on exponential backoff in the hard tier (`>= 48 MiB`) so a
+/// multi-minute reader (backup/export) cannot force frequent 350 ms read pauses.
+pub const WAL_RESTART_HARD_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 /// Shared handle to the database. Cheap to clone.
 #[derive(Clone)]
@@ -66,9 +80,12 @@ static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
 struct WalRestartConfig {
     trigger_bytes: u64,
     drain_timeout: Duration,
+    hard_trigger_bytes: u64,
+    hard_drain_timeout: Duration,
     busy_timeout: Duration,
     backoff_min: Duration,
     backoff_max: Duration,
+    hard_backoff_max: Duration,
 }
 
 impl Default for WalRestartConfig {
@@ -76,9 +93,12 @@ impl Default for WalRestartConfig {
         Self {
             trigger_bytes: WAL_RESTART_TRIGGER_BYTES,
             drain_timeout: WAL_RESTART_DRAIN_TIMEOUT,
+            hard_trigger_bytes: WAL_RESTART_HARD_TRIGGER_BYTES,
+            hard_drain_timeout: WAL_RESTART_HARD_DRAIN_TIMEOUT,
             busy_timeout: WAL_RESTART_BUSY_TIMEOUT,
             backoff_min: WAL_RESTART_BACKOFF_MIN,
             backoff_max: WAL_RESTART_BACKOFF_MAX,
+            hard_backoff_max: WAL_RESTART_HARD_BACKOFF_MAX,
         }
     }
 }
@@ -87,21 +107,46 @@ impl Default for WalRestartConfig {
 struct WalCheckpointState {
     backoff: Duration,
     next_attempt_at: Option<Instant>,
+    hard_tier_tried: bool,
+    soft_attempts: u64,
+    soft_ok: u64,
+    hard_attempts: u64,
+    hard_ok: u64,
     restart_ok: u64,
     restart_busy: u64,
     last_pause: Duration,
     max_pause: Duration,
+    total_pause: Duration,
+    passive_runs: u64,
+    total_passive: Duration,
+    max_passive: Duration,
 }
 
 /// Summary of bounded WAL restart checkpoints run by this [`Db`] since open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalRestartStats {
-    /// Number of `PRAGMA wal_checkpoint(RESTART)` runs that completed cleanly.
+    /// Soft-tier (`36..48 MiB`) `RESTART` attempts.
+    pub soft_attempts: u64,
+    /// Soft-tier `RESTART` runs that completed cleanly (`busy == false`).
+    pub soft_ok: u64,
+    /// Hard-tier (`>= 48 MiB`) `RESTART` attempts.
+    pub hard_attempts: u64,
+    /// Hard-tier `RESTART` runs that completed cleanly (`busy == false`).
+    pub hard_ok: u64,
+    /// Total `PRAGMA wal_checkpoint(RESTART)` runs that completed cleanly.
     pub ok: u64,
-    /// Number of `PRAGMA wal_checkpoint(RESTART)` runs that returned `busy`.
+    /// Total `PRAGMA wal_checkpoint(RESTART)` runs that returned `busy`.
     pub busy: u64,
     /// Longest observed reader-drain + `RESTART` pause since open.
     pub max_pause: Duration,
+    /// Cumulative reader-drain + `RESTART` pause time since open.
+    pub total_pause: Duration,
+    /// Number of `PRAGMA wal_checkpoint(PASSIVE)` preloads run under the writer lock.
+    pub passive_runs: u64,
+    /// Cumulative time spent in `PRAGMA wal_checkpoint(PASSIVE)` preloads (before `pause_start`).
+    pub total_passive: Duration,
+    /// Longest single `PRAGMA wal_checkpoint(PASSIVE)` preload.
+    pub max_passive: Duration,
 }
 
 struct Inner {
@@ -581,11 +626,23 @@ impl Db {
         Some(self.inner.wal_peak_bytes.load(Ordering::Relaxed))
     }
 
-    /// Counts and longest observed pause of bounded `RESTART` checkpoints run
+    /// Counts and pause/passive durations of bounded `RESTART` checkpoints run
     /// by this [`Db`] since open.
     pub fn wal_restart_stats(&self) -> WalRestartStats {
         let st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        WalRestartStats { ok: st.restart_ok, busy: st.restart_busy, max_pause: st.max_pause }
+        WalRestartStats {
+            soft_attempts: st.soft_attempts,
+            soft_ok: st.soft_ok,
+            hard_attempts: st.hard_attempts,
+            hard_ok: st.hard_ok,
+            ok: st.restart_ok,
+            busy: st.restart_busy,
+            max_pause: st.max_pause,
+            total_pause: st.total_pause,
+            passive_runs: st.passive_runs,
+            total_passive: st.total_passive,
+            max_passive: st.max_passive,
+        }
     }
 
     /// Bound WAL growth under overlapping readers: when `-wal` exceeds the
@@ -602,25 +659,51 @@ impl Db {
             let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
             st.backoff = Duration::ZERO;
             st.next_attempt_at = None;
+            st.hard_tier_tried = false;
             return;
         }
+        let in_hard_tier = wal_bytes >= cfg.hard_trigger_bytes;
         let now = Instant::now();
         {
-            let st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-            if st.next_attempt_at.is_some_and(|next| now < next) {
+            let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+            if in_hard_tier && !st.hard_tier_tried {
+                // Crossing into the hard tier gets one immediate attempt with a
+                // fresh backoff schedule instead of waiting out a stale
+                // soft-tier backoff.
+                st.hard_tier_tried = true;
+                st.backoff = Duration::ZERO;
+                st.next_attempt_at = None;
+            } else if !in_hard_tier {
+                st.hard_tier_tried = false;
+                if st.next_attempt_at.is_some_and(|next| now < next) {
+                    return;
+                }
+            } else if st.next_attempt_at.is_some_and(|next| now < next) {
                 return;
             }
         }
 
         // Step 1: copy frames passively while readers keep running at full speed.
+        // Timed separately from reader pause because the writer lock is held
+        // here while readers are not yet paused.
+        let passive_start = Instant::now();
         let passive: rusqlite::Result<(i64, i64, i64)> =
             conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        let passive_elapsed = passive_start.elapsed();
+        {
+            let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+            st.passive_runs = st.passive_runs.saturating_add(1);
+            st.total_passive = st.total_passive.saturating_add(passive_elapsed);
+            if passive_elapsed > st.max_passive {
+                st.max_passive = passive_elapsed;
+            }
+        }
         let log_frames = match passive {
             Ok((_busy, log_frames, _ckpt)) => log_frames,
             Err(e) => {
                 tracing::warn!(error = %e, wal_bytes, "passive WAL checkpoint probe failed");
                 let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-                advance_wal_backoff(&mut st, cfg);
+                advance_wal_backoff(&mut st, cfg, in_hard_tier);
                 return;
             }
         };
@@ -630,9 +713,11 @@ impl Db {
         }
 
         // Step 2: pause new reader checkouts and wait up to `drain_timeout`
-        // for in-process active readers to finish.
+        // (escalated to `hard_drain_timeout` once `-wal` reaches
+        // `hard_trigger_bytes`) for in-process active readers to finish.
+        let drain_timeout = if in_hard_tier { cfg.hard_drain_timeout } else { cfg.drain_timeout };
         let pause_start = Instant::now();
-        let drain_deadline = pause_start + cfg.drain_timeout;
+        let drain_deadline = pause_start + drain_timeout;
         let outcome = {
             let drain_guard = {
                 let mut pool = lock_pool(&self.inner);
@@ -675,23 +760,35 @@ impl Db {
 
         let _ = self.sample_wal_bytes();
         let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if in_hard_tier {
+            st.hard_attempts = st.hard_attempts.saturating_add(1);
+        } else {
+            st.soft_attempts = st.soft_attempts.saturating_add(1);
+        }
         st.last_pause = pause_elapsed;
+        st.total_pause = st.total_pause.saturating_add(pause_elapsed);
         if pause_elapsed > st.max_pause {
             st.max_pause = pause_elapsed;
         }
         match outcome {
             Ok((false, _log, _ckpt)) => {
                 st.restart_ok = st.restart_ok.saturating_add(1);
+                if in_hard_tier {
+                    st.hard_ok = st.hard_ok.saturating_add(1);
+                } else {
+                    st.soft_ok = st.soft_ok.saturating_add(1);
+                }
                 st.backoff = Duration::ZERO;
                 st.next_attempt_at = None;
+                st.hard_tier_tried = false;
             }
             Ok((true, _log, _ckpt)) => {
                 st.restart_busy = st.restart_busy.saturating_add(1);
-                advance_wal_backoff(&mut st, cfg);
+                advance_wal_backoff(&mut st, cfg, in_hard_tier);
             }
             Err(e) => {
                 tracing::warn!(error = %e, wal_bytes, "bounded WAL RESTART checkpoint failed");
-                advance_wal_backoff(&mut st, cfg);
+                advance_wal_backoff(&mut st, cfg, in_hard_tier);
             }
         }
     }
@@ -1012,12 +1109,10 @@ pub(crate) fn write_on_connection<T>(
     run_write(conn, None, None, None, f).0
 }
 
-fn advance_wal_backoff(st: &mut WalCheckpointState, cfg: WalRestartConfig) {
-    let next = if st.backoff.is_zero() {
-        cfg.backoff_min
-    } else {
-        st.backoff.saturating_mul(2).min(cfg.backoff_max)
-    };
+fn advance_wal_backoff(st: &mut WalCheckpointState, cfg: WalRestartConfig, in_hard_tier: bool) {
+    let cap = if in_hard_tier { cfg.hard_backoff_max } else { cfg.backoff_max };
+    let next =
+        if st.backoff.is_zero() { cfg.backoff_min.min(cap) } else { st.backoff.saturating_mul(2).min(cap) };
     st.backoff = next;
     st.next_attempt_at = Some(Instant::now() + next);
 }
@@ -1931,12 +2026,17 @@ mod tests {
 
     #[test]
     fn wal_restart_drain_is_bounded_for_nested_read_calling_write_and_nested_read() {
-        // Readiness probe sanity: /readyz waits 500 ms, which must exceed the
-        // drain + RESTART busy-timeout budget so /readyz does not flap.
+        // Readiness probe sanity: /readyz waits 500 ms, which must exceed even
+        // the escalated hard-tier drain + RESTART busy-timeout budget so
+        // /readyz does not flap.
         assert!(
-            WAL_RESTART_DRAIN_TIMEOUT + WAL_RESTART_BUSY_TIMEOUT < Duration::from_millis(500),
-            "drain + restart timeout must stay well below /readyz 500 ms timeout"
+            WAL_RESTART_HARD_DRAIN_TIMEOUT + WAL_RESTART_BUSY_TIMEOUT < Duration::from_millis(500),
+            "hard drain + restart timeout must stay well below /readyz 500 ms timeout"
         );
+        assert!(WAL_RESTART_DRAIN_TIMEOUT < WAL_RESTART_HARD_DRAIN_TIMEOUT);
+        assert!(WAL_RESTART_TRIGGER_BYTES < WAL_RESTART_HARD_TRIGGER_BYTES);
+        assert_eq!(WAL_RESTART_BACKOFF_MIN, Duration::from_millis(500));
+        assert!(WAL_RESTART_HARD_BACKOFF_MAX >= Duration::from_secs(10));
 
         let (_dir, db) = file_db();
         let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
@@ -1945,9 +2045,12 @@ mod tests {
                 wal_restart: WalRestartConfig {
                     trigger_bytes: 32 * 1024,
                     drain_timeout: Duration::from_millis(40),
+                    hard_trigger_bytes: 64 * 1024 * 1024,
+                    hard_drain_timeout: Duration::from_millis(40),
                     busy_timeout: Duration::from_millis(20),
                     backoff_min: Duration::from_millis(80),
                     backoff_max: Duration::from_millis(200),
+                    hard_backoff_max: Duration::from_millis(400),
                 },
                 ..inner
             }),
@@ -2032,9 +2135,12 @@ mod tests {
                 wal_restart: WalRestartConfig {
                     trigger_bytes: TRIGGER_BYTES,
                     drain_timeout: Duration::from_millis(30),
+                    hard_trigger_bytes: 64 * 1024 * 1024,
+                    hard_drain_timeout: Duration::from_millis(30),
                     busy_timeout: Duration::from_millis(20),
                     backoff_min: Duration::from_millis(60),
                     backoff_max: Duration::from_millis(200),
+                    hard_backoff_max: Duration::from_millis(400),
                 },
                 ..inner
             }),
@@ -2128,5 +2234,190 @@ mod tests {
         // In-memory DB returns None for wal_peak_bytes.
         let mem = Db::open_in_memory(&[PART]).unwrap();
         assert_eq!(mem.wal_peak_bytes(), None);
+    }
+
+    #[test]
+    fn wal_restart_escalates_drain_timeout_at_hard_trigger() {
+        use std::sync::atomic::AtomicBool;
+
+        let (_dir, db) = file_db();
+        const LIMIT_BYTES: i64 = 128 * 1024;
+        const SOFT_TRIGGER: u64 = 160 * 1024;
+        const HARD_TRIGGER: u64 = 256 * 1024;
+        let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+        let db = Db {
+            inner: Arc::new(Inner {
+                wal_restart: WalRestartConfig {
+                    trigger_bytes: SOFT_TRIGGER,
+                    drain_timeout: Duration::from_millis(15),
+                    hard_trigger_bytes: HARD_TRIGGER,
+                    hard_drain_timeout: Duration::from_millis(180),
+                    busy_timeout: Duration::from_millis(25),
+                    backoff_min: Duration::from_millis(50),
+                    backoff_max: Duration::from_millis(200),
+                    hard_backoff_max: Duration::from_millis(400),
+                },
+                ..inner
+            }),
+        };
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 16i64).unwrap();
+            conn.pragma_update(None, "journal_size_limit", LIMIT_BYTES).unwrap();
+        }
+        let payload = "h".repeat(3500);
+        for _ in 0..5 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Two staggered 70 ms readers always outlast the 15 ms soft drain but
+        // finish comfortably inside the 180 ms hard drain.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for idx in 0..2 {
+            let db = db.clone();
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(idx * 35));
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = db.read(|c| {
+                        c.execute_batch("BEGIN DEFERRED;")?;
+                        let _: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                        std::thread::sleep(Duration::from_millis(70));
+                        c.execute_batch("COMMIT;")?;
+                        Ok(())
+                    });
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        for _ in 0..160 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let peak = db.wal_peak_bytes().unwrap();
+        let stats = db.wal_restart_stats();
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        assert!(stats.hard_ok >= 2, "hard-tier drain must reset WAL despite 70 ms readers: {stats:?}");
+        assert!(stats.passive_runs >= stats.hard_attempts, "passive preloads are counted: {stats:?}");
+        assert!(
+            peak <= HARD_TRIGGER * 3,
+            "hard-tier escalation must keep WAL bounded near {HARD_TRIGGER}, got {peak} ({stats:?})"
+        );
+    }
+
+    #[test]
+    fn wal_restart_long_reader_in_hard_tier_bounds_pauses_and_lets_other_reads_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let (_dir, db) = file_db();
+        const LIMIT_BYTES: i64 = 128 * 1024;
+        const SOFT_TRIGGER: u64 = 160 * 1024;
+        const HARD_TRIGGER: u64 = 224 * 1024;
+        let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+        let db = Db {
+            inner: Arc::new(Inner {
+                wal_restart: WalRestartConfig {
+                    trigger_bytes: SOFT_TRIGGER,
+                    drain_timeout: Duration::from_millis(15),
+                    hard_trigger_bytes: HARD_TRIGGER,
+                    hard_drain_timeout: Duration::from_millis(35),
+                    busy_timeout: Duration::from_millis(15),
+                    backoff_min: Duration::from_millis(150),
+                    backoff_max: Duration::from_millis(300),
+                    hard_backoff_max: Duration::from_millis(900),
+                },
+                ..inner
+            }),
+        };
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 16i64).unwrap();
+            conn.pragma_update(None, "journal_size_limit", LIMIT_BYTES).unwrap();
+        }
+        let payload = "b".repeat(3500);
+        for _ in 0..5 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Hold one long reader across ~1.6 s while writes push well past HARD_TRIGGER.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let long_db = db.clone();
+        let long_reader = std::thread::spawn(move || {
+            long_db
+                .read(|c| {
+                    c.execute_batch("BEGIN DEFERRED;")?;
+                    let n: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                    ready_tx.send(n).unwrap();
+                    release_rx.recv().unwrap();
+                    c.execute_batch("COMMIT;")?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(ready_rx.recv().unwrap(), 5);
+
+        // Concurrent normal readers must keep completing between backed-off pauses.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads_done = Arc::new(AtomicUsize::new(0));
+        let read_db = db.clone();
+        let stop_r = Arc::clone(&stop);
+        let reads_done_r = Arc::clone(&reads_done);
+        let other_reader = std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                let n: i64 =
+                    read_db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap();
+                assert!(n >= 5);
+                reads_done_r.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stats = db.wal_restart_stats();
+        let completed_between = reads_done.load(Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        release_tx.send(()).unwrap();
+        other_reader.join().unwrap();
+        long_reader.join().unwrap();
+
+        // With backoff 150 -> 300 -> 600 -> 900 ms over ~1.5 s, hard-tier attempts
+        // must stay tightly bounded (<= 5), and other reads must run freely between pauses.
+        assert!(
+            stats.hard_attempts >= 1 && stats.hard_attempts <= 6,
+            "hard-tier pauses must be bounded by exponential backoff over 1.5 s: {stats:?}"
+        );
+        assert!(
+            completed_between >= 20,
+            "other reads must keep completing between backed-off pauses, got {completed_between} ({stats:?})"
+        );
     }
 }
