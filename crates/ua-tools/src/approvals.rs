@@ -676,6 +676,7 @@ pub(crate) fn gate_via_with_policy_detail(
     reusable_pass_allowed: bool,
     session_anchor: Option<&str>,
     policy_rule: Option<&str>,
+    expected_admission_digest: Option<&str>,
 ) -> UaResult<(GateOutcome, Option<PolicyChangedRefusal>)> {
     let org = caller.org_id.as_str();
     require_org(tx, org)?;
@@ -688,6 +689,25 @@ pub(crate) fn gate_via_with_policy_detail(
     let sha = payload_sha256(tool, args);
     let now = ua_core::time::now();
     let task_id = args.get("task_id").and_then(Value::as_i64);
+    if let Some(adm_digest) = expected_admission_digest
+        && !adm_digest.eq_ignore_ascii_case(&live_policy.digest)
+    {
+        let r = Refusal::new(tool, RefusalReason::BindingChanged)
+            .task(task_id)
+            .hashes(None, Some(sha))
+            .policy_hashes(Some(adm_digest.to_string()), Some(live_policy.digest.clone()))
+            .detail("policy_changed_during_admission")
+            .via(via);
+        refused(tx, org, &caller.label, &r, None)?;
+        return Err(UaError::denied(
+            "binding_changed",
+            format!(
+                "policy changed between admission ({adm_digest}) and approval gate ({}) \
+                 (policy_changed_during_admission); retry under the live policy",
+                live_policy.digest
+            ),
+        ));
+    }
     let (requester_kind, requester_id) = requester_pair(tx, caller)?;
     let oauth_grant_digest = tx.oauth_grant_digest_for(org, &caller.label).map(str::to_owned);
 
@@ -960,6 +980,7 @@ pub(crate) fn gate_via_with_policy(
         reusable_pass_allowed,
         session_anchor,
         policy_rule,
+        None,
     )
     .map(|(outcome, _)| outcome)
 }
@@ -1493,24 +1514,44 @@ pub(crate) fn resolvable_by(
     let mut out = Vec::new();
     for id in ua_store::approvals::pending_ids(c, org)? {
         let row = stored(c, org, id)?;
-        if may_approve(c, cfg, &row, caller)? {
+        if row_refusal(c, cfg, &row, caller)?.is_none() {
             out.push(row);
         }
     }
     Ok(out)
 }
 
-/// Whether the row's own rules let `caller`, a decider of its organization,
+/// Why `caller` may not approve pending `row`, or `None` when it may. For a
+/// page only: it follows the checks of [`resolve`] for a one-shot approval,
+/// which decides again when the person acts.
+pub fn approve_refusal(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
+    match approver_refusal(c, row, caller)? {
+        Some(e) => Ok(Some(e)),
+        None => row_refusal(c, cfg, row, caller),
+    }
+}
+
+/// Why the row's own rules do not let `caller`, a decider of its organization,
 /// approve pending `row`: who asked, and what a release or a budget override
 /// also needs.
-fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller: &Caller) -> UaResult<bool> {
+fn row_refusal(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
     let requester =
         is_requester(c, row, caller)? || row.requested_by.as_deref() == Some(caller.label.as_str());
     if requester
         && (crate::families::profiles::is_profile_definition_write_tool(&row.tool)
             || !is_org_owner_of(c, caller, &row.org_id)?)
     {
-        return Ok(false);
+        return Ok(Some(UaError::denied("self_approval", "the approver must differ from the requester")));
     }
     if row.tool == crate::families::deliverables::RELEASE_TOOL {
         let requested_by = row.requested_by.as_deref().unwrap_or_default();
@@ -1519,20 +1560,26 @@ fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller
             requested_by,
             &caller.label,
         )
-        .is_ok());
+        .err());
     }
     if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL {
-        return if row.org_id == ua_core::DEFAULT_ORG {
-            Ok(ua_org::authz::Authz::new(cfg).holds(
+        let allowed = if row.org_id == ua_core::DEFAULT_ORG {
+            ua_org::authz::Authz::new(cfg).holds(
                 caller,
                 &[ua_org::authz::Authority::Operator],
                 &caller.org_id,
-            ))
+            )
         } else {
-            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)
+            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)?
         };
+        if !allowed {
+            return Ok(Some(UaError::denied(
+                "operator_authorization_required",
+                "approving a budget override needs an operator, or an owner of the organization",
+            )));
+        }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Set `expires_at` on an approved pass and report whether it is past its TTL.
@@ -2236,4 +2283,119 @@ pub fn register(r: &mut Registry) {
         )
         .family("approvals"),
     );
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+    use ua_core::identity::Transport;
+    use ua_core::{ActorKind, Profile};
+
+    #[test]
+    fn admission_vs_gate_policy_snapshot_race_fails_closed_without_spending_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy_path = tmp.path().join("policy.yaml");
+        std::fs::write(
+            &policy_path,
+            "version: 1\nenabled: true\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n",
+        )
+        .unwrap();
+        let mut cfg = Config::for_home(tmp.path());
+        cfg.policy_file = Some(policy_path);
+        cfg.human_identities = vec!["operator".into()];
+        let hub = Hub::in_memory(cfg).unwrap();
+        crate::people::bootstrap(&hub).unwrap();
+
+        let mut dev = Caller::local("builder-1", Transport::Mcp);
+        dev.kind = ActorKind::Agent;
+        dev.profile = Profile::Developer;
+
+        let mut op = Caller::local("operator", Transport::Http);
+        op.kind = ActorKind::Human;
+        op.profile = Profile::Coordinator;
+
+        let args = json!({ "task_id": 1 });
+        let cfg_clone = hub.cfg().clone();
+        let dev_clone = dev.clone();
+        let args_clone = args.clone();
+        let approval_id = hub
+            .db()
+            .write(move |tx| {
+                let (outcome, _) = gate_via_with_policy_detail(
+                    tx,
+                    &cfg_clone,
+                    &dev_clone,
+                    "git_merge_task",
+                    &args_clone,
+                    Some("merge test"),
+                    false,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok(match outcome {
+                    GateOutcome::Pending { approval_id } => approval_id,
+                    other => panic!("expected pending approval, got {other:?}"),
+                })
+            })
+            .unwrap();
+
+        let ctx = ToolCtx { hub: hub.clone(), caller: op, resolved_profile: None };
+        resolve(
+            &ctx,
+            ResolveArgs {
+                id: approval_id,
+                decision: "approve".into(),
+                resolved_by: None,
+                reason: Some("ok".into()),
+                pass_scope: None,
+                pass_duration_secs: None,
+                pass_max_uses: None,
+            },
+        )
+        .unwrap();
+
+        // Simulate policy drift between admission and the approval gate by passing a stale
+        // admission digest that disagrees with the live policy on disk.
+        let cfg_clone2 = hub.cfg().clone();
+        let stale_digest = "0".repeat(64);
+        let err = hub
+            .db()
+            .write(move |tx| {
+                gate_via_with_policy_detail(
+                    tx,
+                    &cfg_clone2,
+                    &dev,
+                    "git_merge_task",
+                    &args,
+                    Some("merge test"),
+                    false,
+                    None,
+                    None,
+                    Some(stale_digest.as_str()),
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, UaError::Denied { reason_code, .. } if reason_code == "binding_changed"),
+            "expected binding_changed on admission-vs-gate race, got: {err:?}"
+        );
+
+        let (status, refused_count): (String, i64) = hub
+            .db()
+            .read(move |c| {
+                let status: String =
+                    c.query_row("SELECT status FROM approvals WHERE id = ?1", [approval_id], |r| r.get(0))?;
+                let count: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.approval.refused' \
+                     AND json_extract(payload, '$.detail') = 'policy_changed_during_admission'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((status, count))
+            })
+            .unwrap();
+        assert_eq!(status, "approved", "pass must not be spent when admission digest drifted");
+        assert_eq!(refused_count, 1, "expected exactly one admission-race refusal event");
+    }
 }

@@ -189,8 +189,14 @@ To ground every governed call and merge release in the exact policy evaluated:
      `binding_changed` naming the new approval ID so the caller can recover
      without a manual revoke.
    - Keep `policy_ref` strictly as a human-readable label. A free-text
-     `policy_ref` without `policy_document_sha256` classifies as
-     `missing-legacy`.
+     `policy_ref` without `policy_document_sha256` (and any legacy approval
+     row created before `policy_binding.v1` with `policy_digest = NULL`)
+     classifies as `missing-legacy`, never `proven-match`.
+   - At admission-to-gate handoff (`registry.rs` -> `approvals::gate`), the
+     gate compares the live policy digest against the admission snapshot's
+     digest inside the write transaction and fails closed with
+     `binding_changed` (`detail: "policy_changed_during_admission"`) if the
+     policy file changed in between.
    - Post-merge edits (`config_revision_manage commit` or `rollback` creating
      revision 2 after a merge authorized under revision 1) leave revision 1's
      immutable row, digest, and ledger chain intact.
@@ -259,10 +265,12 @@ inside the SQLite write transaction (never guessed from "latest run"):
 
 | Condition | Result | `independently_verified` | Reason / Detail |
 | --- | --- | --- | --- |
-| **`v5` bundle:** hash-verified `agent.git.merged` (hub-observed merge) names `(run_id, attempt, fence, binding_origin)` with `binding_origin IN ('run_credential', 'live_run', 'carried_from_revision')`; hash-verified `agent.deliverable.revised` for `(revision_id, reviewed_head)` names the identical `(run_id, attempt, fence)` and `task_id`; hash-verified `agent.dispatch.transition` rows in the same org confirm `(run_id, task_id, attempt, fence)` ran for that task (and was not fenced out prior to producing the revision); and any `policy_authorization` attempt tuple agrees identically | `proven-match` | `true` | `verified` |
-| Tuple agrees across events, **but** any of: (a) `binding_origin == "operator_cited"` (R5), (b) merge is forge-reported (`agent.github.pr_merged`), or (c) private attempt links come only from a hub-signed detached receipt | `hub-assertion` | `false` | `operator_cited_attempt` / `forge_merge_assertion` |
-| Any disagreement: merge cites attempt 1 while deliverable revision cites attempt 2; `run_id` belongs to another task or org; `fence` disagrees with `agent.dispatch.transition`; `reviewed_head` disagrees; or a ledger row is tampered | `mismatch` | `false` | `exit_code = 1` (`run_attempt_mismatch` / `attempt_fence_mismatch` / `attempt_task_mismatch`) |
+| **`v5` bundle:** hash-verified `agent.git.merged` (hub-observed merge) names `(run_id, attempt, fence, binding_origin)` with `binding_origin IN ('run_credential', 'live_run', 'carried_from_revision')`; an earlier hash-verified bound `agent.deliverable.revised` (strictly preceding the merge and carrying the tuple) for `(org_id, task_id, reviewed_head)` names the identical `(run_id, attempt, fence)`; an earlier hash-verified `agent.dispatch.transition` (strictly preceding that bound revision) in the same org confirms `(run_id, task_id, attempt, fence)` ran for that task without a higher fence already superseding it before that revision; and any `policy_authorization` attempt tuple agrees identically | `proven-match` | `true` | `verified` |
+| Tuple agrees across visible events with no contradiction, **but** any of: (a) `binding_origin == "operator_cited"` (R5, including with no bound revision), (b) a direct `live_run` / `run_credential` citation on an unbound or absent deliverable revision (anchored before the merge without the bound-revision prior-higher-fence check, while still refusing conflicting attempt/fence pairs, wrong task, and wrong org), (c) merge is forge-reported (`agent.github.pr_merged`), (d) corroborating row sits outside a windowed bundle or behind a prior redacted stub, or (e) bundle authorship is not verified | `hub-assertion` | `false` | `operator_cited_attempt` / `uncorroborated_revision_attempt` / `forge_merge_assertion` / `outside_bundle_window` / `redacted_corroborating_event` / `bundle_authorship_unverified` |
+| Any disagreement: merge cites attempt 1 while a pre-merge deliverable revision cites attempt 2; `run_id` belongs to another task or org; `fence` disagrees with `agent.dispatch.transition` or was superseded before the revision; matching transition appears only after the revision in a full-range bundle; `reviewed_head` disagrees; or a ledger row is tampered | `mismatch` | `false` | `exit_code = 1` (`run_attempt_mismatch` / `attempt_fence_mismatch` / `attempt_task_mismatch` / `attempt_org_mismatch` / `artifact_mismatch`) |
 | Historical merge/revision without recorded attempt binding, standalone non-dispatch workflow/node artifact without a parent `dispatch_runs` record (R6), or any `v1`–`v4` bundle carrying time-inferred fields (R7) | `missing-legacy` | `false` | `missing_attempt_binding` / `unbound_non_dispatch_artifact` / `inferred_pre_v5_bundle` (`exit_code = 2` under `--require-proven-match`) |
+
+*Note on `run_credential` reachability:* `SessionGrant::narrow` currently refuses `deliverable_revise`, `policy_authorization_record`, and `git_merge_task`, so `binding_origin = "run_credential"` is enforced in the resolver for forward compatibility when dispatch-scoped grants widen, while dispatched workflows today bind via `live_run` -> `carried_from_revision`.
 
 ## 5. Offline verifier output contract (`ua-verify`)
 

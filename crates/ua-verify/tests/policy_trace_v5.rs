@@ -355,8 +355,39 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
         "operator",
         ua_verify::canonical::GENESIS,
     );
-    let ev2 = make_event(
+    let ev_run = make_event(
         2,
+        "agent.dispatch.transition",
+        json!({
+            "run_id": "run-pt-1",
+            "task_id": 1,
+            "attempt": 1,
+            "fence": 1,
+            "state": "launched",
+            "run_state": "launched",
+        }),
+        "builder-1",
+        ev1.entry_hash.as_deref().unwrap(),
+    );
+    let ev_rev = make_event(
+        3,
+        "agent.deliverable.revised",
+        json!({
+            "deliverable_id": 1,
+            "task_id": 1,
+            "rev_no": 1,
+            "revision_id": 1,
+            "identity": head,
+            "run_id": "run-pt-1",
+            "attempt": 1,
+            "fence": 1,
+            "binding_origin": "live_run",
+        }),
+        "builder-1",
+        ev_run.entry_hash.as_deref().unwrap(),
+    );
+    let ev2 = make_event(
+        4,
         "agent.github.policy_authorization.recorded",
         json!({
             "authorization_id": 10,
@@ -370,12 +401,16 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
             "policy_revision": 1,
             "policy_document_sha256": doc_v1_sha,
             "policy_binding_mode": "config_revision",
+            "run_id": "run-pt-1",
+            "attempt": 1,
+            "fence": 1,
+            "binding_origin": "carried_from_revision",
         }),
         "operator",
-        ev1.entry_hash.as_deref().unwrap(),
+        ev_rev.entry_hash.as_deref().unwrap(),
     );
     let ev3 = make_event(
-        3,
+        5,
         "agent.github.policy_authorization.consumed",
         json!({
             "authorization_id": 10,
@@ -386,12 +421,16 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
             "policy_revision": 1,
             "policy_document_sha256": doc_v1_sha,
             "policy_binding_mode": "config_revision",
+            "run_id": "run-pt-1",
+            "attempt": 1,
+            "fence": 1,
+            "binding_origin": "carried_from_revision",
         }),
         "builder-1",
         ev2.entry_hash.as_deref().unwrap(),
     );
     let ev4 = make_event(
-        4,
+        6,
         "agent.git.merged",
         json!({
             "task_id": 1,
@@ -403,6 +442,10 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
             "policy_revision": 1,
             "policy_document_sha256": doc_v1_sha,
             "policy_binding_mode": "config_revision",
+            "run_id": "run-pt-1",
+            "attempt": 1,
+            "fence": 1,
+            "binding_origin": "carried_from_revision",
         }),
         "builder-1",
         ev3.entry_hash.as_deref().unwrap(),
@@ -430,7 +473,7 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
         &sk,
         key_id,
         Class::Hub,
-        &[ev1.clone(), ev2.clone(), ev3.clone(), ev4.clone()],
+        &[ev1.clone(), ev_run.clone(), ev_rev.clone(), ev2.clone(), ev3.clone(), ev4.clone()],
         std::slice::from_ref(&rev1),
         &[],
     );
@@ -460,7 +503,7 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
         &sk,
         key_id,
         Class::Hub,
-        &[ev1.clone(), ev2.clone(), ev3.clone(), ev4.clone()],
+        &[ev1.clone(), ev_run.clone(), ev_rev.clone(), ev2.clone(), ev3.clone(), ev4.clone()],
         &[bad_rev],
         &[],
     );
@@ -471,7 +514,7 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
     // 3. T5: drop `agent.github.policy_authorization.consumed` -> exit 1 mismatch.
     let dropped_dir = tempfile::tempdir().unwrap();
     let ev4_no_con = make_event(
-        3,
+        5,
         "agent.git.merged",
         serde_json::from_str(&ev4.payload).unwrap(),
         "builder-1",
@@ -482,7 +525,7 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
         &sk,
         key_id,
         Class::Hub,
-        &[ev1.clone(), ev2.clone(), ev4_no_con],
+        &[ev1.clone(), ev_run.clone(), ev_rev.clone(), ev2.clone(), ev4_no_con],
         std::slice::from_ref(&rev1),
         &[],
     );
@@ -492,22 +535,36 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
 
     // 4. T5: drop `agent.config.revision` -> exit 1 mismatch.
     let no_cfg_dir = tempfile::tempdir().unwrap();
-    let ev2_first = make_event(
+    let ev_run_first = make_event(
         1,
+        "agent.dispatch.transition",
+        serde_json::from_str(&ev_run.payload).unwrap(),
+        "builder-1",
+        ua_verify::canonical::GENESIS,
+    );
+    let ev_rev_second = make_event(
+        2,
+        "agent.deliverable.revised",
+        serde_json::from_str(&ev_rev.payload).unwrap(),
+        "builder-1",
+        ev_run_first.entry_hash.as_deref().unwrap(),
+    );
+    let ev2_first = make_event(
+        3,
         "agent.github.policy_authorization.recorded",
         serde_json::from_str(&ev2.payload).unwrap(),
         "operator",
-        ua_verify::canonical::GENESIS,
+        ev_rev_second.entry_hash.as_deref().unwrap(),
     );
     let ev3_second = make_event(
-        2,
+        4,
         "agent.github.policy_authorization.consumed",
         serde_json::from_str(&ev3.payload).unwrap(),
         "builder-1",
         ev2_first.entry_hash.as_deref().unwrap(),
     );
     let ev4_third = make_event(
-        3,
+        5,
         "agent.git.merged",
         serde_json::from_str(&ev4.payload).unwrap(),
         "builder-1",
@@ -518,7 +575,7 @@ fn v5_hub_proven_match_refuses_tampered_policy_doc_and_dropped_events() {
         &sk,
         key_id,
         Class::Hub,
-        &[ev2_first, ev3_second, ev4_third],
+        &[ev_run_first, ev_rev_second, ev2_first, ev3_second, ev4_third],
         std::slice::from_ref(&rev1),
         &[],
     );
@@ -561,6 +618,10 @@ fn v4_bundle_rejects_v5_recorded_artifact_fields() {
         recorded_policy_binding_mode: Some("config_revision".into()),
         recorded_policy_authorization_id: None,
         recorded_approval_id: None,
+        recorded_run_id: None,
+        recorded_attempt: None,
+        recorded_fence: None,
+        recorded_binding_origin: None,
     };
     write_signed_v5_bundle(dir.path(), &sk, key_id, Class::Hub, &[ev1], &[], &[art]);
     // Rewrite manifest format to v4 and re-sign with v4 predicate to prove v4 refuses v5 artifact fields.
@@ -773,8 +834,28 @@ fn v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion() {
         "operator",
         ua_verify::canonical::GENESIS,
     );
-    let ev2 = make_event(
+    let ev_run = make_event(
         2,
+        "agent.dispatch.transition",
+        json!({
+            "run_id": "run-ap-1", "task_id": 1, "attempt": 1, "fence": 1,
+            "state": "launched", "run_state": "launched",
+        }),
+        "builder-1",
+        ev1.entry_hash.as_deref().unwrap(),
+    );
+    let ev_rev = make_event(
+        3,
+        "agent.deliverable.revised",
+        json!({
+            "deliverable_id": 1, "task_id": 1, "rev_no": 1, "revision_id": 1, "identity": head,
+            "run_id": "run-ap-1", "attempt": 1, "fence": 1, "binding_origin": "live_run",
+        }),
+        "builder-1",
+        ev_run.entry_hash.as_deref().unwrap(),
+    );
+    let ev2 = make_event(
+        4,
         "agent.approval.requested",
         json!({
             "approval_id": 7, "tool": "git_merge_task", "requested_by": "builder-1",
@@ -782,10 +863,10 @@ fn v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion() {
             "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
         }),
         "builder-1",
-        ev1.entry_hash.as_deref().unwrap(),
+        ev_rev.entry_hash.as_deref().unwrap(),
     );
     let ev3 = make_event(
-        3,
+        5,
         "agent.approval.resolved",
         json!({
             "approval_id": 7, "tool": "git_merge_task", "payload_sha256": payload_sha,
@@ -797,7 +878,7 @@ fn v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion() {
         ev2.entry_hash.as_deref().unwrap(),
     );
     let ev4 = make_event(
-        4,
+        6,
         "agent.approval.consumed",
         json!({
             "approval_id": 7, "tool": "git_merge_task", "payload_sha256": payload_sha,
@@ -808,12 +889,13 @@ fn v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion() {
         ev3.entry_hash.as_deref().unwrap(),
     );
     let ev5 = make_event(
-        5,
+        7,
         "agent.git.merged",
         json!({
             "task_id": 1, "branch": "feat/a", "head": head, "target": "main", "commit_hash": commit,
             "approval_id": 7, "policy_revision": 1,
             "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+            "run_id": "run-ap-1", "attempt": 1, "fence": 1, "binding_origin": "carried_from_revision",
         }),
         "builder-1",
         ev4.entry_hash.as_deref().unwrap(),
@@ -840,7 +922,7 @@ fn v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion() {
         &sk,
         key_id,
         Class::Hub,
-        &[ev1.clone(), ev2.clone(), ev3.clone(), ev4.clone(), ev5.clone()],
+        &[ev1.clone(), ev_run.clone(), ev_rev.clone(), ev2.clone(), ev3.clone(), ev4.clone(), ev5.clone()],
         std::slice::from_ref(&rev1),
         &[],
     );
@@ -859,7 +941,7 @@ fn v5_one_time_approval_trace_hub_proven_match_and_org_hub_assertion() {
     let org_dir = tempfile::tempdir().unwrap();
     let mut org_rev = rev1;
     org_rev.document = None;
-    let org_events: Vec<Event> = [ev1, ev2, ev3, ev4, ev5]
+    let org_events: Vec<Event> = [ev1, ev_run, ev_rev, ev2, ev3, ev4, ev5]
         .into_iter()
         .enumerate()
         .map(|(i, mut e)| {
@@ -996,20 +1078,41 @@ fn v5_same_digest_different_revisions_cases_3a_and_3b() {
         "operator",
         ua_verify::canonical::GENESIS,
     );
-    let b2 = make_event(
+    let b_run = make_event(
         2,
+        "agent.dispatch.transition",
+        json!({
+            "run_id": "run-3b-1", "task_id": 2, "attempt": 1, "fence": 1,
+            "state": "launched", "run_state": "launched",
+        }),
+        "builder-1",
+        b1.entry_hash.as_deref().unwrap(),
+    );
+    let b_rev = make_event(
+        3,
+        "agent.deliverable.revised",
+        json!({
+            "deliverable_id": 2, "task_id": 2, "rev_no": 1, "revision_id": 2, "identity": head,
+            "run_id": "run-3b-1", "attempt": 1, "fence": 1, "binding_origin": "live_run",
+        }),
+        "builder-1",
+        b_run.entry_hash.as_deref().unwrap(),
+    );
+    let b2 = make_event(
+        4,
         "agent.github.policy_authorization.recorded",
         json!({
             "authorization_id": 22, "repo": "acme/widget", "head_sha": head, "task_id": 2,
             "policy_ref": "release-policy-1", "expires_at": "2026-12-29T00:00:00Z",
             "allow_in_flight": false, "payload_sha256": payload_sha,
             "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+            "run_id": "run-3b-1", "attempt": 1, "fence": 1, "binding_origin": "carried_from_revision",
         }),
         "operator",
-        b1.entry_hash.as_deref().unwrap(),
+        b_rev.entry_hash.as_deref().unwrap(),
     );
     let b3 = make_event(
-        3,
+        5,
         "agent.config.revision",
         json!({
             "schema": 1, "kind": "policy", "revision": 2, "action": "capture", "actor": "operator",
@@ -1019,23 +1122,25 @@ fn v5_same_digest_different_revisions_cases_3a_and_3b() {
         b2.entry_hash.as_deref().unwrap(),
     );
     let b4 = make_event(
-        4,
+        6,
         "agent.github.policy_authorization.consumed",
         json!({
             "authorization_id": 22, "task_id": 2, "head_sha": head, "tool": "git_merge_task",
             "payload_sha256": payload_sha,
             "policy_revision": 2, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+            "run_id": "run-3b-1", "attempt": 1, "fence": 1, "binding_origin": "carried_from_revision",
         }),
         "builder-1",
         b3.entry_hash.as_deref().unwrap(),
     );
     let b5 = make_event(
-        5,
+        7,
         "agent.git.merged",
         json!({
             "task_id": 2, "branch": "feat/3b", "head": head, "target": "main", "commit_hash": commit,
             "policy_authorization_id": 22,
             "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+            "run_id": "run-3b-1", "attempt": 1, "fence": 1, "binding_origin": "carried_from_revision",
         }),
         "builder-1",
         b4.entry_hash.as_deref().unwrap(),
@@ -1074,7 +1179,7 @@ fn v5_same_digest_different_revisions_cases_3a_and_3b() {
         &sk,
         key_id,
         Class::Hub,
-        &[b1, b2, b3, b4, b5],
+        &[b1, b_run, b_rev, b2, b3, b4, b5],
         &[rev_b1, rev_b2],
         &[],
     );
@@ -1338,6 +1443,10 @@ fn v5_unmatched_artifact_in_windowed_and_redacted_bundles_refuses_and_cannot_mas
         recorded_policy_binding_mode: Some("config_revision".into()),
         recorded_policy_authorization_id: Some(44),
         recorded_approval_id: None,
+        recorded_run_id: None,
+        recorded_attempt: None,
+        recorded_fence: None,
+        recorded_binding_origin: None,
     };
 
     // 1. Windowed bundle (seq 3..=4) with unmatched artifact + mismatched merge -> MUST exit 1 (`mismatch`).

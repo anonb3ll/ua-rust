@@ -17,6 +17,7 @@
 //! ```
 
 pub mod anchor;
+pub mod attempt_trace;
 pub mod canonical;
 pub mod dsse;
 pub mod extended;
@@ -27,6 +28,7 @@ pub mod model;
 pub mod policy_trace;
 mod verify;
 
+pub use attempt_trace::{ATTEMPT_TRACE_MISMATCH_REASONS, AttemptTraceReport, evaluate_attempt_trace};
 pub use merkle::{MerkleTree, PinnedMerkleHead, resolve_pinned_merkle_heads};
 pub use policy_trace::{PolicyTraceReport, TraceResult, evaluate_policy_trace};
 pub use verify::{

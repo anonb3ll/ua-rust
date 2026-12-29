@@ -237,6 +237,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_store::mcp_tasks::SCHEMA.name,
             ua_store::mcp_tasks::TENANT_PART.name,
             ua_tools::policy_binding::SCHEMA.name,
+            ua_store::attempt_binding::SCHEMA.name,
             ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name,
         ])
         .collect();

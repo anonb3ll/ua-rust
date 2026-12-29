@@ -167,6 +167,17 @@ it("never shows a short list as the whole one", async () => {
   expect((await screen.findByRole("alert")).textContent).toContain("only a verified person");
 });
 
+it.each(["role_read_only", "organization_suspended", "profile_denied", "action_denied"])(
+  "says that nothing waits for a person who may only read (%s), without an error or a retry",
+  async (reason_code) => {
+    queue = [403, { error: "refused", reason_code }];
+    show();
+    expect(await screen.findByText(/nothing waits for you here/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  },
+);
+
 it("refreshes the queue from one stream, and less often for tasks", () => {
   vi.useFakeTimers();
   const sources: (EventTarget & { url: string; close: () => void })[] = [];
