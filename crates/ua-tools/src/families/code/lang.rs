@@ -150,7 +150,14 @@ pub struct ParsedFile {
     pub symbols: Vec<Symbol>,
     pub references: Vec<ReferenceCand>,
     pub references_truncated: bool,
+    /// Parts of the file have a syntax error and were left out.
+    pub partial: bool,
 }
+
+/// Most error nodes of a file that is still read around them.
+const MAX_ERRORS: usize = 10;
+/// Largest share of a file those may cover, as one part in this many.
+const ERROR_SHARE: usize = 100;
 
 /// Parse `src` and list its declarations in source order.
 pub fn parse_symbols(lang: Lang, src: &str) -> Result<Vec<Symbol>, ParseFailure> {
@@ -160,7 +167,7 @@ pub fn parse_symbols(lang: Lang, src: &str) -> Result<Vec<Symbol>, ParseFailure>
 /// Parse `src` once for both the declaration table and the reference
 /// candidates.
 pub fn parse_indexed(lang: Lang, src: &str) -> Result<ParsedFile, ParseFailure> {
-    Ok(parse(lang, src)?.0)
+    Ok(parse(lang, src, true)?.0)
 }
 
 /// [`parse_indexed`] plus the call sites and imports of the file at `rel`.
@@ -169,7 +176,7 @@ pub(super) fn parse_with_calls(
     rel: &str,
     src: &str,
 ) -> Result<(ParsedFile, FileCalls, FileContracts), ParseFailure> {
-    let (parsed, tree, spans) = parse(lang, src)?;
+    let (parsed, tree, spans) = parse(lang, src, true)?;
     let prefix = module_prefix(lang, rel, src);
     let spans: Vec<Span> = parsed
         .symbols
@@ -203,8 +210,9 @@ pub(crate) struct SpannedSymbol {
 }
 
 /// The declarations of the file at `rel`, in source order, with their spans.
+/// Comparing versions needs all of them, so any syntax error is a failure.
 pub(crate) fn spanned_symbols(lang: Lang, rel: &str, src: &str) -> Result<Vec<SpannedSymbol>, ParseFailure> {
-    let (parsed, _, spans) = parse(lang, src)?;
+    let (parsed, _, spans) = parse(lang, src, false)?;
     let prefix = module_prefix(lang, rel, src);
     Ok(parsed
         .symbols
@@ -225,11 +233,35 @@ pub(crate) fn spanned_symbols(lang: Lang, rel: &str, src: &str) -> Result<Vec<Sp
 /// The parsed file, its tree, and the byte span of each symbol in order.
 type Parsed = (ParsedFile, Tree, Vec<(usize, usize)>);
 
-fn parse(lang: Lang, src: &str) -> Result<Parsed, ParseFailure> {
+/// Whether the syntax errors under `root` are so few and small that the rest
+/// of the tree can be trusted. A token the parser had to add, such as a closing
+/// brace, moves the end of what is around it, so one of those is too many.
+fn errors_are_local(root: Node, src: &str) -> bool {
+    let (mut count, mut bytes) = (0usize, 0usize);
+    let mut left = vec![root];
+    while let Some(n) = left.pop() {
+        if n.is_missing() {
+            return false;
+        }
+        if n.is_error() {
+            count += 1;
+            bytes += n.end_byte() - n.start_byte();
+            if count > MAX_ERRORS || bytes.saturating_mul(ERROR_SHARE) > src.len() {
+                return false;
+            }
+        }
+        let mut cursor = n.walk();
+        left.extend(n.children(&mut cursor).filter(|c| c.has_error() || c.is_missing()));
+    }
+    true
+}
+
+fn parse(lang: Lang, src: &str, around_errors: bool) -> Result<Parsed, ParseFailure> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()).map_err(|_| ParseFailure::GrammarUnavailable)?;
     let tree = parser.parse(src, None).ok_or(ParseFailure::ParseFailed)?;
-    if tree.root_node().has_error() {
+    let partial = tree.root_node().has_error();
+    if partial && !(around_errors && errors_are_local(tree.root_node(), src)) {
         return Err(ParseFailure::ParseFailed);
     }
     let mut ex = Extractor { src: src.as_bytes(), lang, out: Vec::new(), spans: Vec::new() };
@@ -238,7 +270,7 @@ fn parse(lang: Lang, src: &str) -> Result<Parsed, ParseFailure> {
     found.sort_by_key(|(s, _)| s.line_no);
     let (symbols, spans): (Vec<Symbol>, Vec<(usize, usize)>) = found.into_iter().unzip();
     let (references, references_truncated) = collect_references(tree.root_node(), src, &symbols);
-    Ok((ParsedFile { symbols, references, references_truncated }, tree, spans))
+    Ok((ParsedFile { symbols, references, references_truncated, partial }, tree, spans))
 }
 
 fn is_reference_node(kind: &str) -> bool {
@@ -281,7 +313,7 @@ fn walk_references(
     truncated: &mut bool,
     depth: usize,
 ) {
-    if *truncated || depth > 512 {
+    if *truncated || depth > 512 || node.is_error() {
         return;
     }
     let kind = node.kind();
@@ -794,6 +826,31 @@ mod tests {
         assert_eq!(s[0].docstring, "A point.");
         assert_eq!(s[1].docstring, "Make one.");
         assert_eq!(s[1].signature, "(x: i32) -> Self");
+    }
+
+    #[test]
+    fn a_small_error_leaves_out_only_itself() {
+        // Valid TypeScript that the grammar rejects: `unique` is a keyword too.
+        let odd = "function odd(unique: string[]) {\n  for (let i = 0; i < unique.length; i += 1) {\n    seen(i);\n  }\n}\n";
+        let rest: String =
+            (0..40).map(|i| format!("export function f{i}(): number {{\n  return g{i}();\n}}\n")).collect();
+        let src = format!("{odd}{rest}");
+        let parsed = parse_indexed(Lang::TypeScript, &src).unwrap();
+        assert!(parsed.partial);
+        assert_eq!(parsed.symbols.len(), 41);
+        assert_eq!((parsed.symbols[40].name.as_str(), parsed.symbols[40].line_no), ("f39", 123));
+        let (_, calls, _) = parse_with_calls(Lang::TypeScript, "a.ts", &src).unwrap();
+        assert!(calls.sites.iter().any(|s| s.callee_name == "g39"));
+        assert!(!parse_indexed(Lang::TypeScript, &rest).unwrap().partial);
+        // Comparing versions still needs every declaration.
+        assert_eq!(spanned_symbols(Lang::TypeScript, "a.ts", &src).unwrap_err(), ParseFailure::ParseFailed);
+        // The same error is too much of a small file.
+        assert_eq!(parse_indexed(Lang::TypeScript, odd).unwrap_err(), ParseFailure::ParseFailed);
+        // A missing brace could hide or move what follows it.
+        let open = format!("{rest}function open() {{\n  g1();\n");
+        assert_eq!(parse_indexed(Lang::TypeScript, &open).unwrap_err(), ParseFailure::ParseFailed);
+        let many = format!("{}{rest}{rest}{rest}{rest}", odd.repeat(MAX_ERRORS + 1));
+        assert_eq!(parse_indexed(Lang::TypeScript, &many).unwrap_err(), ParseFailure::ParseFailed);
     }
 
     #[test]

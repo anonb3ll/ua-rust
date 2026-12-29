@@ -875,6 +875,77 @@ async fn a_file_that_does_not_parse_is_named_and_not_stale() {
     assert_eq!(t.count("code_view_unparsed"), 0);
 }
 
+/// A file with one small syntax error is read around it, and no answer that
+/// reads its rows looks complete: not in the checkout that parsed it, nor in a
+/// worktree that shares the stored rows.
+#[tokio::test]
+async fn a_file_that_parses_in_part_is_indexed_and_never_looks_complete() {
+    let t = Env::with_worktree();
+    // Valid TypeScript that the grammar rejects: `unique` is a keyword too.
+    let odd = "export function odd(unique: string[]) {\n  for (let i = 0; i < unique.length; i += 1) {\n    f1();\n  }\n}\n";
+    let rest: String =
+        (0..40).map(|i| format!("export function f{i}(): number {{\n  return g{i}();\n}}\n")).collect();
+    let src = format!("{odd}{rest}");
+    write(&t.ws, "web/kg.ts", &src);
+    write(&t.ws, "web/use.ts", "import { f7 } from \"./kg\";\nexport function use() {\n  f7();\n}\n");
+    write(&t.ws, &format!("{FIX}/web/kg.ts"), &src);
+    let named = |f: &Value| {
+        assert_eq!((&f["state"], &f["partial"]), (&json!("current"), &json!(1)), "{f}");
+        assert_eq!(f.get("unparsed"), None, "{f}");
+    };
+
+    // Before it is indexed, the file parsed on the spot says so too.
+    let now = t.ok("fs_list_symbols", json!({ "file_path": "web/kg.ts" })).await;
+    assert_eq!((&now["source"], &now["degraded"]), (&json!("parse"), &json!(true)), "{now}");
+    assert_eq!(now["symbols"].as_array().unwrap().len(), 41, "{now}");
+
+    for _ in 0..2 {
+        // The second call parses nothing and still reports it.
+        let v = t.index(".").await;
+        assert_eq!((&v["degraded"], &v["partial_files"]), (&json!(true), &json!(["web/kg.ts"])), "{v}");
+        assert!(v["warning"].as_str().unwrap().contains("syntax error"), "{v}");
+    }
+    let shared = t.index(FIX).await;
+    assert_eq!((&shared["files_partial"], &shared["files_shared"]), (&json!(1), &json!(3)), "{shared}");
+
+    let diff = "--- a/web/use.ts\n+++ b/web/use.ts\n@@ -3 +3 @@\n-  f8();\n+  f7();\n";
+    for (tool, args) in [
+        ("fs_index_status", json!({})),
+        ("fs_index_status", json!({ "path": FIX })),
+        ("fs_list_symbols", json!({ "file_path": "web/kg.ts" })),
+        ("fs_search_symbols", json!({ "query": "f7" })),
+        ("fs_search_symbols", json!({ "query": "f7", "max_tokens": 400 })),
+        ("fs_reference_candidates", json!({ "symbol": "f7" })),
+        ("fs_repo_map", json!({})),
+        ("fs_call_graph", json!({ "symbol": "f7" })),
+        ("fs_call_graph", json!({ "symbol": "f7", "path": "web/use.ts" })),
+        ("fs_change_impact", json!({ "diff": diff })),
+        ("fs_contracts", json!({})),
+    ] {
+        let v = t.ok(tool, args).await;
+        named(&v["freshness"]);
+    }
+    let callers = t.ok("fs_call_graph", json!({ "symbol": "f7" })).await.to_string();
+    assert!(callers.contains("web/use.ts"), "{callers}");
+    // Only the path asked about counts.
+    let other = t.ok("fs_index_status", json!({ "path": "app" })).await;
+    assert_eq!(other["freshness"].get("partial"), None, "{other}");
+
+    // An edit that still has the error is behind until the next refresh.
+    write(&t.ws, "web/kg.ts", &format!("{src}export function late() {{}}\n"));
+    let v = t.ok("fs_call_graph", json!({ "symbol": "f7" })).await;
+    assert_eq!(v["freshness"]["state"], "stale", "{v}");
+    t.pass().await;
+    named(&t.freshness(".").await);
+    assert_eq!(t.names("late", ".").await.len(), 1);
+
+    // Without the error nothing is left out.
+    write(&t.ws, "web/kg.ts", &src.replace("unique", "ids"));
+    t.pass().await;
+    let f = t.freshness(".").await;
+    assert_eq!((&f["state"], f.get("partial")), (&json!("current"), None), "{f}");
+}
+
 /// A record made by an older extractor proves nothing about this one.
 #[tokio::test]
 async fn an_older_extractors_failure_is_tried_again() {

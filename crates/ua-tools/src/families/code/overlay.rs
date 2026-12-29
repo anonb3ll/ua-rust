@@ -66,7 +66,10 @@ impl Overlay {
                 language: src.lang.name().to_string(),
                 content_sha256: hex::encode(Sha256::digest(&text)),
             };
-            if let Ok(blob) = parse_blob(src.lang, &key, &String::from_utf8_lossy(&text)) {
+            // One read around a syntax error stays stale until a refresh says so.
+            if let Ok(blob) = parse_blob(src.lang, &key, &String::from_utf8_lossy(&text))
+                && !blob.partial
+            {
                 out.add(rel, blob);
             }
         }
