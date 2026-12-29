@@ -411,6 +411,30 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         let resp = send(&app, get(from, None)).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
         assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
+        assert_eq!(resp.headers()[header::VARY], "HX-Request", "{from}");
+        assert!(resp.headers().get("hx-redirect").is_none(), "{from}");
+    }
+
+    // Classic pages set `<body hx-boost="true">`, so clicking an internal link
+    // to a retired route sends `HX-Request: true` over XHR. Those redirects
+    // must answer `200 OK` with an empty body and `HX-Redirect` (plus
+    // `Vary: HX-Request`) so htmx performs a full page load of the React app
+    // instead of swapping only `<body>` and skipping its `<head>` module script.
+    for (from, to) in [
+        ("/ui/tasks/42", "/ui/app/work?task=42"),
+        ("/ui/tasks/42?view=board", "/ui/app/work?task=42&view=board"),
+        ("/ui/plans/plan-alpha", "/ui/app/plans/plan-alpha"),
+        ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
+        ("/ui/delegations/17", "/ui/app/delegations/17"),
+        ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+    ] {
+        let req = Request::get(from).header("hx-request", "true").body(Body::empty()).unwrap();
+        let resp = send(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "hx {from}");
+        assert_eq!(resp.headers()["hx-redirect"], to, "hx {from}");
+        assert_eq!(resp.headers()[header::VARY], "HX-Request", "hx {from}");
+        assert!(resp.headers().get(header::LOCATION).is_none(), "hx {from}");
+        assert!(body_text(resp).await.is_empty(), "hx {from} body must be empty");
     }
 
     // All six retired classic Work form POST routes are gone (404/405 with valid CSRF, 403 without).

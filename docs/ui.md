@@ -209,11 +209,13 @@ UI prints JSON.
 Every Control Center navigation screen now has a React view under `/ui/app`;
 classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
 `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found` to
-their `/ui/app` views; classic `/ui/agents`, `/ui/messages`, `/ui/runs`,
-`/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
-`/ui/computations`, `/ui/computations/{id}`, `/ui/activity`, `/ui/kg`,
-`/ui/kg/entities/{id}`, `/ui/kg/review`, and `/ui/kg/graph` remain available as
-fallbacks until retired.
+their `/ui/app` views (or `200 OK` with `HX-Redirect` and `Vary: HX-Request`
+when requested with `HX-Request: true`, so htmx-boosted links from remaining
+classic pages perform a full page load of the React app); classic `/ui/agents`,
+`/ui/messages`, `/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`,
+`/ui/memory`, `/ui/memory/{id}`, `/ui/computations`, `/ui/computations/{id}`,
+`/ui/activity`, `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, and
+`/ui/kg/graph` remain available as fallbacks until retired.
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
