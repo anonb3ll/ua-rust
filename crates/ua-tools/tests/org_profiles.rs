@@ -51,6 +51,7 @@ fn default_human(hub: &Hub, name: &str) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(uid),
+        oauth: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn seed_org_with_two_owners(hub: &Hub, org_id: &str, allowed_profiles: &[&str]) 
         org_id: org_id.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(u1),
+        oauth: None,
     };
     let c2 = Caller {
         label: "bob".into(),
@@ -108,6 +110,7 @@ fn seed_org_with_two_owners(hub: &Hub, org_id: &str, allowed_profiles: &[&str]) 
         org_id: org_id.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(u2),
+        oauth: None,
     };
     (c1, c2)
 }
@@ -336,7 +339,8 @@ async fn an_organizations_own_approver_profile_replaces_the_built_in_one() {
 #[tokio::test]
 async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fail_closed() {
     let (hub, reg) = test_hub();
-    let (alice, bob) = seed_org_with_two_owners(&hub, "org-fc", &["developer", "reviewer", "public"]);
+    let (alice, bob) =
+        seed_org_with_two_owners(&hub, "org-fc", &["approver", "developer", "reviewer", "public"]);
     let now = ua_core::time::now();
 
     // 1. Seed a valid child extending `developer` and a valid child extending `reviewer`,
@@ -461,6 +465,7 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
         org_id: "org-fc".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(!hub.allows_tool(&bound_caller, "task_list"), "broken bound profile must deny");
 
@@ -491,6 +496,7 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(!broken_hub.allows_tool(&dev_caller, "task_list"));
     let denied = broken_reg.call(&broken_hub, &dev_caller, "task_list", json!({})).await.unwrap_err();
@@ -500,7 +506,8 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
 #[tokio::test]
 async fn approval_diff_shows_widening_tools_and_override_delete_works_with_diff() {
     let (hub, reg) = test_hub();
-    let (alice, bob) = seed_org_with_two_owners(&hub, "org-diff", &["developer", "reviewer", "public"]);
+    let (alice, bob) =
+        seed_org_with_two_owners(&hub, "org-diff", &["approver", "developer", "reviewer", "public"]);
 
     // 1. Create `scoped-dev` with only `task_list`.
     let v1 = approve_and_retry(
@@ -592,8 +599,11 @@ async fn approval_diff_shows_widening_tools_and_override_delete_works_with_diff(
 #[tokio::test]
 async fn two_broken_profiles_can_be_repaired_individually_by_put_rollback_and_delete() {
     let (hub, reg) = test_hub();
-    let (alice, bob) =
-        seed_org_with_two_owners(&hub, "org-repair", &["developer", "reviewer", "writer", "public"]);
+    let (alice, bob) = seed_org_with_two_owners(
+        &hub,
+        "org-repair",
+        &["approver", "developer", "reviewer", "writer", "public"],
+    );
 
     // Create a valid v1 for `broken-a` and a valid v1 for `working-c` (needs `developer` tool `task_claim`).
     approve_and_retry(
@@ -849,7 +859,8 @@ async fn nested_db_caller_check_agent_capability_does_not_deadlock_on_in_memory_
 #[tokio::test]
 async fn allowed_profiles_admission_referential_safety_and_rollback() {
     let (hub, reg) = test_hub();
-    let (alice, bob) = seed_org_with_two_owners(&hub, "org-d", &["developer", "reviewer", "public"]);
+    let (alice, bob) =
+        seed_org_with_two_owners(&hub, "org-d", &["approver", "developer", "reviewer", "public"]);
 
     // 1. Cannot admit an undefined custom slug via org_settings_update.
     let bad_admit = approve_and_retry_expect_err(
@@ -1034,7 +1045,8 @@ async fn default_org_precedence_org_profiles_overrides_config_without_leaking() 
     let (hub, reg) = test_hub_with_cfg(cfg);
     let owner = default_human(&hub, "hub-owner");
     let approver = default_human(&hub, "hub-approver");
-    let (alice_b, _) = seed_org_with_two_owners(&hub, "org-e", &["developer", "reviewer", "public"]);
+    let (alice_b, _) =
+        seed_org_with_two_owners(&hub, "org-e", &["approver", "developer", "reviewer", "public"]);
 
     // Non-default org-e never sees default's config.toml profile.
     assert!(hub.resolve_profile_for_org("org-e", &Profile::Custom("custom-ops".into())).is_none());
@@ -1179,7 +1191,8 @@ async fn skill_assign_refuses_profile_deleted_before_commit_and_delete_descripti
 #[tokio::test]
 async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_profiles() {
     let (hub, reg) = test_hub();
-    let (alice, bob) = seed_org_with_two_owners(&hub, "org-3259", &["developer", "reviewer", "public"]);
+    let (alice, bob) =
+        seed_org_with_two_owners(&hub, "org-3259", &["approver", "developer", "reviewer", "public"]);
 
     // 1. Item 1: `developer`, `lead`, and `reviewer` are denied `profile_definition_list`
     //    and `profile_definition_get` (`profile_denied`), while keeping `profile_status`.
@@ -1197,6 +1210,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let list_err = reg.call(&hub, &caller, "profile_definition_list", json!({})).await.unwrap_err();
         assert_eq!(list_err.reason_code(), Some("profile_denied"), "{label}: {list_err:?}");
@@ -1220,6 +1234,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         assert!(reg.call(&hub, &caller, "profile_definition_list", json!({})).await.is_ok());
         assert!(
@@ -1253,6 +1268,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         org_id: "org-3259".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     for target in ["research", "triage-narrow"] {
         let err =
@@ -1318,6 +1334,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         org_id: "org-3259".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(!hub.allows_tool(&stale_caller, "task_list"), "disallowed bound row must fail closed");
     let call_err = reg.call(&hub, &stale_caller, "task_list", json!({})).await.unwrap_err();
@@ -1351,6 +1368,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         org_id: "org-badjson".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(
         reg.call(&hub, &bad_caller, "profile_activate", json!({ "profile": "developer" })).await.is_err()

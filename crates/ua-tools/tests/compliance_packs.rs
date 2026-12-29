@@ -406,6 +406,7 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let dev_agent = Caller {
         label: "builder-1".into(),
@@ -417,6 +418,7 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let coord_agent = Caller {
         label: "coord-bot".into(),
@@ -428,6 +430,7 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let valid_args = json!({
@@ -631,6 +634,7 @@ async fn yaml_and_trust_parse_errors_never_echo_file_content_canaries() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let err_tool_env = reg
@@ -728,6 +732,7 @@ async fn compliance_pack_report_confines_all_paths_to_hub_workspace() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // Outside bundle_dir is refused with outside_sandbox.

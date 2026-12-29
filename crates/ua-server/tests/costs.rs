@@ -71,6 +71,7 @@ async fn api_costs_and_ui_costs_enforce_auth_and_scope_and_group_by_session() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let caller_b = Caller { label: "builder-b".into(), ..caller_a.clone() };
 

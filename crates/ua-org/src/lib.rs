@@ -38,10 +38,11 @@ pub use registry::{
     Active, CHANNEL, DEFAULT_ORG_ID, Finding, Health, ISSUE_ACTIVE_WITHOUT_OFFICE,
     ISSUE_MEMBER_NOT_IN_ROSTER, ISSUE_SERVICE_IN_OFFICE, ISSUE_SERVICE_NOT_IN_ROSTER, Office, OrgSettings,
     Outcome, RegisterOffice, RegisterRole, RegisterSeat, RegisterService, Registry, RoleGrant,
-    SETTINGS_CHANNEL, Seat, UpdateOrgSettings, find_office, health, holds, load, office_for_identity,
-    offices_for_identity, register_office, register_role, register_role_by, register_seat, register_seat_by,
-    register_service, require_a_decider, resolve_updated_allowed_profiles, role_for_identity,
-    update_settings, validate_allowed_profiles, validate_approver_roles, validate_reusable_pass_tools,
+    SETTINGS_CHANNEL, Seat, UpdateOrgSettings, active_decider_holders, find_office, has_decider_with_defs,
+    health, holds, load, office_for_identity, offices_for_identity, register_office, register_role,
+    register_role_by, register_seat, register_seat_by, register_service, require_a_decider,
+    require_a_decider_with_defs, resolve_updated_allowed_profiles, role_for_identity, update_settings,
+    validate_allowed_profiles, validate_approver_roles, validate_reusable_pass_tools,
 };
 pub use schema::{
     ORG_APPROVAL_REUSABLE_PASSES_PART, ORG_APPROVAL_ROLES_PART, ORG_KG_EXTRACTION_PART,

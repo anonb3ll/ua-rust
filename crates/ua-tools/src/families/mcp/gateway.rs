@@ -153,7 +153,7 @@ async fn mcp_gateway(ctx: ToolCtx, a: GatewayArgs) -> UaResult<Value> {
     // default organization's ledger and carries the caller's label and the
     // server name as sent, so another organization's call writes nothing
     // there.
-    super::require_hub_org(&ctx.caller, &Value::Null)?;
+    super::require_hub_org(ctx.hub.cfg(), &ctx.caller, &Value::Null)?;
     let started = Instant::now();
     let mut t = Trace { action: "call", server: a.server.chars().take(64).collect(), ..Default::default() };
     let res = execute(&ctx, a, &mut t).await;

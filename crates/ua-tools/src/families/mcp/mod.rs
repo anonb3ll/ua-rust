@@ -298,7 +298,7 @@ const MAX_TOOLS: usize = 256;
 /// A [`crate::registry::PreGate`]: it depends on the caller alone, so the
 /// registry refuses before any approval gate can park an approval for the
 /// call. The handlers check it again, first.
-pub(crate) fn require_hub_org(caller: &Caller, _args: &Value) -> UaResult<()> {
+pub(crate) fn require_hub_org(_: &ua_core::Config, caller: &Caller, _args: &Value) -> UaResult<()> {
     if caller.org_id == HUB_SECRETS_ORG {
         return Ok(());
     }
@@ -1705,7 +1705,7 @@ pub struct ListArgs {
 }
 
 async fn mcp_server_list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
-    require_hub_org(&ctx.caller, &Value::Null)?;
+    require_hub_org(ctx.hub.cfg(), &ctx.caller, &Value::Null)?;
     let cfg = ctx.hub.cfg().clone();
     ctx.hub
         .db()
@@ -1999,6 +1999,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let rev = Caller { label: "rev-1".into(), profile: Profile::Reviewer, ..lead.clone() };
         let dev = Caller { label: "dev-1".into(), profile: Profile::Developer, ..lead.clone() };

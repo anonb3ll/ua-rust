@@ -35,6 +35,7 @@ fn agent(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -273,6 +274,7 @@ async fn workspace_exports_create_owner_only_dir_and_files() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     call(&reg, &e.hub, &dev, "task_add", json!({ "title": "sensitive title" })).await;

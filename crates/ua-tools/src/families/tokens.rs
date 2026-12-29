@@ -384,11 +384,11 @@ fn require_human(ctx: &ToolCtx, tool: &str) -> UaResult<()> {
     require_human_caller(&ctx.caller, tool)
 }
 
-fn require_human_issue(caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
+fn require_human_issue(_: &ua_core::Config, caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
     require_human_caller(caller, "agent_token_issue")
 }
 
-fn require_human_rotate(caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
+fn require_human_rotate(_: &ua_core::Config, caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
     require_human_caller(caller, "agent_token_rotate")
 }
 

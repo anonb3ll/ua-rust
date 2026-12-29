@@ -7,8 +7,8 @@
 //! | `GET  /api/tasks` | `task_list` (active queue, optional `completed_after`) |
 //! | `POST /api/tasks` | `task_add` |
 //! | `POST /api/action/task` | `task_update` |
-//! | `POST /api/action/approval` | `approval_resolve` (verified human only) |
-//! | `POST /api/action/approval-pass` | `approval_pass_revoke` (verified human only) |
+//! | `POST /api/action/approval` | `approval_resolve` (a verified person; the tool decides by role) |
+//! | `POST /api/action/approval-pass` | `approval_pass_revoke` (a verified person; the tool decides by role) |
 //! | `POST /api/action/node-session` | `node_dispatch`, `coordination_manage` (`node_item_cancel`, `node_item_restart`) |
 //! | `GET  /api/approvals` | `approval_pending` |
 //! | `GET  /api/approvals/{id}` | one approval row (read-only, gated on `approval_pending`) |
@@ -981,7 +981,16 @@ async fn approval_request(
             // live pass, or pending) answers as it stands, whatever the caps
             // say. Read-only: nothing is consumed.
             let (kind, id) = approvals::requester_pair(tx, &c)?;
-            if let Some(state) = approvals::peek(tx, cfg, &c.org_id, (&c.label, kind, id.as_deref()), &t, &p)? {
+            let oauth_grant_digest = approvals::require_oauth_grant_digest(&c)?;
+            if let Some(state) = approvals::peek_for_grant(
+                tx,
+                cfg,
+                &c.org_id,
+                (&c.label, kind, id.as_deref()),
+                oauth_grant_digest.as_deref(),
+                &t,
+                &p,
+            )? {
                 return Ok(RequestOutcome::Recorded(state));
             }
             // Bound the human inbox: one requester cannot queue more than

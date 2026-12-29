@@ -107,6 +107,7 @@ fn agent_named(label: &str, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

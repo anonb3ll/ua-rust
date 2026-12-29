@@ -206,6 +206,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
+    // `ua_org::members::recover_org_approvers` (task #3458): the target
+    // organization's `agent.org.settings` event (originator `system`) lands on
+    // the recovered organization's own ledger.
+    ("ua-org/src/members.rs", "&org", 1),
     // `ua-store::sync_guard::enforce_in_tx` (task #3119): override event lands
     // on the replaced source's organization ledger.
     ("ua-store/src/sync_guard.rs", "org", 1),
@@ -255,6 +259,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
 const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-cli/src/main.rs", 2),
     ("ua-cli/src/ops/init.rs", 1),
+    // Cross-org approver recovery audit event (`agent.governance.hub_recovery`,
+    // #3458) is intentionally written to DEFAULT_ORG like `lifecycle.rs` & `nodes.rs`.
+    ("ua-org/src/members.rs", 1),
     ("ua-server/src/login.rs", 3),
     ("ua-server/src/oauth/authorize.rs", 1),
     ("ua-server/src/oauth/register.rs", 2),

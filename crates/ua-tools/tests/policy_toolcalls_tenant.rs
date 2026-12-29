@@ -69,6 +69,7 @@ fn agent(label: &str, org: &str, profile: Profile) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -153,6 +154,7 @@ impl H {
             org_id: org.into(),
             principal_kind: Some(ua_core::PrincipalKind::User),
             principal_id: Some(uid),
+            oauth: None,
         }
     }
 

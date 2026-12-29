@@ -226,7 +226,8 @@ pub struct ToolDef {
     /// call always records its `tool_calls` row, even inside
     /// [`page_reads`].
     pub side_effects: Option<SideEffects>,
-    /// A refusal decided on the caller and arguments alone, checked after
+    /// A refusal decided on the configuration, caller and arguments alone
+    /// (no database read), checked after
     /// admission and before any approval gate: a call it refuses parks no
     /// approval and runs nothing (it is recorded as a failed call).
     pub pre_gate: Option<PreGate>,
@@ -253,7 +254,7 @@ pub enum HandlerGate {
 }
 
 /// See [`ToolDef::pre_gate`].
-pub type PreGate = fn(&Caller, &Value) -> UaResult<()>;
+pub type PreGate = fn(&ua_core::Config, &Caller, &Value) -> UaResult<()>;
 
 /// Maps a call's arguments to the payload its approval binds.
 pub type GatePayload = fn(&ua_core::Config, &Value) -> Value;
@@ -606,6 +607,7 @@ struct SpawnedCallScope {
     ui_session: Option<crate::people::UiSessionFence>,
     session_anchor: Option<String>,
     caller_provenance: Option<ua_core::CallerProvenance>,
+    oauth_context: Option<ua_store::ledger::OAuthCallContext>,
     wf_observer: Option<crate::families::workflows::RunIdObserver>,
     cancel_scope: Option<CancelScope>,
 }
@@ -622,6 +624,7 @@ impl SpawnedCallScope {
             ui_session: crate::people::current_ui_session(),
             session_anchor: approvals::current_verified_session_anchor(),
             caller_provenance: approvals::current_caller_provenance(),
+            oauth_context: ua_store::ledger::current_oauth_context(),
             wf_observer: crate::families::workflows::current_run_id_observer(),
             cancel_scope,
         }
@@ -631,8 +634,16 @@ impl SpawnedCallScope {
     where
         F: Future + Send,
     {
-        let Self { grant, crew, ui_session, session_anchor, caller_provenance, wf_observer, cancel_scope } =
-            self;
+        let Self {
+            grant,
+            crew,
+            ui_session,
+            session_anchor,
+            caller_provenance,
+            oauth_context,
+            wf_observer,
+            cancel_scope,
+        } = self;
         let work = Box::pin(async move {
             match crew {
                 Some(session_id) => crate::families::messaging::as_crew_delivery(session_id, fut).await,
@@ -644,13 +655,16 @@ impl SpawnedCallScope {
                 cancel_scope,
                 crate::families::workflows::scope_run_id_observer(
                     wf_observer,
-                    approvals::with_caller_provenance(
-                        caller_provenance,
-                        approvals::with_verified_session_anchor(
-                            session_anchor,
-                            crate::people::scope_ui_session(
-                                ui_session,
-                                crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                    ua_store::ledger::scope_grant_attribution(
+                        oauth_context,
+                        approvals::with_caller_provenance(
+                            caller_provenance,
+                            approvals::with_verified_session_anchor(
+                                session_anchor,
+                                crate::people::scope_ui_session(
+                                    ui_session,
+                                    crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                                ),
                             ),
                         ),
                     ),
@@ -658,6 +672,27 @@ impl SpawnedCallScope {
             )
             .await
     }
+}
+
+/// Scope `actor` and `oauth_ctx` on the heap so ledger attribution adds no
+/// inline stack frame depth to recursive `Registry::start_deferred` /
+/// `DeferredCall::finish*` / workflow calls. A caller without OAuth scopes an
+/// explicit `None`, so a call nested in another caller's OAuth scope never
+/// inherits that grant.
+async fn scope_caller_ledger<F, T>(
+    actor: Option<ua_store::ledger::LedgerActor>,
+    oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
+    fut: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let boxed = Box::pin(fut);
+    Box::pin(ua_store::ledger::scope_grant_attribution(
+        oauth_ctx,
+        ua_store::ledger::scope_actor(actor, boxed),
+    ))
+    .await
 }
 
 impl DeferredCall {
@@ -813,7 +848,8 @@ impl DeferredCall {
             }
         };
 
-        let result = ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())).await;
+        let oauth_ctx = approvals::oauth_context_for_caller(&caller)?;
+        let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
         record_span_outcome(&span, &result);
         result
     }
@@ -1066,7 +1102,11 @@ impl DeferredCall {
             }
         };
 
-        let result = ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())).await;
+        let oauth_ctx = match approvals::oauth_context_for_caller(&caller) {
+            Ok(ctx) => ctx,
+            Err(e) => return Some(Err(e)),
+        };
+        let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
         match &result {
             Some(res) => record_span_outcome(&span, res),
             None => record_span_cancelled(&span),
@@ -1264,14 +1304,15 @@ impl Registry {
         args: Value,
     ) -> UaResult<DeferredCall> {
         let actor = ua_store::ledger::LedgerActor::of(caller);
+        let oauth_ctx = approvals::oauth_context_for_caller(caller)?;
         let Some(def) = self.tools.get(name).cloned() else {
             return Err(crate::routes::missing_tool(name));
         };
         let span = tool_call_span(&def, caller);
-        let prepared = ua_store::ledger::scope_actor(
+        let prepared = scope_caller_ledger(
             actor.clone(),
-            Box::pin(self.prepare_call(hub, caller, actor, def, name, args, span.clone()))
-                .instrument(span.clone()),
+            oauth_ctx,
+            self.prepare_call(hub, caller, actor, def, name, args, span.clone()).instrument(span.clone()),
         )
         .await;
         match prepared {
@@ -1336,7 +1377,7 @@ impl Registry {
 
         // A refusal the tool decides on the caller and arguments alone comes
         // before any approval is parked, and is recorded as the call's failure.
-        if let Err(e) = pre_gate_check(self, &def, route.as_ref(), &caller, &args) {
+        if let Err(e) = pre_gate_check(self, hub.cfg(), &def, route.as_ref(), &caller, &args) {
             let result: UaResult<Value> = Err(e);
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
             let started_at = ua_core::time::now();
@@ -1582,6 +1623,7 @@ impl Registry {
         name: &str,
         args: Value,
     ) -> UaResult<ApprovalRequest> {
+        let _ = approvals::require_oauth_grant_digest(caller)?;
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
@@ -1593,7 +1635,7 @@ impl Registry {
         require_caller_org(hub, caller, false).await?;
         let Admitted { args, policy_gated, route, route_policy_gated, .. } =
             self.admit(hub, caller, name, args, false, None).await?;
-        pre_gate_check(self, def, route.as_ref(), caller, &args)?;
+        pre_gate_check(self, hub.cfg(), def, route.as_ref(), caller, &args)?;
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         if !plan.gated {
@@ -1666,7 +1708,7 @@ impl Registry {
             if let Some(act) = routed.as_deref() {
                 span_inner.record("ua.tool.action", act);
             }
-            if let Err(e) = pre_gate_check(self, def, route.as_ref(), &caller, &args) {
+            if let Err(e) = pre_gate_check(self, hub.cfg(), def, route.as_ref(), &caller, &args) {
                 let result: UaResult<T> = Err(e);
                 let rec = Recorded { tool: name, action_tool: routed.as_deref() };
                 record_call(
@@ -2688,19 +2730,20 @@ fn reserve_call(
 /// standalone tool it runs (on the action's arguments).
 fn pre_gate_check(
     reg: &Registry,
+    cfg: &ua_core::Config,
     def: &ToolDef,
     route: Option<&Route>,
     caller: &Caller,
     args: &Value,
 ) -> UaResult<()> {
     if let Some(f) = def.pre_gate {
-        f(caller, args)?;
+        f(cfg, caller, args)?;
     }
     if let Some(r) = route
         && let Some(d) = r.standalone().and_then(|s| reg.tools.get(s))
         && let Some(f) = d.pre_gate
     {
-        f(caller, &r.args)?;
+        f(cfg, caller, &r.args)?;
     }
     Ok(())
 }
@@ -3303,6 +3346,7 @@ mod tests {
                 org_id: ua_core::DEFAULT_ORG.into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             };
             let authed_b = ua_core::Caller {
                 label: "builder-b".into(),
@@ -3465,6 +3509,7 @@ mod family_org_guards {
             org_id: GHOST.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         }
     }
 

@@ -33,6 +33,7 @@ fn agent(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn operator(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -61,6 +63,7 @@ fn org_owner(org: &str, user_id: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(user_id.into()),
+        oauth: None,
     }
 }
 
@@ -75,6 +78,7 @@ fn graph_agent(org: &str, agent_id: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(ua_core::PrincipalKind::Agent),
         principal_id: Some(agent_id.into()),
+        oauth: None,
     }
 }
 
@@ -397,6 +401,7 @@ async fn skill_registry_install_refuses_mid_call_suspension() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let approver = Caller {
         label: "approver-human".into(),
@@ -408,6 +413,7 @@ async fn skill_registry_install_refuses_mid_call_suspension() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let staged = reg
         .call(
@@ -443,6 +449,7 @@ async fn skill_registry_install_refuses_mid_call_suspension() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let res = call_during_suspension_as(
         &hub,

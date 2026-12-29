@@ -632,7 +632,7 @@ fn validate_create(caller: &Caller, a: &DelegateArgs) -> UaResult<ValidatedCreat
     })
 }
 
-fn pre_gate_create(caller: &Caller, raw: &Value) -> UaResult<()> {
+fn pre_gate_create(_: &ua_core::Config, caller: &Caller, raw: &Value) -> UaResult<()> {
     let raw = if raw.is_null() { json!({}) } else { raw.clone() };
     let args: DelegateArgs = serde_json::from_value(raw).map_err(|e| UaError::invalid(e.to_string()))?;
     validate_create(caller, &args).map(drop)

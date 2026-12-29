@@ -364,6 +364,14 @@ pub fn labelled(ev: Event) -> UaResult<Value> {
     Ok(v)
 }
 
+/// The pre-gate of the tools with an `org_id` filter: refuse another
+/// organization's id (`org_forbidden`) before the call can park an approval
+/// it could never use (task #3440). The handler checks it again.
+pub(super) fn org_filter_pre_gate(cfg: &Config, caller: &Caller, args: &Value) -> UaResult<()> {
+    let org_id = args.get("org_id").and_then(Value::as_str);
+    EventReader::new(cfg, caller).check_org_filter(org_id).map(drop)
+}
+
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
@@ -415,6 +423,7 @@ pub fn register(r: &mut Registry) {
             },
         )
         .family("observability")
+        .pre_gate(org_filter_pre_gate)
         .read_only(),
     );
     r.add(

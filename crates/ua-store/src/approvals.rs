@@ -80,6 +80,21 @@ pub const RESOLVER_WINDOW_INDEX_SCHEMA: SchemaPart = SchemaPart {
           WHERE status IN ('approved', 'consumed');",
 };
 
+/// `approvals.v10.oauth_grant_binding`: authoritative OAuth grant digest
+/// columns on one-shot `approvals` rows (`#3425` Slice 2). Strictly additive
+/// nullable columns with 64-char lowercase hex CHECK constraints and zero
+/// backfill of legacy rows: OAuth callers fail closed on legacy `NULL` rows,
+/// while non-OAuth callers match `NULL` rows only.
+pub const OAUTH_GRANT_BINDING_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v10.oauth_grant_binding",
+    sql: "
+ALTER TABLE approvals ADD COLUMN requested_by_oauth_grant_digest TEXT
+    CHECK (requested_by_oauth_grant_digest IS NULL OR (length(requested_by_oauth_grant_digest) = 64 AND requested_by_oauth_grant_digest NOT GLOB '*[^0-9a-f]*'));
+ALTER TABLE approvals ADD COLUMN consumed_by_oauth_grant_digest TEXT
+    CHECK (consumed_by_oauth_grant_digest IS NULL OR (length(consumed_by_oauth_grant_digest) = 64 AND consumed_by_oauth_grant_digest NOT GLOB '*[^0-9a-f]*'));
+",
+};
+
 /// Filter client-asserted caller provenance through the evidence-bundle egress
 /// scanner ([`crate::evidence_bundle::egress::find_forbidden_in_text`]) so
 /// neither the `approvals` row nor any approval ledger event can carry a token
@@ -1099,6 +1114,60 @@ pub fn expire_pending_approval_by_id(
         params![org, approval_id, now],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// OAuth grant binding repository helpers (`#3425` Slice 2)
+// ---------------------------------------------------------------------------
+
+/// Stamp the requesting OAuth grant's `ua-oauth-grant-v1` digest onto a newly
+/// parked approval row.
+pub fn stamp_approval_oauth_grant_request(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    grant_digest: &str,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET requested_by_oauth_grant_digest = ?3 \
+         WHERE org_id = ?1 AND id = ?2",
+        params![org, approval_id, grant_digest],
+    )?;
+    Ok(())
+}
+
+/// Stamp the consuming OAuth grant's `ua-oauth-grant-v1` digest onto a
+/// one-shot approval row in the same transaction that marks it `consumed`.
+pub fn stamp_approval_oauth_grant_consumed(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    grant_digest: &str,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET consumed_by_oauth_grant_digest = ?3 \
+         WHERE org_id = ?1 AND id = ?2",
+        params![org, approval_id, grant_digest],
+    )?;
+    Ok(())
+}
+
+/// Read `(requested_by_oauth_grant_digest, consumed_by_oauth_grant_digest)`
+/// recorded on an approval row.
+pub fn approval_oauth_grant_fields(
+    conn: &Connection,
+    org: &str,
+    approval_id: i64,
+) -> UaResult<(Option<String>, Option<String>)> {
+    Ok(conn
+        .query_row(
+            "SELECT requested_by_oauth_grant_digest, consumed_by_oauth_grant_digest \
+             FROM approvals WHERE org_id = ?1 AND id = ?2",
+            params![org, approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None)))
 }
 
 #[cfg(test)]

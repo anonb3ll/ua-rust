@@ -53,15 +53,22 @@
 //! event goes to that organization's ledger with `"exempt": "hub_owner"` and
 //! `"repair": true`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use ua_core::names::{NameKind, clean_name};
-use ua_core::{Caller, Config, DEFAULT_ORG, UaError, UaResult};
-use ua_store::WriteTx;
+use ua_core::{Caller, Config, DEFAULT_ORG, ProfileCatalog, UaError, UaResult};
+use ua_store::org::{OrgRead, OrgWrite, SqliteOrg};
 use ua_store::people as store;
+use ua_store::{EventInput, WriteTx, ledger};
 
 use crate::authz::{self, OrgRole};
 use crate::people;
+
+/// Ledger channel for cross-org hub recovery audit records in `default`
+/// (`docs/organization.md`, task `#3458`).
+pub const HUB_RECOVERY_CHANNEL: &str = "agent.governance.hub_recovery";
 
 /// Who a membership change is made by (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,7 +507,12 @@ fn slug_ok(s: &str) -> bool {
 /// rehearsal marker (enrolment stays closed until #2800). The organization
 /// and its first `org_owner`, an existing active user, are inserted in one
 /// transaction; the creator gets no membership.
-pub fn create_org(tx: &mut WriteTx<'_>, caller: &Caller, input: CreateOrg) -> UaResult<Value> {
+pub fn create_org(
+    tx: &mut WriteTx<'_>,
+    catalog: &ProfileCatalog,
+    caller: &Caller,
+    input: CreateOrg,
+) -> UaResult<Value> {
     require_hub_owner(caller, "creating an organization")?;
     let rehearsal = ua_store::identity::is_rehearsal(tx).map_err(|e| UaError::internal(e.to_string()))?;
     if !rehearsal {
@@ -518,18 +530,32 @@ pub fn create_org(tx: &mut WriteTx<'_>, caller: &Caller, input: CreateOrg) -> Ua
     if display_name.is_empty() || display_name.len() > 128 {
         return Err(UaError::invalid("display_name must be 1-128 characters"));
     }
+    let id = store::mint_org_id();
     let profiles = match input.allowed_profiles {
         None => None,
         Some(list) => {
-            let mut out = Vec::new();
+            let mut out: Vec<String> = Vec::new();
             for p in &list {
                 let parsed = ua_core::Profile::parse_org_assignable(p.trim())
                     .map_err(|e| UaError::invalid(format!("allowed_profiles: {e}")))?;
-                out.push(parsed.as_str().to_string());
+                let name = parsed.as_str().to_string();
+                if !out.iter().any(|existing| existing == &name) {
+                    out.push(name);
+                }
             }
             if out.is_empty() {
                 return Err(UaError::invalid("allowed_profiles must name at least one profile"));
             }
+            out.sort();
+            crate::registry::require_a_decider_with_defs(
+                catalog,
+                &id,
+                &out,
+                &[OrgRole::OrgOwner.as_str().to_string()],
+                &[(OrgRole::OrgOwner, None)],
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )?;
             Some(serde_json::to_string(&out)?)
         }
     };
@@ -541,7 +567,6 @@ pub fn create_org(tx: &mut WriteTx<'_>, caller: &Caller, input: CreateOrg) -> Ua
             return Err(UaError::denied("user_suspended", "a suspended user cannot own an organization"));
         }
     }
-    let id = store::mint_org_id();
     if store::org_taken(tx, &id, &slug)? {
         return Err(UaError::conflict_code(
             "org_taken",
@@ -646,4 +671,173 @@ pub fn reactivate_org(
     });
     store::record(tx, &org, store::ORG_STATUS_CHANNEL, event.clone(), &caller.label)?;
     Ok(event)
+}
+
+/// Input for [`recover_org_approvers`] (task `#3458`).
+#[derive(Debug, Clone)]
+pub struct RecoverOrgApprovers {
+    pub org_id: String,
+    pub allowed_profiles: Option<Vec<String>>,
+    pub approval_roles: Option<Vec<String>>,
+}
+
+/// Narrow hub-owner recovery for a non-default organization locked out of
+/// approvals (task `#3458`, Part (b) of `#3456`).
+///
+/// Refuses unless the caller is a verified hub owner in `default`, the target
+/// is a non-default organization currently without any active decider
+/// (`not_locked_out`), every requested list edit is strictly additive
+/// (`old ⊆ new`), and the resulting state has at least one active decider
+/// (`no_approver`). Records `agent.org.settings` in the target organization
+/// with `originator = "system"` (no hub-owner label or free text) and an
+/// IDs-only `agent.governance.hub_recovery` audit event in `default`.
+///
+/// Returns `(ids_only_reply, allowed_profiles_changed)`.
+pub fn recover_org_approvers(
+    tx: &mut WriteTx<'_>,
+    catalog: &ProfileCatalog,
+    caller: &Caller,
+    input: RecoverOrgApprovers,
+) -> UaResult<(Value, bool)> {
+    require_hub_owner(caller, "recovering an organization's approver settings")?;
+    if input.allowed_profiles.is_none() && input.approval_roles.is_none() {
+        return Err(UaError::invalid(
+            "nothing to recover: pass allowed_profiles and/or approval_roles; nothing was written",
+        ));
+    }
+    let (org, _status) = named_org(tx, &input.org_id, "recovering approver settings for")?;
+
+    let old_allowed = SqliteOrg::new(tx).allowed_profiles(&org)?;
+    let old_roles = SqliteOrg::new(tx).approval_roles(&org)?;
+    let holders = crate::registry::active_decider_holders(tx, &org)?;
+    let loaded = ua_store::profiles::load_org_defs(tx, &org)?;
+
+    if crate::registry::has_decider_with_defs(
+        catalog,
+        &org,
+        &old_allowed,
+        &old_roles,
+        &holders,
+        &loaded.defs,
+        &loaded.corrupt,
+    ) {
+        return Err(UaError::conflict_code(
+            "not_locked_out",
+            format!(
+                "organization {org:?} already has an active member who can decide approvals; \
+                 hub recovery is refused while an approver exists; nothing was written"
+            ),
+        ));
+    }
+
+    let new_allowed = match input.allowed_profiles {
+        Some(requested) => {
+            let validated = crate::registry::validate_allowed_profiles(&requested)?;
+            for existing in &old_allowed {
+                if !validated.iter().any(|p| p == existing) {
+                    return Err(UaError::invalid(format!(
+                        "org_approver_recover is additive-only and cannot remove {existing:?} from \
+                         allowed_profiles; nothing was written"
+                    )));
+                }
+            }
+            if !loaded.defs.is_empty() || !loaded.corrupt.is_empty() {
+                catalog
+                    .validate_org_allowed_profiles_change(
+                        &org,
+                        &loaded.defs,
+                        &loaded.corrupt,
+                        &old_allowed,
+                        &validated,
+                    )
+                    .map_err(|e| {
+                        UaError::conflict_code(
+                            "profile_ceiling_violation",
+                            format!(
+                                "cannot update allowed_profiles because an active or newly admitted org \
+                                 profile fails validation against the new ceiling: {e}"
+                            ),
+                        )
+                    })?;
+            }
+            validated
+        }
+        None => old_allowed.clone(),
+    };
+
+    let new_roles = match input.approval_roles {
+        Some(requested) => {
+            let validated = crate::registry::validate_approver_roles(&requested)?;
+            for existing in &old_roles {
+                if !validated.iter().any(|r| r == existing) {
+                    return Err(UaError::invalid(format!(
+                        "org_approver_recover is additive-only and cannot remove {existing:?} from \
+                         approval_roles; nothing was written"
+                    )));
+                }
+            }
+            validated
+        }
+        None => old_roles.clone(),
+    };
+
+    let allowed_changed = new_allowed != old_allowed;
+    let roles_changed = new_roles != old_roles;
+    if !allowed_changed && !roles_changed {
+        return Err(UaError::invalid(
+            "nothing to change: recovery must add at least one profile or approval role; nothing was written",
+        ));
+    }
+
+    crate::registry::require_a_decider_with_defs(
+        catalog,
+        &org,
+        &new_allowed,
+        &new_roles,
+        &holders,
+        &loaded.defs,
+        &loaded.corrupt,
+    )?;
+
+    if allowed_changed {
+        tx.set_allowed_profiles(&org, &new_allowed)?;
+    }
+    if roles_changed {
+        tx.set_approval_roles(&org, &new_roles)?;
+    }
+
+    let target_event = ledger::append(
+        tx,
+        EventInput::new(
+            &org,
+            crate::registry::SETTINGS_CHANNEL,
+            json!({
+                "org_id": &org,
+                "hub_recovery": true,
+                "allowed_profiles": { "old": old_allowed, "new": new_allowed },
+                "approval_roles": { "old": old_roles, "new": new_roles },
+            }),
+        )
+        .by("system"),
+    )?;
+    let target_event_ulid = target_event.as_ref().map(|ev| ev.ulid.clone());
+
+    ledger::append(
+        tx,
+        EventInput::new(
+            DEFAULT_ORG,
+            HUB_RECOVERY_CHANNEL,
+            json!({
+                "kind": "hub_recovery",
+                "verb": "org_approver_recover",
+                "actor_label": &caller.label,
+                "target_org_id": &org,
+                "target_id": &org,
+                "target_event_ulid": target_event_ulid,
+            }),
+        )
+        .by(&caller.label),
+    )?;
+
+    Ok((json!({ "org_id": org, "changed": true, "hub_recovery": true }), allowed_changed))
 }

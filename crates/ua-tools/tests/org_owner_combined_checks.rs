@@ -126,6 +126,7 @@ fn agent_in(org: &str, label: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(format!("ag-{org}-{label}")),
+        oauth: None,
     }
 }
 
@@ -140,6 +141,7 @@ fn fleet_op() -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some("ag-fleet-bot".into()),
+        oauth: None,
     }
 }
 
@@ -154,6 +156,7 @@ fn person_in(org: &str, label: &str, user: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user.into()),
+        oauth: None,
     }
 }
 

@@ -26,6 +26,7 @@ fn agent() -> Caller {
         transport: Transport::Mcp,
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn human(transport: Transport) -> Caller {
         transport,
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

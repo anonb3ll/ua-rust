@@ -99,6 +99,7 @@ fn agent_in(org: &str, label: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(format!("ag-{org}-{label}")),
+        oauth: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn human_default() -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

@@ -590,6 +590,10 @@ pub fn schema_parts() -> Vec<Part> {
     // The `approver` profile in organizations that never chose their own list
     // (`organization.v2.approver_profile`, docs/profiles.md, task #3448).
     parts.push(ua_store::org::APPROVER_PROFILE_PART.into());
+    // Authoritative OAuth grant digest binding on one-shot approvals
+    // (`approvals.v10.oauth_grant_binding`, `docs/approvals.md`, task `#3425`
+    // Slice 2). Additive nullable columns only; no backfill of legacy rows.
+    parts.push(ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.into());
     parts
 }
 
