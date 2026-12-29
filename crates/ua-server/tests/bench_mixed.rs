@@ -19,11 +19,11 @@ use axum::Router;
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::routing::get;
 use bench_mixed::{
-    BucketRec, CredentialsManifest, Identity, Op, OrgRole, OrgSummaryRec, Outcome, Recorder, RunArgs,
-    SeedDbArgs, StreamRec, assign_org_roles, build_buckets_json, build_identities, compare_markdown,
-    completion_bucket, compute_scheduled_latency, in_measure_window, org_name, paced_org_interval,
-    paced_phase_offset, parse_run, parse_seed_db, run, run_external, scheduled_ticks_until, seed_db_command,
-    subscriber_external, summarize_org_group, summary_markdown,
+    BucketRec, CredentialsManifest, Identity, Op, OrgRole, OrgSummaryRec, Outcome, PhaseMetricsInput,
+    Recorder, RunArgs, SeedDbArgs, StreamRec, assemble_phase_json, assign_org_roles, build_buckets_json,
+    build_identities, compare_markdown, completion_bucket, compute_scheduled_latency, in_measure_window,
+    org_name, paced_org_interval, paced_phase_offset, parse_run, parse_seed_db, run, run_external,
+    scheduled_ticks_until, seed_db_command, subscriber_external, summarize_org_group, summary_markdown,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -101,6 +101,35 @@ fn parse_run_and_seed_db_validate_flags() {
     assert!(
         parse_run(s(&["--orgs", "2", "--burst-orgs", "2"])).is_err(),
         "must reject burst_orgs == org_count"
+    );
+
+    // External mode without --orgs defers the burst-orgs check to run_external (which reads the manifest).
+    let ext_burst_manifest = parse_run(s(&[
+        "--target-url",
+        "http://127.0.0.1:8765",
+        "--credentials-file",
+        "creds.json",
+        "--burst-orgs",
+        "2",
+    ]))
+    .expect("external mode without --orgs must allow --burst-orgs >= default 2");
+    assert_eq!(ext_burst_manifest.burst_orgs, 2);
+    assert!(!ext_burst_manifest.orgs_explicit);
+    assert_eq!(ext_burst_manifest.rate_per_org_rpm, Some(120.0));
+    // Explicit --orgs in external mode is still validated at parse time.
+    assert!(
+        parse_run(s(&[
+            "--target-url",
+            "http://127.0.0.1:8765",
+            "--credentials-file",
+            "creds.json",
+            "--orgs",
+            "2",
+            "--burst-orgs",
+            "2",
+        ]))
+        .is_err(),
+        "external mode with explicit --orgs 2 must still reject --burst-orgs 2"
     );
 
     let seed = parse_seed_db(s(&[
@@ -381,6 +410,90 @@ fn role_assignment_noisy_neighbor_breakdown_and_plateau_buckets() {
     let empty: BTreeMap<String, OrgSummaryRec> = BTreeMap::new();
     let e_json = summarize_org_group(&bursters, &empty, &[], 10.0, Some(OrgRole::Burster));
     assert_eq!(e_json["calls"], 0);
+    assert_eq!(e_json["completed_in_window"], 0);
+    assert_eq!(e_json["calls_per_s"], 0.0);
+}
+
+#[test]
+fn achieved_calls_per_s_counts_only_in_window_completions_at_all_levels() {
+    // 10 offered in a 10 s window (1.0/s offered): 5 complete inside the window
+    // and 5 complete during the drain. Achieved throughput must report 0.5/s
+    // (half the offered rate) across totals, ops, by_org, and roles, while
+    // `calls` and latency percentiles still include all 10 scheduled calls.
+    let orgs = vec!["default".to_string(), "org-b".to_string()];
+    let roles = assign_org_roles(&orgs, 1); // default = victim, org-b = burster
+
+    let mut rec = Recorder::default();
+    rec.add_offered("default", 10, 0);
+    for _ in 0..5 {
+        rec.record_full(
+            "default",
+            Op::RegTaskList,
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+            Some(0),
+            Outcome::Ok,
+        );
+    }
+    for _ in 0..5 {
+        rec.record_full(
+            "default",
+            Op::RegTaskList,
+            Duration::from_millis(500),
+            Duration::from_millis(200),
+            None, // finished during drain, outside [measure_from, measure_until)
+            Outcome::Ok,
+        );
+    }
+
+    let phase = assemble_phase_json(PhaseMetricsInput {
+        orgs: &orgs,
+        roles: &roles,
+        clients: 2,
+        restricted_clients: 0,
+        sse: 0,
+        warmup_s: 0,
+        duration_s: 10.0,
+        drain_s: 1.0,
+        bucket_s: 10,
+        rate_per_org_rpm: Some(60.0),
+        burst_orgs: 1,
+        burst_clients: 1,
+        burst_sse: 0,
+        external: false,
+        rec,
+        streams: Vec::new(),
+        handler: BTreeMap::new(),
+        ru_before: None,
+        ru_after: None,
+        steal_pct: None,
+        peak_kb: None,
+        wal: None,
+        db: None,
+        events_appended: None,
+    });
+
+    for (label, section) in [
+        ("totals", &phase["totals"]),
+        ("by_org.default", &phase["by_org"]["default"]),
+        ("roles.victim", &phase["roles"]["victim"]),
+    ] {
+        assert_eq!(section["offered_calls"], 10, "{label} offered_calls");
+        assert_eq!(section["offered_calls_per_s"], 1.0, "{label} offered_calls_per_s");
+        assert_eq!(section["calls"], 10, "{label} calls must include drain completions");
+        assert_eq!(section["completed_in_window"], 5, "{label} completed_in_window");
+        assert_eq!(
+            section["calls_per_s"], 0.5,
+            "{label} calls_per_s must report half the offered rate when half finish in drain"
+        );
+        assert_eq!(section["p95_ms"], 500.0, "{label} latency percentiles must cover all scheduled calls");
+    }
+
+    let op = &phase["ops"]["registry.task_list"];
+    assert_eq!(op["calls"], 10);
+    assert_eq!(op["completed_in_window"], 5);
+    assert_eq!(op["calls_per_s"], 0.5);
+    assert_eq!(op["p95_ms"], 500.0);
 }
 
 #[tokio::test]
@@ -588,6 +701,7 @@ async fn seed_db_is_self_contained_with_random_0600_tokens_and_external_driver_s
 
 #[tokio::test]
 async fn early_server_sse_close_increments_disconnects() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // Finding #11: server closing an SSE stream before stop.cancel() counts as a disconnect.
     let app = Router::new().route(
         "/api/events/stream",

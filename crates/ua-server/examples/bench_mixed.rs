@@ -610,6 +610,7 @@ fn code_of(e: &UaError) -> String {
 pub(crate) struct OpRec {
     pub(crate) lat_us: Vec<u32>,
     pub(crate) service_lat_us: Vec<u32>,
+    pub(crate) completed_in_window: u64,
     pub(crate) ok: u64,
     pub(crate) denied: u64,
     pub(crate) errors: u64,
@@ -617,9 +618,12 @@ pub(crate) struct OpRec {
 }
 
 impl OpRec {
-    fn push(&mut self, scheduled: Duration, service: Duration, outcome: &Outcome) {
+    fn push(&mut self, scheduled: Duration, service: Duration, in_window: bool, outcome: &Outcome) {
         self.lat_us.push(dur_us(scheduled));
         self.service_lat_us.push(dur_us(service));
+        if in_window {
+            self.completed_in_window += 1;
+        }
         match outcome {
             Outcome::Ok => self.ok += 1,
             Outcome::Denied(c) => {
@@ -636,6 +640,7 @@ impl OpRec {
     fn merge(&mut self, other: OpRec) {
         self.lat_us.extend(other.lat_us);
         self.service_lat_us.extend(other.service_lat_us);
+        self.completed_in_window += other.completed_in_window;
         self.ok += other.ok;
         self.denied += other.denied;
         self.errors += other.errors;
@@ -697,9 +702,11 @@ impl Recorder {
         outcome: Outcome,
     ) {
         let is_err = matches!(outcome, Outcome::Error(_));
+        let in_window = bucket_idx.is_some();
         self.ops.entry(op.name()).or_insert_with(|| (op, OpRec::default())).1.push(
             scheduled_lat,
             service_lat,
+            in_window,
             &outcome,
         );
         self.by_org
@@ -709,7 +716,7 @@ impl Recorder {
             .entry(op.name())
             .or_insert_with(|| (op, OpRec::default()))
             .1
-            .push(scheduled_lat, service_lat, &outcome);
+            .push(scheduled_lat, service_lat, in_window, &outcome);
         if let Some(b) = bucket_idx {
             let entry = self.buckets.entry(b).or_default();
             entry.lat_us.push(dur_us(scheduled_lat));
@@ -819,7 +826,8 @@ pub(crate) fn summarize_org_group(
     let mut all_svc = Vec::new();
     let mut by_class: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     let mut codes: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut offered, mut dropped, mut ok, mut denied, mut errors) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut offered, mut dropped, mut completed_in_window, mut ok, mut denied, mut errors) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for org in orgs {
         if let Some(o) = rec_map.get(org) {
             offered += o.offered_calls;
@@ -828,6 +836,7 @@ pub(crate) fn summarize_org_group(
                 all_sched.extend_from_slice(&r.lat_us);
                 all_svc.extend_from_slice(&r.service_lat_us);
                 by_class.entry(op.class()).or_default().extend_from_slice(&r.lat_us);
+                completed_in_window += r.completed_in_window;
                 ok += r.ok;
                 denied += r.denied;
                 errors += r.errors;
@@ -856,7 +865,8 @@ pub(crate) fn summarize_org_group(
     out["offered_calls_per_s"] = json!(round3(offered as f64 / duration_s.max(0.001)));
     out["dropped_schedule_ticks"] = json!(dropped);
     out["calls"] = json!(all_sched.len());
-    out["calls_per_s"] = json!(round3(all_sched.len() as f64 / duration_s.max(0.001)));
+    out["completed_in_window"] = json!(completed_in_window);
+    out["calls_per_s"] = json!(round3(completed_in_window as f64 / duration_s.max(0.001)));
     out["service_p50_ms"] = json!(ms(pct(&all_svc, 50.0)));
     out["service_p95_ms"] = json!(ms(pct(&all_svc, 95.0)));
     out["service_p99_ms"] = json!(ms(pct(&all_svc, 99.0)));
@@ -1066,12 +1076,16 @@ pub(crate) fn parse_run(mut it: impl Iterator<Item = String>) -> Result<RunArgs,
         );
     }
     if a.burst_orgs > 0 {
-        for &org_count in &a.orgs {
-            if a.burst_orgs >= org_count {
-                return Err(format!(
-                    "--burst-orgs ({}) must be less than every requested --orgs tier (got {org_count}) so at least one victim organization remains",
-                    a.burst_orgs
-                ));
+        // In external mode without an explicit --orgs override, the active org
+        // count comes from the credentials manifest and is checked in run_external.
+        if a.target_url.is_none() || a.orgs_explicit {
+            for &org_count in &a.orgs {
+                if a.burst_orgs >= org_count {
+                    return Err(format!(
+                        "--burst-orgs ({}) must be less than every requested --orgs tier (got {org_count}) so at least one victim organization remains",
+                        a.burst_orgs
+                    ));
+                }
             }
         }
         if a.rate_per_org_rpm.is_none() {
@@ -2178,39 +2192,40 @@ fn proc_status_kb(field: &str) -> Option<u64> {
 
 // --- shared phase assembly --------------------------------------------------
 
-struct PhaseMetricsInput<'a> {
-    orgs: &'a [String],
-    roles: &'a BTreeMap<String, OrgRole>,
-    clients: usize,
-    restricted_clients: usize,
-    sse: usize,
-    warmup_s: u64,
-    duration_s: f64,
-    drain_s: f64,
-    bucket_s: u64,
-    rate_per_org_rpm: Option<f64>,
-    burst_orgs: usize,
-    burst_clients: usize,
-    burst_sse: usize,
-    external: bool,
-    rec: Recorder,
-    streams: Vec<StreamRec>,
-    handler: BTreeMap<String, Vec<u32>>,
-    ru_before: Option<(f64, f64, i64)>,
-    ru_after: Option<(f64, f64, i64)>,
-    steal_pct: Option<f64>,
-    peak_kb: Option<u64>,
-    wal: Option<(u64, u64, u64)>,
-    db: Option<(u64, u64)>,
-    events_appended: Option<i64>,
+pub(crate) struct PhaseMetricsInput<'a> {
+    pub(crate) orgs: &'a [String],
+    pub(crate) roles: &'a BTreeMap<String, OrgRole>,
+    pub(crate) clients: usize,
+    pub(crate) restricted_clients: usize,
+    pub(crate) sse: usize,
+    pub(crate) warmup_s: u64,
+    pub(crate) duration_s: f64,
+    pub(crate) drain_s: f64,
+    pub(crate) bucket_s: u64,
+    pub(crate) rate_per_org_rpm: Option<f64>,
+    pub(crate) burst_orgs: usize,
+    pub(crate) burst_clients: usize,
+    pub(crate) burst_sse: usize,
+    pub(crate) external: bool,
+    pub(crate) rec: Recorder,
+    pub(crate) streams: Vec<StreamRec>,
+    pub(crate) handler: BTreeMap<String, Vec<u32>>,
+    pub(crate) ru_before: Option<(f64, f64, i64)>,
+    pub(crate) ru_after: Option<(f64, f64, i64)>,
+    pub(crate) steal_pct: Option<f64>,
+    pub(crate) peak_kb: Option<u64>,
+    pub(crate) wal: Option<(u64, u64, u64)>,
+    pub(crate) db: Option<(u64, u64)>,
+    pub(crate) events_appended: Option<i64>,
 }
 
-fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
+pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
     let window_s = inp.duration_s.max(0.001);
     let mut ops = Map::new();
     let mut all: Vec<u32> = Vec::new();
     let mut all_svc: Vec<u32> = Vec::new();
-    let (mut total_ok, mut total_denied, mut total_err) = (0u64, 0u64, 0u64);
+    let (mut total_completed_in_window, mut total_ok, mut total_denied, mut total_err) =
+        (0u64, 0u64, 0u64, 0u64);
     let mut by_class: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for (name, (op, mut r)) in inp.rec.ops {
         r.lat_us.sort_unstable();
@@ -2218,13 +2233,15 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         all.extend_from_slice(&r.lat_us);
         all_svc.extend_from_slice(&r.service_lat_us);
         by_class.entry(op.class()).or_default().extend_from_slice(&r.lat_us);
+        total_completed_in_window += r.completed_in_window;
         total_ok += r.ok;
         total_denied += r.denied;
         total_err += r.errors;
         let mut o = latency_json(&r.lat_us);
         o["class"] = json!(op.class());
         o["calls"] = json!(r.lat_us.len());
-        o["calls_per_s"] = json!(round3(r.lat_us.len() as f64 / window_s));
+        o["completed_in_window"] = json!(r.completed_in_window);
+        o["calls_per_s"] = json!(round3(r.completed_in_window as f64 / window_s));
         o["service_p95_ms"] = json!(ms(pct(&r.service_lat_us, 95.0)));
         o["ok"] = json!(r.ok);
         o["denied"] = json!(r.denied);
@@ -2248,7 +2265,8 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
     totals["offered_calls_per_s"] = json!(round3(total_offered as f64 / window_s));
     totals["dropped_schedule_ticks"] = json!(total_dropped);
     totals["calls"] = json!(all.len());
-    totals["calls_per_s"] = json!(round3(all.len() as f64 / window_s));
+    totals["completed_in_window"] = json!(total_completed_in_window);
+    totals["calls_per_s"] = json!(round3(total_completed_in_window as f64 / window_s));
     totals["service_p50_ms"] = json!(ms(pct(&all_svc, 50.0)));
     totals["service_p95_ms"] = json!(ms(pct(&all_svc, 95.0)));
     totals["service_p99_ms"] = json!(ms(pct(&all_svc, 99.0)));
@@ -2789,6 +2807,7 @@ async fn phase_paced_local(
 /// running on a second machine so the measured VM's sustained CPU share is not
 /// consumed by the load generator).
 pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Path) -> anyhow::Result<Value> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let started_at = ua_core::time::now();
     let manifest: CredentialsManifest = serde_json::from_slice(&std::fs::read(creds_path)?)?;
     anyhow::ensure!(!manifest.orgs.is_empty(), "credentials manifest lists no organizations");
