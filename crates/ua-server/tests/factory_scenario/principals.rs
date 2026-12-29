@@ -78,7 +78,9 @@ async fn seed(s: &Scenario) {
 
 #[tokio::test]
 async fn factory_principals_and_visibility() {
-    let s = Scenario::new();
+    let s = Scenario::for_org_with(SCENARIO_ORG, |cfg| {
+        cfg.clock = ua_core::time::Clock::fixed("2026-02-15T12:00:00+00:00").unwrap();
+    });
     seed(&s).await;
     let shared =
         AUTHOR.ok(&s, "task_add", json!({"title":"Review the release"})).await["id"].as_i64().unwrap();
@@ -134,4 +136,105 @@ async fn factory_principals_and_visibility() {
         }
         println!("{} in {}: one task, {count} visible notes", client.label, client.org);
     }
+    private_recall(&s).await;
+}
+
+const QUERY: &str = "quartz otter";
+
+async fn recall(s: &Scenario, client: &Client) -> Value {
+    let search = client.ok(s, "memory_search", json!({"query": QUERY})).await;
+    let pack = client.ok(s, "context_pack", json!({"query": QUERY, "budget": 512})).await;
+    let tight = client.ok(s, "context_pack", json!({"query": QUERY, "budget": 1})).await;
+    let mut hook =
+        client.ok(s, "context_pack", json!({"query": QUERY, "budget": 512, "format":"hook"})).await;
+
+    // Validate each fresh fence, then compare the entire enclosed text and metadata.
+    let marker = hook.as_object_mut().unwrap().remove("fence_marker").unwrap();
+    let marker = marker.as_str().unwrap();
+    assert_eq!(marker.len(), 32);
+    assert!(marker.bytes().all(|b| b.is_ascii_hexdigit()));
+    let block = hook["hook_block"].as_str().unwrap();
+    let body = block
+        .strip_prefix(&format!("<<<UA_MEMORY_PACK:{marker}:BEGIN>>>\n"))
+        .unwrap()
+        .strip_suffix(&format!("\n<<<UA_MEMORY_PACK:{marker}:END>>>"))
+        .unwrap();
+    hook["hook_block"] = json!(body);
+    json!({"search":search, "pack":pack, "tight":tight, "hook":hook})
+}
+
+async fn private_recall(s: &Scenario) {
+    let shared = AUTHOR.note(s, "Quartz otter release checks", "org").await;
+    let peer = PEER.note(s, "Quartz otter peer checklist for the next build", "org").await;
+    let first = CONTROL.note(s, "Quartz otter control notes", "org").await;
+    let second = CONTROL.note(s, "Quartz otter independent test plan for the release", "org").await;
+    // Keep the terms in fewer than half of each reader's notes. Otherwise
+    // BM25 floors their IDF and a change in document frequency can disappear.
+    for reader in [PEER, CONTROL] {
+        reader.note(s, "Signing and packaging reference", "org").await;
+        reader.note(s, "Build environment reference", "org").await;
+    }
+    let before_peer = recall(s, &PEER).await;
+    let before_control = recall(s, &CONTROL).await;
+    assert_eq!(before_peer["hook"]["pointer_ids"], json!([shared]));
+    assert_eq!(before_peer["hook"]["injected_ids"], json!([peer]));
+
+    let secret = "unpublished-coral-draft";
+    let hidden = AUTHOR.note(s, &format!("Quartz otter quartz otter {secret}"), "private").await;
+    for (client, mut expected, visible) in
+        [(PEER, before_peer, [shared, peer]), (CONTROL, before_control, [first, second])]
+    {
+        let after = recall(s, &client).await;
+        for marker in [&hidden, secret] {
+            assert!(!after.to_string().contains(marker), "private recall for {}", client.label);
+        }
+        let absent = client
+            .call(s, "memory_get", json!({"id": ABSENT_ID, "count_access": false}), StatusCode::NOT_FOUND)
+            .await;
+        let denied = client
+            .call(s, "memory_get", json!({"id": hidden, "count_access": false}), StatusCode::NOT_FOUND)
+            .await;
+        assert_eq!(denied.to_string().replace(&hidden, "ID"), absent.to_string().replace(ABSENT_ID, "ID"));
+
+        assert_eq!(expected["search"]["retrieval"]["lexical"]["matched_count"], 2);
+        assert_eq!(expected["search"]["retrieval"]["lexical_truncated"], false);
+        assert_eq!(expected["pack"]["candidates"], 2);
+        assert_eq!(expected["pack"]["omitted"], 0);
+        assert_eq!(expected["tight"]["omitted"], 2);
+        assert_eq!(expected["tight"]["stopped_at"]["id"], expected["pack"]["items"][0]["id"]);
+        assert_eq!(expected["hook"]["hook_truncated"], false);
+        for id in &visible {
+            assert!(expected["hook"]["hook_block"].as_str().unwrap().contains(id));
+        }
+
+        // Search reports the incremented counter, but explains the access
+        // signal from before the read. Neither pack increments the counter.
+        // Predict those changes and compare every other field unchanged.
+        for (surface, key) in [("search", "results"), ("pack", "items")] {
+            let items = expected[surface][key].as_array_mut().unwrap();
+            assert_eq!(items.len(), 2);
+            for id in &visible {
+                let row = items.iter_mut().find(|row| row["id"] == *id).unwrap();
+                assert_eq!(row["access_count"], 1);
+                row["access_count"] = json!(2);
+                if surface == "search" {
+                    assert!(row["score"].as_f64().unwrap() < -0.001);
+                    assert!(row["combined_score"].is_number());
+                    assert!(!row["explanation"]["why"].as_array().unwrap().is_empty());
+                    assert!(row["explanation"]["ranks"]["lexical"].is_number());
+                    assert_eq!(row["explanation"]["access"], 0.0);
+                    row["explanation"]["access"] = json!(0.231); // round4(ln(2) / 3)
+                }
+            }
+        }
+        assert_eq!(after, expected, "private note changed recall for {}", client.label);
+    }
+    // Read as the author last so this positive control cannot bump the
+    // shared notes' counters between the two peer observations.
+    let owner = recall(s, &AUTHOR).await;
+    for rows in [&owner["search"]["results"], &owner["pack"]["items"]] {
+        assert!(rows.as_array().unwrap().iter().any(|v| v["id"] == hidden));
+    }
+    assert!(owner["hook"]["injected_ids"].as_array().unwrap().contains(&json!(hidden)));
+    assert!(owner["hook"]["hook_block"].as_str().unwrap().contains(secret));
 }
