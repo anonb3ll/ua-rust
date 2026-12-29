@@ -4,8 +4,8 @@
 //! Adds nullable, CHECK-constrained `(run_id, attempt, fence, binding_origin)`
 //! columns to `deliverable_revisions`, `handoff_bindings`, and
 //! `policy_authorizations` via additive schema part `attempt_binding.v1`, and
-//! keeps all direct SQL for those columns in `ua-store` (`tests/sql_guard.rs`,
-//! `tests/label_key_guard.rs`).
+//! keeps all direct SQL for those columns in `ua-store` (`tests/it/sql_guard.rs`,
+//! `tests/it/label_key_guard.rs`).
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};

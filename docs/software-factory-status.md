@@ -148,7 +148,7 @@ reply. Host power loss is outside this drill. Run labels are supplied by the cal
 Compare them with authenticated hub events and investigate every unexpected
 call, even when the target deduplicates it.
 
-Run the fixture tests with `cargo test -p ua-server --test factory_effect_sink`.
+Run the fixture tests with `cargo test -p ua-server --test it factory_effect_sink::`.
 
 ## Interrupt a worker before it reports
 

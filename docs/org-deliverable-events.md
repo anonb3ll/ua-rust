@@ -9,7 +9,7 @@ This is a design. Code follows after the CTO read and after #3106 lands. Lifting
 At main `a561a0a8`:
 
 1. **`ua-deliverables::row_org` (`crates/ua-deliverables/src/lib.rs:104-115`)** calls `require_org_exists`, then refuses every `org_id != DEFAULT_ORG` with `org_mismatch` (`"only the \"default\" organization holds tasks; refusing a deliverable in ..."`). Even though `deliverables`, `deliverable_revisions`, `deliverable_files`, and `deliverable_releases` already carry `org_id` columns and triggers, and #3102 lifted `require_same_org` in `ua-tools`, no non-default organization can create or revise a deliverable.
-2. **Six deliverable ledger writes sit in `ORG-EVENT-DEFAULT` (`crates/ua-core/tests/org_guard.rs:336-337`)** — appending every `agent.deliverable.*` event to `DEFAULT_ORG` with `"org_id"` in the payload (for `created`/`revised`) or no `org_id` field (for release/tamper):
+2. **Six deliverable ledger writes sit in `ORG-EVENT-DEFAULT` (`crates/ua-core/tests/it/org_guard.rs:336-337`)** — appending every `agent.deliverable.*` event to `DEFAULT_ORG` with `"org_id"` in the payload (for `created`/`revised`) or no `org_id` field (for release/tamper):
    - `crates/ua-deliverables/src/lib.rs:343` (`create`): `agent.deliverable.created`
    - `crates/ua-deliverables/src/lib.rs:448` (`record_revision`): `agent.deliverable.revised`
    - `crates/ua-deliverables/src/files.rs:83` (`submit`, first revision): `agent.deliverable.created`
@@ -47,7 +47,7 @@ At main `a561a0a8`:
 | `ua-deliverables/src/files.rs:293` (`release_event`, called by `authorize`, `complete`, `cancel`) | `agent.deliverable.release_authorized`, `.released`, `.release_cancelled` | `org` (passed from caller's `row_org(tx, &file.deliverable.org_id)?`) | None (`DELIVERABLE_RELEASE_FIELDS` in `export_schema.rs:123-134` stays unchanged; `event_log.org_id` is hash-covered on `hash_v = 2`) |
 | `ua-deliverables/src/files.rs:308` (`record_tamper`) | `agent.deliverable.tampered` | `org` (from `let org = row_org(tx, &file.deliverable.org_id)?;`) | None (`export_schema.rs:330-332` stays unchanged) |
 
-3. **`org_guard.rs` ratchet (`crates/ua-core/tests/org_guard.rs`)**:
+3. **`org_guard.rs` ratchet (`crates/ua-core/tests/it/org_guard.rs`)**:
    - Remove `("ua-deliverables/src/files.rs", 4)` and `("ua-deliverables/src/lib.rs", 2)` from `LEGACY_DEFAULT_EVENT_FILES` (`:336-337`).
    - Add `("ua-deliverables/src/files.rs", "org", 4)` and `("ua-deliverables/src/lib.rs", "org", 2)` to `EVENT_ORG_ALLOWED`.
 
@@ -102,18 +102,18 @@ Update `second_organization_factory_phase1_and_measured_blockers` (`factory_scen
 
 Named tests written with the implementation PR:
 
-- **Domain crate (`crates/ua-deliverables/tests/domain.rs`)**:
+- **Domain crate (`crates/ua-deliverables/tests/it/domain.rs`)**:
   - `non_default_org_commit_and_file_deliverables_write_to_row_org`: creating, revising, submitting, authorizing, completing, cancelling, and recording tamper for `org-b` all succeed when `org-b` exists in `orgs` and write every `agent.deliverable.*` event with `event_log.org_id = 'org-b'` (zero rows on `DEFAULT_ORG`); an unknown org still refuses with `unknown_organization`; cross-org deliverable reads and revision inserts remain blocked.
-- **Tool suite (`crates/ua-tools/tests/deliverables_tenant.rs`, new or existing deliverables integration suite)**:
+- **Tool suite (`crates/ua-tools/tests/it/deliverables_tenant.rs`, new or existing deliverables integration suite)**:
   - `two_org_commit_deliverables_are_isolated_and_ledgered_per_org`: `org-a` (`default`) and `org-b` each create and revise commit deliverables on their own bound projects; each sees only its own deliverables (`deliverable_get`/`deliverable_list` preserve foreign-vs-absent parity); `agent.deliverable.created` and `.revised` land strictly on each org's ledger.
   - `non_default_org_file_submit_uses_org_workspace_while_release_stays_default_only`: `org-b` with `[org_workspaces]` succeeds on `deliverable_submit` (writing events to `org-b`), fails closed (`org_unsupported`) when unconfigured, and `deliverable_release` / `deliverable_release_cancel` / `deliverable_verify` remain refused (`org_unsupported`) for `org-b`.
-- **Evidence bundle suite (`crates/ua-store/tests/evidence_bundle.rs`)**:
+- **Evidence bundle suite (`crates/ua-store/tests/it/evidence_bundle.rs`)**:
   - `non_default_org_bundle_verifies_migrated_artifacts_and_completeness`: an `org` bundle for `org-b` with migrated `agent.deliverable.revised` (and `agent.deliverable.released` + migrated approval from `#3106`) verifies `verdict.artifacts == ClaimStatus::Verified` (or `HubAsserted` when a run link is absent, never `Unverified`), refuses `not_provable_in_org_bundle` with `broken_artifact_trace` when `deliverables_in_default_ledger == 0 && approvals_in_default_ledger == 0`, and refuses `artifact_index_incomplete` if an `org-b` deliverable revision is dropped from `artifacts/index.json`.
   - `legacy_default_ledger_deliverables_preserve_not_provable_and_unverified`: existing test at `evidence_bundle.rs:4410-4491` updated/verified to assert `deliverables_in_default_ledger == 1`, `approvals_in_default_ledger == 1`, `release_status == "not_provable_in_org_bundle"`, and `verdict.artifacts == ClaimStatus::Unverified` (while still refusing `not_provable_in_org_bundle` in `hub` bundles).
   - `default_org_bundle_never_sees_migrated_non_default_deliverables`: `org-b`'s migrated `agent.deliverable.*` events do not appear in `default`'s `org` bundle (not even as `cross_org_events` stubs), while pre-migration `DEFAULT_ORG` rows still stub as `cross_org_events`.
 - **Factory scenario (`crates/ua-server/tests/factory_scenario.rs`)**:
   - `second_organization_factory_phase1_and_measured_blockers` flips `deliverable_create` + `deliverable_revise` on `org-b` to passing and asserts per-org ledger isolation.
-- **Guard ratchet (`crates/ua-core/tests/org_guard.rs`)**:
+- **Guard ratchet (`crates/ua-core/tests/it/org_guard.rs`)**:
   - `org_guard` passes with both `ua-deliverables/src/files.rs` and `ua-deliverables/src/lib.rs` removed from `LEGACY_DEFAULT_EVENT_FILES` and pinned in `EVENT_ORG_ALLOWED`.
 
 ## Out of scope

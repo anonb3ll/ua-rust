@@ -611,7 +611,7 @@ pub fn optional_schema_parts() -> Vec<Part> {
 
 /// The labels the configuration grants an authority to (the human
 /// identities and the lifecycle operators), read through `ua_org::authz`,
-/// the one path to identity configuration (`crates/ua-core/tests/authz_guard.rs`).
+/// the one path to identity configuration (`crates/ua-core/tests/it/authz_guard.rs`).
 /// For hub-host operations that report on a store without opening a hub
 /// (`ua org identity-preflight`), which ua-cli cannot reach `ua_org` for.
 pub fn configured_authority_labels(cfg: &ua_core::Config) -> Vec<String> {

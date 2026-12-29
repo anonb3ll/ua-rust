@@ -56,22 +56,24 @@ def check_checkout(expected):
 def run_target(package, target, required):
     # Stable libtest reports success even for an empty selection. Check each
     # required name in its own target, with output capture left enabled.
+    # Supports both standalone `tests/<target>.rs` and consolidated
+    # `tests/it/<target>.rs` (`--test it -- <target>::`).
+    merged = (Path("crates") / package / "tests" / "it" / f"{target}.rs").is_file()
+    cmd = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        package,
+        "--test",
+        "it" if merged else target,
+        "--",
+    ]
+    if merged:
+        cmd.append(f"{target}::")
+    cmd.extend(["--color", "never", "--format", "pretty", "--test-threads=1"])
     result = subprocess.run(
-        [
-            "cargo",
-            "test",
-            "--locked",
-            "-p",
-            package,
-            "--test",
-            target,
-            "--",
-            "--color",
-            "never",
-            "--format",
-            "pretty",
-            "--test-threads=1",
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         text=True,
         check=False,
@@ -80,8 +82,9 @@ def run_target(package, target, required):
     if result.returncode:
         raise ValueError(f"{target}: cargo exited {result.returncode}")
     lines = result.stdout.splitlines()
+    module = f"{target}::" if merged else ""
     for name in required:
-        prefix = f"test {name} ... "
+        prefix = f"test {module}{name} ... "
         if [line for line in lines if line.startswith(prefix)] != [prefix + "ok"]:
             raise ValueError(f"{target}: expected one passing result for {name}")
 

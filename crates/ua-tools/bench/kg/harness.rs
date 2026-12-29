@@ -1,5 +1,5 @@
 //! `ua kg bench`: the knowledge layer's quality harness
-//! (included by `examples/kg_bench.rs` and `tests/kg_bench.rs`; it is not
+//! (included by `examples/kg_bench.rs` and `tests/it/kg_bench.rs`; it is not
 //! part of the shipped library, so fixtures and bench-only callers stay out
 //! of `src/`)
 //! (`docs/knowledge-graph.md`, "Evaluation"; `docs/evals/kg-bench.md`).
@@ -70,7 +70,7 @@ const BENCH_EPISODES: &[(&str, Option<&str>)] = &[("ep-org", None), ("ep-builder
 
 /// Custom predicates seeded for the temporal-QA cases. `kg_ontology_propose`
 /// has no `auto_accept` argument yet, so both are seeded the way
-/// `tests/kg_facts.rs` seeds predicates: published rows in `kg_predicates`.
+/// `tests/it/kg_facts.rs` seeds predicates: published rows in `kg_predicates`.
 struct BenchPredicate {
     name: &'static str,
     domain: &'static str,
@@ -776,7 +776,7 @@ fn setup_with_vault(
 /// Seed the bench episodes and custom predicates. Everything else drives the
 /// shipped tools through [`Registry::call`]; episodes have no tool until K4
 /// and the ontology tools do not expose `auto_accept` yet, so these rows are
-/// inserted the way `tests/kg_facts.rs` seeds them.
+/// inserted the way `tests/it/kg_facts.rs` seeds them.
 fn seed_fact_support(hub: &Hub) -> UaResult<()> {
     hub.db()
         .write(|tx| {

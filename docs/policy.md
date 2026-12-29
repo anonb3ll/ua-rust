@@ -616,7 +616,7 @@ enforced in one place.
 A guard keyed only on source identifiers (`Client::builder(`) is defeated by a
 dependency that opens connections on the caller's behalf — the same class of
 evasion as aliasing a guarded module (`use ua_store::ledger as L`).
-`crates/ua-ingress/tests/ingress_guard.rs` therefore enforces both source and
+`crates/ua-ingress/tests/it/ingress_guard.rs` therefore enforces both source and
 dependency ratchets (`ALLOWED_EGRESS_DEPS` over `Cargo.toml` manifests and
 `ALLOWED_TRANSITIVE_EGRESS` over resolved third-party dependencies).
 
@@ -643,9 +643,9 @@ human other than the requester; the file is then written atomically
 
 ## Direct `event_log` reader guard
 
-`org_guard` (`crates/ua-core/tests/org_guard.rs`) ratchets who each ledger row
+`org_guard` (`crates/ua-core/tests/it/org_guard.rs`) ratchets who each ledger row
 is written for. Beside it, `event_log_reader_guard`
-(`crates/ua-core/tests/event_log_reader_guard.rs`) enforces a two-way
+(`crates/ua-core/tests/it/event_log_reader_guard.rs`) enforces a two-way
 allow-list of production SQL-read-bearing string literals in `crates/*/src`
 that reference the bare identifier `event_log` at a word boundary — including
 `FROM event_log`, `JOIN event_log`, comma joins (`FROM tasks t, event_log e`),

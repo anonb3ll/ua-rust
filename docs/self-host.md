@@ -534,7 +534,7 @@ provider so default TLS builds need no extra CMake/Go/FIPS toolchain (note
      and `ua_ingress::tls::crypto_provider() -> Arc<rustls::crypto::CryptoProvider>`.
    - Replace all four scattered `ring::default_provider()` call sites with calls
      to `ua_ingress::tls`.
-   - Extend `crates/ua-ingress/tests/ingress_guard.rs` with a ratchet forbidding
+   - Extend `crates/ua-ingress/tests/it/ingress_guard.rs` with a ratchet forbidding
      `rustls::crypto::ring::` or `rustls::crypto::aws_lc_rs::` outside
      `crates/ua-ingress/src/tls.rs`.
 2. **Workspace Cargo features (`--no-default-features` safe):**

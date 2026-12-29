@@ -78,7 +78,7 @@ module (for example `ua_store::org`, `ua_store::graph`, or
   ([organization.md](organization.md)), follow `MigrationGraph<'a>`
   (`graph.rs:583`): a dedicated insert-only wrapper over `&Connection` whose
   usage is confined to explicitly allowlisted migration/import files by a guard
-  test (as `crates/ua-graph/tests/update_guard.rs` does). Runtime handlers and
+  test (as `crates/ua-graph/tests/it/update_guard.rs` does). Runtime handlers and
   `ua-server` always write through `&mut WriteTx<'_>`.
 - **No `rusqlite` types in trait signatures.** Inputs are plain Rust values and
   parameter structs (`New<Row>`, `<Row>Patch`, `<Query>`). Outputs are
@@ -167,7 +167,7 @@ new repositories do not copy them:
    narrow write-trait helper (`OrgWrite::record` at `org.rs:505`,
    `GraphRepo::record_event` at `graph.rs:2450`), those helpers deliberately
    append with `EventInput::new(DEFAULT_ORG, ...)` as required by
-   `crates/ua-core/tests/org_guard.rs` until `event_log` writes `hash_v = 2`
+   `crates/ua-core/tests/it/org_guard.rs` until `event_log` writes `hash_v = 2`
    (which hashes `org_id`). Callers carry tenant attribution in the payload and
    neutralized originator per `ORG-EVENT-DEFAULT`. This exception applies
    **only** to `event_log` appends until `hash_v = 2`, never to tenant-table
@@ -179,7 +179,7 @@ new repositories do not copy them:
    - Enforcement therefore rests on three layers together:
      1. the **raw-SQL ratchet** below (keeps SQL out of non-`ua-store` files),
      2. the existing **tenant-insert guard** in
-        `crates/ua-tools/tests/org_classification.rs` (verifies every `INSERT`
+        `crates/ua-tools/tests/it/org_classification.rs` (verifies every `INSERT`
         into a keyed tenant table names `org_id`), and
      3. a mandatory **two-organization isolation test** for every migrated
         repository (in the style of `crates/ua-tools/tests/*_tenant.rs`),
@@ -265,7 +265,7 @@ trait. The following remain direct `rusqlite` SQL:
      domain-checked migration that must call a domain crate `ua-store` cannot
      depend on (such as `tasks/graph.rs:74` `DEPENDS_ON_GRAPH_PART`, which calls
      `ua_graph` through `MigrationGraph`) is permitted only in an explicitly
-     allowlisted file (matching how `crates/ua-graph/tests/update_guard.rs`
+     allowlisted file (matching how `crates/ua-graph/tests/it/update_guard.rs`
      fences `MigrationGraph`) and is tracked by `procedure_def`.
 3. **The hash-chained event ledger and evidence store.**
    - `ua_store::ledger` (`event_log`, `append`, `append_surviving`, `verify`,
@@ -292,8 +292,8 @@ trait. The following remain direct `rusqlite` SQL:
 ## Raw-SQL ratchet
 
 A source-level ratchet test (in the style of
-`crates/ua-core/tests/authz_guard.rs` and
-`crates/ua-ingress/tests/ingress_guard.rs`) enforces the boundary across every
+`crates/ua-core/tests/it/authz_guard.rs` and
+`crates/ua-ingress/tests/it/ingress_guard.rs`) enforces the boundary across every
 workspace crate outside `ua-store`.
 
 ### What is scanned and what is excluded
@@ -643,8 +643,8 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
 
   Each of these tests fails when its fix is reverted (mutation checked for
   #2833 and its review).
-- **Reviewing a count.** `cargo test -p ua-store --test sql_guard
-  print_generated_baselines -- --ignored --nocapture` regenerates every
+- **Reviewing a count.** `cargo test -p ua-store --test it
+  sql_guard::print_generated_baselines -- --ignored --nocapture` regenerates every
   baseline, and with `SQL_GUARD_SITES=1` it also lists each counted site as
   `crate/path:line` with what was counted (direct call, helper call, fn
   pointer).
@@ -677,7 +677,7 @@ Slice I2 of the identity migration ([identity-migration.md](identity-migration.m
 moves every such key to an immutable id. The raw-SQL ratchet above bounds where
 SQL may appear; this one bounds what it keys on. It adds no schema.
 
-`crates/ua-store/tests/label_key_guard.rs` reuses the raw-SQL ratchet's
+`crates/ua-store/tests/it/label_key_guard.rs` reuses the raw-SQL ratchet's
 scanning approach: every `crates/*/src/**/*.rs` file, `ua-store` included, is
 parsed with `syn` (a parse failure fails the test), `#[cfg(test)]` code and
 test-only files are skipped by the same rules, and attributes and comments
@@ -734,7 +734,7 @@ also leaves out the tree's one `IN (..)` predicate,
   reading every count as "fell to 0". When a file's last predicate is really
   removed, delete its line in the same change. When a hot file moves, update
   `HOT_FILES`.
-- **Reviewing:** `cargo test -p ua-store --test label_key_guard print_measured
+- **Reviewing:** `cargo test -p ua-store --test it label_key_guard::print_measured
   -- --ignored --nocapture` prints the measured counts in the baseline format.
   With `LABEL_KEY_GUARD_SITES=1` it also prints every site as
   `crate/path:line`. Copy only the lines that went down.

@@ -2,9 +2,9 @@
 //! (`docs/team-board-and-steering.md` §3, schema part `board.v1`, task #3192).
 //!
 //! All SQL for `board_entries` lives here so the raw-SQL ratchet
-//! (`tests/sql_guard.rs`) stays at its baseline. Every query scopes strictly
+//! (`tests/it/sql_guard.rs`) stays at its baseline. Every query scopes strictly
 //! to `org_id = ?1` and never filters on mutable principal labels
-//! (`tests/label_key_guard.rs`).
+//! (`tests/it/label_key_guard.rs`).
 //!
 //! `board_entries` is append-only: `BEFORE UPDATE` and `BEFORE DELETE`
 //! triggers abort any mutation so full history remains intact for boolean

@@ -12,7 +12,7 @@ readme.workspace = true
 
 # Depends on ua-core and ua-store only, never on the tool registry. Only
 # ua-tools depends on this crate: it registers the deliverable tools, and
-# every deliverable operation runs through them (tests/dependencies.rs).
+# every deliverable operation runs through them (tests/it/dependencies.rs).
 [dependencies]
 ua-core = { workspace = true, features = ["rusqlite"] }
 ua-store.workspace = true

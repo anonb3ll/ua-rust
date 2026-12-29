@@ -124,7 +124,7 @@ none (5 in `harness_config/mod.rs`, 2 in `plans.rs`, 1 each in
 `approvals.rs`, `dispatch/tools.rs`, `nodes.rs`, `relay/mod.rs` and
 `tasks/write.rs`), and missed the tree's one `IN (..)` filter,
 `node IN (SELECT …)` at `harness_config/mod.rs:1350`: 194 − 12 + 1 = 183. The
-counting rule is the one in `crates/ua-store/tests/label_key_guard.rs` and
+counting rule is the one in `crates/ua-store/tests/it/label_key_guard.rs` and
 `docs/store.md` ("Label-key ratchet").
 
 ### 1.5 The callers, by subsystem
@@ -402,7 +402,7 @@ Tests: `ua-core` unit tests (charset, case, non-ASCII refusal, 64-byte bound);
 `agents_tenant.rs` and `delegation_tenant.rs` gain one refusal case each.
 Rollback: revert.
 
-**I2. Label-key ratchet** (built in #180). `crates/ua-store/tests/label_key_guard.rs`,
+**I2. Label-key ratchet** (built in #180). `crates/ua-store/tests/it/label_key_guard.rs`,
 in `ua-store` and counted **per file**, a finer ratchet than per crate: three
 categories, each of which may only go down, checked against
 `label_key_guard/baseline.txt`. At `347f8e0` they are 183 label predicates in
@@ -470,7 +470,7 @@ Plus `crates/ua-tools/tests/common/legacy_identity.rs`, a populated legacy
 store builder (every §1.1/§1.2 table, case variants, a dangling reference, a
 pre-migration forget-and-reuse, a non-conforming label), built by applying the
 parts registered before the slice under test, as `code_tenant.rs:159` does.
-Tests: `crates/ua-cli/tests/org_rehearsal.rs` (marker refusals both ways,
+Tests: `crates/ua-cli/tests/it/org_rehearsal.rs` (marker refusals both ways,
 preflight counts on the fixture). Rollback: revert.
 
 ### Phase B: expand and backfill
@@ -580,12 +580,12 @@ was never a reuse. `rehearsal-check` reports a refused migration as a failed
 `migrate` check, with collision counts in the report and the refusal itself on
 stderr.
 
-Tests: `crates/ua-tools/tests/identity_principals.rs` (a fresh store and
+Tests: `crates/ua-tools/tests/it/identity_principals.rs` (a fresh store and
 idempotent re-open, the refusal on the legacy fixture's pairs, the resolved
 fixture upgrading without backfill, new rows carrying ids with their creation
 recorded, forget closing the interval, triggers refusing id updates and timeline
 rewrites, the case-variant refusal, a replace refused with and without an id, a
-close stamped before its start refused, the agent read's pinned payload); `crates/ua-cli/tests/org_rehearsal.rs`
+close stamped before its start refused, the agent read's pinned payload); `crates/ua-cli/tests/it/org_rehearsal.rs`
 (the budget fields on the fixture; `rehearsal-create` then `rehearsal-check`
 showing the refusal, then passing once the pairs are resolved; a pre-I4 fence
 refusing the migrated copy); `ua-store` unit tests (pointable and dangling
@@ -1259,7 +1259,7 @@ the SQL it generates, so this did not change the released
 `identity.v1.backfill`'s checksum, and its generated DDL is byte-identical
 to its release (`identity_principals.rs` pins both).
 
-Tests: `crates/ua-tools/tests/identity_principals.rs` (the legacy fixture
+Tests: `crates/ua-tools/tests/it/identity_principals.rs` (the legacy fixture
 backfilled: every principal has an id and one open interval, the clean
 references resolve, the once-ambiguous claim resolves to the surviving row,
 dangling references and a token predating the reuse are counted in separate
@@ -1421,7 +1421,7 @@ the schema is unchanged and dual-write continues.
   - **A grant delete with bound rows** is still not refused (no schema);
     revocation is the supported path and removes the codes.
 
-  Tests: `crates/ua-server/tests/org_tokens.rs` (each token's principal:
+  Tests: `crates/ua-server/tests/it/org_tokens.rs` (each token's principal:
   a managed token's id, a static token's once its row exists, none for a
   person who heartbeated; a rename by SQL keeps the managed token on the
   same id under the new label, its writes resolve to that id, and a
@@ -1431,7 +1431,7 @@ the schema is unchanged and dual-write continues.
   label; a deleted agent row lapses it, `agent_forgotten`); `oauth.rs` (a
   grant resolves by `subject_id` through a rename, under the new label's
   configuration; revocation removes the codes; a code of a revoked or
-  deleted grant mints nothing); `crates/ua-tools/tests/agents_tenant.rs`
+  deleted grant mints nothing); `crates/ua-tools/tests/it/agents_tenant.rs`
   (`resolve_managed_token` by id through a rename and refused once the agent
   is gone); `writer_pairs.rs` (new: each writer records the caller's pair and
   never a claimed one, a person's resolution records none, the vault re-mark
@@ -1531,7 +1531,7 @@ the schema is unchanged and dual-write continues.
     branch for `NULL`-id rows in the same literal, as I7a's did; those go
     when I8 makes the ids `NOT NULL`.
 
-  Tests: `crates/ua-tools/tests/agents_tenant.rs` (rename by SQL: a read of
+  Tests: `crates/ua-tools/tests/it/agents_tenant.rs` (rename by SQL: a read of
   the old label is the new holder's; retire, un-retire and forget by the new
   label reach the renamed agent's lifecycle row, tokens, sign-in, session
   credential and binding recorded under the old label, by id, and none of
@@ -1645,7 +1645,7 @@ the schema is unchanged and dual-write continues.
     keeps its label branch for `NULL`-id rows in the same literal, as I7a's
     and I7b's did; those go when I8 makes the ids `NOT NULL`.
 
-  Tests: `crates/ua-tools/tests/tasks_tenant.rs` (rename by SQL: the renamed
+  Tests: `crates/ua-tools/tests/it/tasks_tenant.rs` (rename by SQL: the renamed
   agent renews its claim and the label's next holder gets `safe_wait`; a
   pause or retirement written before the rename refuses the claim under the
   new name and `is_retired` reads it, and the old name's next holder is not
@@ -1765,7 +1765,7 @@ the schema is unchanged and dual-write continues.
     `update_role` / `update_seat` still key on `(org_id, label)`, the
     tables' key until I8d.
 
-  Tests: `crates/ua-tools/tests/identity_two_org.rs` (§10 row 8: an agent
+  Tests: `crates/ua-tools/tests/it/identity_two_org.rs` (§10 row 8: an agent
   holding a role grant and one holding a seat are forgotten and their labels
   registered again; both rows still name the forgotten ids, the new seat
   holder is an active identity without an office, and granting and seating
@@ -1782,7 +1782,7 @@ the schema is unchanged and dual-write continues.
 - **I7e. Attribution and the ledger.** New events carry `actor: {org_id,
   kind, id}`; readers resolve legacy labels through `principal_names` at the
   event's `at`; the graph's `principal_id_required` fence takes ids. Tests:
-  `crates/ua-store/tests/principal_names.rs`, `graph_tenant.rs`.
+  `crates/ua-store/tests/it/principal_names.rs`, `graph_tenant.rs`.
 
   *As built for I7e.* No schema part and no new hash form: the actor lives in
   the payload, which `entry_hash` already covers (open question 5), and every
@@ -1894,7 +1894,7 @@ the schema is unchanged and dual-write continues.
   - **The ratchet is unchanged**: 184 label predicates in 41 files, 19
     attribution predicates, 18 `caller.label` binds.
 
-  Tests: `crates/ua-store/tests/principal_names.rs` (new: a rename by SQL
+  Tests: `crates/ua-store/tests/it/principal_names.rs` (new: a rename by SQL
   keeps legacy and stamped events on the same principal; a reused label does
   not take the old holder's events, and a time nobody held the name reads
   `no_principal_at`; the boundary second is `ambiguous`; a claimed label, an
@@ -1905,12 +1905,12 @@ the schema is unchanged and dual-write continues.
   deleting the `ledger_meta` copy changes no attribution, and deleting the
   boundary event fails verification; a payload `actor` string never
   attributes a stamped event);
-  `crates/ua-tools/tests/ledger_actor.rs` (new: the same through
-  `Registry::call`); `crates/ua-store/tests/evidence_bundle.rs` (a stamped
+  `crates/ua-tools/tests/it/ledger_actor.rs` (new: the same through
+  `Registry::call`); `crates/ua-store/tests/it/evidence_bundle.rs` (a stamped
   row and a redacted one export in clear and verify, and the other
   organization's id is absent; the boundary event exports in clear and
   verifies); `export_schema` unit tests (every exported
-  channel declares `actor`); `crates/ua-tools/tests/graph_store.rs` (an
+  channel declares `actor`); `crates/ua-tools/tests/it/graph_store.rs` (an
   org-b agent asserts and retracts by id; no principal and a person are
   refused; the store refuses an id that is no live principal of org-b and
   the agent's own id once its row is gone). The graph fence test is in
@@ -1992,7 +1992,7 @@ target. I9 deleted all of these checks. A lifecycle stop was
 still read by label across the hub where a credential has no id
 (`governance/lifecycle.rs`, `load`); I9 scopes that read too.
 
-Tests: `crates/ua-tools/tests/agents_rebuild.rs` (the upgrade of a populated
+Tests: `crates/ua-tools/tests/it/agents_rebuild.rs` (the upgrade of a populated
 two-organization store, value for value, and the exact schema difference; an
 interrupted, a failed and a refused rebuild; `agent-1` in two organizations by
 SQL with a session, token, lifecycle row, profile binding and session credential
@@ -2038,7 +2038,7 @@ node's queue (`node_queue::sweep_tx`, its pending notices, and
 `claim::cleanup_ops`), which would have taken in the other organization's rows of
 that name too.
 
-Tests: `crates/ua-tools/tests/nodes_rebuild.rs` (the upgrade, value for value,
+Tests: `crates/ua-tools/tests/it/nodes_rebuild.rs` (the upgrade, value for value,
 and the exact schema difference; an interrupted, a failed and a refused rebuild;
 `node-1` in two organizations by SQL with a queue item, claim operation,
 acceptance, node credential, wake and wake offer in each; since I9,
@@ -2051,7 +2051,7 @@ acceptance, node credential, wake and wake offer in each; since I9,
 Configuration-reserved labels stay `'default'`'s (`label_reserved`). Hub
 recovery takes `(org_id, id)` and refuses a label (`ambiguous_target`). Invert
 the compatibility tests `agents_tenant.rs:598` and `nodes_tenant.rs:1017`.
-Tests: `crates/ua-tools/tests/identity_two_org.rs` (section 4).
+Tests: `crates/ua-tools/tests/it/identity_two_org.rs` (section 4).
 Rollback: revert (the keys already permit both behaviours).
 
 *As built for I9.* No schema part: the keys I8a and I8b made already hold both
@@ -2128,7 +2128,7 @@ Tests: `identity_two_org.rs` rows 11 and 18. Rollback: revert.
 (`identity.rs:57`), refuse `caller_without_org`, refuse MCP stdio and local
 `ua` tool calls while a non-default organization is active unless they
 authenticate (§7, §10 row 19). Hub-host recovery commands stay exempt. Tests:
-`ua-core` unit tests, `crates/ua-server/tests/auth_multi_org.rs`. Rollback:
+`ua-core` unit tests, `crates/ua-server/tests/it/auth_multi_org.rs`. Rollback:
 revert.
 
 **I12. Gate 4.** The full rehearsal of section 5 on a populated copy of the
@@ -2144,7 +2144,7 @@ checks.
 `org_memberships`, `org_bootstrap`; `organization.v1.tools.ui_sessions` giving
 `ui_sessions` its `org_id` (on `GRANT_MISSING_ORG_ID` today); `user_id` on `ui_sessions`, `login_links`,
 `passkeys`, `webauthn_states`. After I6. Tests:
-`crates/ua-org/tests/people.rs` (upgrade, keys, two names in two
+`crates/ua-org/tests/it/people.rs` (upgrade, keys, two names in two
 organizations for one user). Rollback: restore + previous build.
 
 *As built for M1.* Schema only: no path writes a user, membership or
@@ -2215,11 +2215,11 @@ order:
   builder emits the same text with `users` off).
 
 The label-key ratchet is unchanged (the membership check compares column to
-column). Tests: `crates/ua-org/tests/people.rs` (checksum pins, the upgrade
+column). Tests: `crates/ua-org/tests/it/people.rs` (checksum pins, the upgrade
 of a pre-M1 store and its reopen, user and membership keys, no replace, one
 user with two names in two organizations through rename and delete, a name
 interval that never closes before it opens, the tombstone written once);
-`crates/ua-tools/tests/people_schema.rs` (order and checksums; the old-store
+`crates/ua-tools/tests/it/people_schema.rs` (order and checksums; the old-store
 skip list equal to the registered parts after the guard sweep; the legacy fixture through I6 then M1: census and implied
 distributions unchanged except `ui_sessions` gaining `org_id`, every
 `user_id` `NULL`, a reopen applies nothing; a Control Center credential
@@ -2241,7 +2241,7 @@ with tombstone; hub owner by id; `authz` reads memberships instead of
 `Config::is_human` (the 45 sites, ratcheted to zero outside `ua-org`); login
 chooses a membership, every request re-validates it, switching rotates the
 session id and CSRF token. Tests: `login.rs`, `ui.rs`,
-`crates/ua-org/tests/humans.rs` (same-label negatives: a person `builder-1` in B never authenticates as A's
+`crates/ua-org/tests/it/humans.rs` (same-label negatives: a person `builder-1` in B never authenticates as A's
 agent or person `builder-1`). Rollback: revert.
 
 Delivered in two parts: **M2a** (this text) builds everything above except
@@ -2320,7 +2320,7 @@ boundary test keeps `ua-server` off `ua-org`).
   under the `reviewer` profile until M3 records a membership's profile; it
   never inherits a profile configured for the same name in the default
   organization. OAuth consent needs a default-organization session.
-- **`is_human` ratchet.** `crates/ua-core/tests/authz_guard.rs` pins the
+- **`is_human` ratchet.** `crates/ua-core/tests/it/authz_guard.rs` pins the
   `is_human` definitions and calls outside `ua-org`
   (`IS_HUMAN_OUTSIDE_ORG`): 42 before M2a, 37 after (the Control Center
   sign-in in `login.rs` no longer asks `Config::is_human`). M2b moves the
@@ -2338,14 +2338,14 @@ boundary test keeps `ua-server` off `ua-org`).
   that agent's request, and a person never approves a request its own label
   recorded.
 
-Tests: `crates/ua-org/tests/humans.rs` (bootstrap once with its tombstone; a
+Tests: `crates/ua-org/tests/it/humans.rs` (bootstrap once with its tombstone; a
 removed membership is not recreated; a membership the bootstrap did not
 create is not adopted; hub owner by id; a session holds exactly the
 membership its label names; a rename and back, or a removal and re-add, in
 one transaction advances the generation and ends the session; the session
 kind is decided by the user's id; a person `builder-1` in B never resolves
 as A's); `crates/ua-org` `authz` unit tests (a member holds no authority
-under any label or profile); `crates/ua-server/tests/login.rs` (a login link signs in by user id; a
+under any label or profile); `crates/ua-server/tests/it/login.rs` (a login link signs in by user id; a
 removed or renamed membership ends the session; switching rotates the
 session id and CSRF token; a refused switch never says whether the
 organization exists; a person `builder-1` in B never authenticates as A's
@@ -2353,9 +2353,9 @@ agent or person; a removed hub owner keeps the membership and tenant reads
 but is refused hub authority by id, with a listed owner as the control; a
 rename and back, or a removal and re-add, in the same second ends the
 session; a revoked session id never becomes valid again; `ua
-login-revoke` by user id); `crates/ua-server/tests/ui.rs` (a switched session sees
+login-revoke` by user id); `crates/ua-server/tests/it/ui.rs` (a switched session sees
 only its organization's inbox, and is sent to sign in once its membership is
-removed); `crates/ua-tools/tests/approvals_tenant.rs` (`#2888`: fails on the
+removed); `crates/ua-tools/tests/it/approvals_tenant.rs` (`#2888`: fails on the
 old predicate).
 
 *As built for M2b (the sweep).* No schema. M2b is delivered in two parts:
@@ -2403,13 +2403,13 @@ owner stays `Member`, holding none.
   or a label the configuration dropped is `authorizer_not_human`), and a
   routine's workflow fired in person runs as a human only while its owner
   is one.
-- The ratchet (`crates/ua-core/tests/authz_guard.rs`): `IS_HUMAN_OUTSIDE_ORG`
+- The ratchet (`crates/ua-core/tests/it/authz_guard.rs`): `IS_HUMAN_OUTSIDE_ORG`
   36 -> 0, no `is_human` row in `BASELINE`, and `ua-core`'s primitive files
   no longer allowlist an `is_human` definition. `ua-server`'s
   `actor_kind_check` fell from 4 to 3 (the compatibility API's approval rule
   now asks `human_kind`).
 
-Tests: `crates/ua-org/tests/humans.rs` (a credential label is a hub owner's
+Tests: `crates/ua-org/tests/it/humans.rs` (a credential label is a hub owner's
 only after the bootstrap, while its user is active and configured, under its
 bootstrap label whatever its membership is renamed to, and the new name is
 none; a person's name is answered for one
@@ -2478,7 +2478,7 @@ call; it is never carried on the caller and never hub authority.
   own organization (`self_approved: true` on the event). `default` keeps the
   verified-human rule.
   `a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`
-  in `crates/ua-org/tests/humans.rs` pins this behavior.
+  in `crates/ua-org/tests/it/humans.rs` pins this behavior.
 
 Role to authority, as built:
 
@@ -2536,13 +2536,13 @@ The ratchet: `PERSON_KIND_OUTSIDE_ORG` (formerly `MEMBER_KIND_OUTSIDE_ORG`)
 3 -> 0, held as an equality; `ua-tools`'s `actor_kind_check` fell from 34 to
 27.
 
-Tests: `crates/ua-org/tests/humans.rs` (every role signs in; a suspended
+Tests: `crates/ua-org/tests/it/humans.rs` (every role signs in; a suspended
 organization admits only owners and auditors; a role is re-read from the
 membership and is never hub authority, for every role; an auditor reads
 only; a same-named membership in another organization grants nothing; a
 renamed or removed membership refuses; a read failure refuses);
 `crates/ua-org/src/authz.rs` unit tests (the role order; only a person with a
-user principal is a person session); `crates/ua-tools/tests/role_gate.rs`
+user principal is a person session); `crates/ua-tools/tests/it/role_gate.rs`
 (the registry gate: auditor, suspended organization, a membership that no
 longer holds the session, an auditor filing no approval request even for a
 read); the reason test in `humans.rs`
@@ -2551,7 +2551,7 @@ an active admin of another organization satisfies `OrgAdmin` through `Auditor`
 in its own organization, is refused `role_required` for `OrgOwner`, and is
 refused `org_mismatch` cross-org; in the default organization the role decides
 and cross-org is `org_mismatch`); and
-`crates/ua-server/tests/login.rs` `an_auditor_session_writes_through_no_adapter`
+`crates/ua-server/tests/it/login.rs` `an_auditor_session_writes_through_no_adapter`
 (an auditor's cookie session is refused a write through the tool endpoint,
 the compat create, update and approval request, and the `/ui` form, and
 nothing is written).
@@ -2650,11 +2650,11 @@ stream re-check its caller at once.
 
 `read_only` is security metadata since M2c (an auditor, and an owner of a
 suspended organization, run only `read_only` tools), so
-`crates/ua-tools/tests/read_only_audit.rs` pins the set of `read_only` tools
+`crates/ua-tools/tests/it/read_only_audit.rs` pins the set of `read_only` tools
 and refuses one named for a write or routing actions, apart from listed
 exceptions with their reasons. It checks declarations, not handlers.
 
-Tests: `crates/ua-tools/tests/memberships.rs`, through the registry on a real
+Tests: `crates/ua-tools/tests/it/memberships.rs`, through the registry on a real
 store (a hub owner's changes and their recorded exemption; an `org_admin`
 alone, and the two-person refusals naming their authority; agents, auditors,
 members and another organization's admin refused; the last active owner,
@@ -2686,7 +2686,7 @@ an unmapped workspace is refused (§7). Tests: `slack.rs`,
 scope, hub owner; `'default'` cannot be suspended (open question 12); the
 owner and auditor read-only exception in `require_caller_org`; scheduled jobs
 skip a suspended organization; ledger events with ids. Tests:
-`crates/ua-tools/tests/org_suspension.rs`, §10 row 10. Rollback: revert.
+`crates/ua-tools/tests/it/org_suspension.rs`, §10 row 10. Rollback: revert.
 
 *As built for M7 (organization suspension).* No schema. `org_suspend` and
 `org_reactivate` (family `org`; `ua_org::members::suspend_org` and
@@ -2757,7 +2757,7 @@ repeating a change writes nothing and answers `changed: false`.
   (`ua-memory/src/maintenance.rs`). Those tests set `orgs.status` directly;
   M7's tests drive it through the tools.
 
-Tests: `crates/ua-tools/tests/org_suspension.rs` (a suspended organization's
+Tests: `crates/ua-tools/tests/it/org_suspension.rs` (a suspended organization's
 agent, admin and member refused for reads and writes, owner and auditor
 reads only, the default organization's same-named agent working on, both
 changes repeated without effect, one event each on B's ledger; nobody but a
@@ -2881,7 +2881,7 @@ refusal).
   `org_owner`, `org_admin`, `team_lead`, `member`; `auditor` refused; empty
   and duplicate lists refused; canonical order strongest first). Approval
   events are **not** moved here (`#3106`). Tests
-  (`crates/ua-tools/tests/org_3102.rs`): `org-b`'s owner resolves `org-b`'s
+  (`crates/ua-tools/tests/it/org_3102.rs`): `org-b`'s owner resolves `org-b`'s
   pending approval and consumes the pass; `default`'s human cannot (answers
   as missing); `org_admin`, `team_lead` and `member` are refused
   `role_required` by default; only an owner changes the setting and bad
@@ -2890,10 +2890,10 @@ refusal).
   `self_approval`, requester withdrawal and owner deny work.
 
 **Acceptance for `#3102`.** A + B with the tests above
-(`crates/ua-tools/tests/org_3102.rs` and the `ua-org` unit test), the schema
+(`crates/ua-tools/tests/it/org_3102.rs` and the `ua-org` unit test), the schema
 part `organization.v2.org_approval_roles`, the `#410` blocker assertions kept
 as they are (the `deliverable_create` blocker stays `org_mismatch` until
-`#3107`), `crates/ua-tools/tests/memberships.rs`, `approvals_tenant.rs`,
+`#3107`), `crates/ua-tools/tests/it/memberships.rs`, `approvals_tenant.rs`,
 `approvals` audit/contract tests and `org.rs` kept green, and docs
 (`docs/identity-migration.md`, `docs/organization.md`,
 `docs/operator-approvals.md`) updated to the lifted rule.
@@ -2915,7 +2915,7 @@ I1 ─ I2 ─ I3                         (now; no schema)
 A and B are organizations on a test home or a rehearsal store; never a serving
 store. "Built" means a test in the tree asserts it today; "partial" names what
 is missing; **not-built** rows do not pass and are not claimed to. The gate
-test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
+test file is `crates/ua-tools/tests/it/identity_two_org.rs` unless named.
 
 | §10 | Check | Today | Delivered by |
 |---|---|---|---|
@@ -3055,7 +3055,7 @@ serialization rule behind #171 stands.
    unknown `kind`: it resolves to `unknown` and never falls back to a label.
    I7e resolves a legacy label through `principal_names` at the event's own
    `at`, so a rename after the event never changes who the event is
-   attributed to, and `crates/ua-store/tests/principal_names.rs` tests exactly
+   attributed to, and `crates/ua-store/tests/it/principal_names.rs` tests exactly
    that.
 6. **Reason code.** The code says `organization_suspended`, beside
    `unknown_organization`; the contract says `org_suspended`. *Recommended:*

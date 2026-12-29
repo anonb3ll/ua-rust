@@ -76,27 +76,27 @@ ssrf="http://100.""64.0.1/"
 # an allowlisted path is still reported. This is the bug: the role rule used to
 # grant the whole line immunity, so the address shipped in a public export.
 case_run role-line-does-not-hide-address 1 \
-  crates/ua-tools/tests/policy.rs \
+  crates/ua-tools/tests/it/policy.rs \
   "// the $role note lives at $host"
 
 # The plain case, unchanged: an address with no allowlist coverage is reported.
 case_run bare-address 1 \
-  crates/ua-tools/tests/policy.rs \
+  crates/ua-tools/tests/it/policy.rs \
   "// unrelated host $host"
 
 # The intended exception still passes.
 case_run allowed-role-vocabulary 0 \
-  crates/ua-tools/tests/policy.rs \
+  crates/ua-tools/tests/it/policy.rs \
   "// compatible with the $role profile name"
 
 # An intended SSRF fixture address still passes.
 case_run allowed-private-fixture 0 \
-  crates/ua-tools/tests/web.rs \
+  crates/ua-tools/tests/it/web.rs \
   "let url = \"$ssrf\";"
 
 # The inverse direction: a private-shape entry must not silence role vocabulary.
 case_run private-entry-does-not-hide-role 1 \
-  crates/ua-tools/tests/web.rs \
+  crates/ua-tools/tests/it/web.rs \
   "let url = \"$ssrf\"; // the $role profile"
 
 # "<path> <class>" with no line regex: that class in that file, any line. It

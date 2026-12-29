@@ -26,7 +26,7 @@ Every design choice and PR slice below enforces five standing constraints:
 |---|---|---|
 | `Cargo.toml:65-67` | `rmcp = { version = "=3.11.0", default-features = false }` | Exact workspace pin shared by `ua-server` and `ua-tools`. |
 | `crates/ua-server/Cargo.toml:24,67` | `mcp-server = ["dep:rmcp", "dep:async-trait", "ua-tools/mcp-server"]`; `rmcp` features: `default-features = true`, `["server", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session"]` | Does **not** yet enable `request-state` or `elicitation`. |
-| `crates/ua-tools/Cargo.toml:39,127-131,144` | `mcp-gateway = ["dep:rmcp"]`; client features: `["client", "transport-async-rw", "transport-streamable-http-client-reqwest"]` (`default-features = false`); dev-dep enables server transports | `ua-ingress` egress ratchet (`crates/ua-ingress/tests/ingress_guard.rs:605,623,894-903`) asserts `rmcp` HTTP client features never leak outside `ua-tools`. |
+| `crates/ua-tools/Cargo.toml:39,127-131,144` | `mcp-gateway = ["dep:rmcp"]`; client features: `["client", "transport-async-rw", "transport-streamable-http-client-reqwest"]` (`default-features = false`); dev-dep enables server transports | `ua-ingress` egress ratchet (`crates/ua-ingress/tests/it/ingress_guard.rs:605,623,894-903`) asserts `rmcp` HTTP client features never leak outside `ua-tools`. |
 | `crates/ua-server/Cargo.toml:14,39-45` | `otel = ["ua-tools/otel", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:async-trait", "dep:opentelemetry-proto", "dep:prost"]` (`opentelemetry* = 0.33`, `tracing-opentelemetry = 0.34`) | Off by default; wired from `crates/ua-cli/Cargo.toml:15` and `crates/ua-tools/Cargo.toml:11`. |
 | `crates/ua-cli/src/main.rs:298,331` | `CAPPED_TARGETS = ["rmcp", "tungstenite", "tokio_tungstenite"]` | Drops `rmcp` logs below `INFO` regardless of `UA_LOG` so raw MCP bodies never log. |
 
@@ -36,7 +36,7 @@ Every design choice and PR slice below enforces five standing constraints:
 |---|---|---|
 | `crates/ua-server/src/mcp.rs:163-295` | `UaMcp` implements `ServerHandler` manually (`list_tools`, `call_tool`, `list_resources`, `list_resource_templates`, `read_resource`, `list_prompts`, `get_prompt`). Routes every call through `UaMcp::invoke` -> `self.state.calls.spawn(...)` -> `Registry::call`. | Does **not** override `supported_protocol_versions()`, `discover()`, `get_task()`, `update_task()`, or `cancel_task()`. Because `rmcp 3.11.0` defaults `supported_protocol_versions()` to `ProtocolVersion::KNOWN_VERSIONS`, `UaMcp` silently advertises `2026-07-28` before hub-side controls are wired. |
 | `crates/ua-server/src/mcp.rs:708-773` | `guard_mcp_session` middleware enforces `CallerOwner` match on any `Mcp-Session-Id` header (`GET`/`POST`/`DELETE`), fails closed with `400` on conflicting duplicate headers, `404` on unknown/foreign IDs, sets `VerifiedMcpSessionAnchor` (`cred:<id>` or `mcp:<sha256(sid)>`), and scopes `McpSessionRegistry`. | Unaware of `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method`/`Mcp-Name`, or sessionless context handles. A `2026-07-28` request without `Mcp-Session-Id` gets `session_anchor = None` (unless `uas_` credential) and `session_key = None` (breaking `profile_activate`/`profile_reset` and reusable passes). Does not reject cross-mode header mixing (`2026-07-28` + `Mcp-Session-Id`). |
-| `crates/ua-server/src/mcp.rs:817-827` | `StreamableHttpServerConfig::default().with_allowed_hosts(hosts).with_legacy_session_mode(true).with_cancellation_token(ct)` + `LocalSessionManager` + `McpSessionRegistry` (`SessionStore`). | `rmcp 3.11.0`'s `is_legacy_request()` already routes `2026-07-28` requests statelessly (`crates/ua-server/tests/read_path.rs:205-235`, `crates/ua-server/tests/dispatch_run_credential.rs:155-185`), while `initialize` routes sessionfully. `stateless_protocol_metadata_required` is not configured. |
+| `crates/ua-server/src/mcp.rs:817-827` | `StreamableHttpServerConfig::default().with_allowed_hosts(hosts).with_legacy_session_mode(true).with_cancellation_token(ct)` + `LocalSessionManager` + `McpSessionRegistry` (`SessionStore`). | `rmcp 3.11.0`'s `is_legacy_request()` already routes `2026-07-28` requests statelessly (`crates/ua-server/tests/it/read_path.rs:205-235`, `crates/ua-server/tests/it/dispatch_run_credential.rs:155-185`), while `initialize` routes sessionfully. `stateless_protocol_metadata_required` is not configured. |
 | `crates/ua-server/src/mcp_sessions.rs:64-137,224-390` | `CallerOwner::from_identity` hashes `(org_id, verified, auth_class, ActorKind, label, grant)` under `ua-mcp-owner-v1` for non-OAuth callers (and adds `oauth_grant_digest` under `ua-mcp-owner-v2` for OAuth callers, failing closed if `oauth_grant_id` is missing) + optional immutable `(principal_kind, principal_id)` into constant-time-compared SHA-256 digests; persists non-secret `InitializeRequestParams` to mode-`0600` `$UA_HOME/mcp_sessions.json` (max 4096 sessions, 4 MiB file cap, 8 KiB per-session cap, LRU worker eviction). | Solid ownership primitive — reuse `CallerOwner` directly for sessionless handles and MCP task ownership rather than inventing a second identity digest. |
 | `crates/ua-server/src/auth.rs:692-697` | `session_key(headers)` reads `mcp-session-id`, else `x-ua-session` (truncated to 128 chars). Used by `caller_for` (`auth.rs:634-689`) -> `sessions::resolve_profile_for` (`crates/ua-tools/src/sessions.rs:206-255`). | `x-ua-session` is caller-chosen and unverified; `session_profiles` (`crates/ua-tools/src/sessions.rs:305-410`) refuses `profile_activate`/`profile_reset` when `session_key` is `None`. |
 | `crates/ua-server/src/mcp.rs:246-260` | `UaMcp::provenance` reads `ctx.peer.peer_info()` (`clientInfo`) + `X-UA-Harness`, falling back to `auth::provenance_from_headers`. | In `2026-07-28` stateless mode, `io.modelcontextprotocol/clientInfo` in `_meta` is optional; fallback to `X-UA-Client` / `User-Agent` already exists and should be test-verified in stateless mode. |
@@ -299,7 +299,7 @@ Only tools explicitly marked `ToolDef::task_eligible(true)` (default `false`) ma
 
 - [ ] **Exact pin**: Bump `Cargo.toml:67` from `rmcp = { version = "=3.11.0", default-features = false }` to `=3.12.x` (exact latest `3.12` patch).
 - [ ] **New features in `ua-server/Cargo.toml:67`**: Add `"request-state"` (for `RequestStateCodec` HMAC sealing in S3) and `"elicitation"` (for URL-mode `ElicitRequest` in S3). Verify zero new C-toolchain or HTTP-client dependencies are pulled in.
-- [ ] **Workspace egress ratchet**: Run `cargo test -p ua-ingress --test ingress_guard` to confirm `rmcp` feature unification still satisfies `crates/ua-ingress/tests/ingress_guard.rs:605-623,894-903`.
+- [ ] **Workspace egress ratchet**: Run `cargo test -p ua-ingress --test it ingress_guard::` to confirm `rmcp` feature unification still satisfies `crates/ua-ingress/tests/it/ingress_guard.rs:605-623,894-903`.
 - [ ] **Log-leak ratchet**: Run `CAPPED_TARGETS` unit tests in `ua-cli` (`crates/ua-cli/src/main.rs:1342-1485`) and verify `rmcp 3.12` did not introduce new tracing targets outside `rmcp::*`.
 - [ ] **`ServerHandler` trait signatures**: Check `discover`, `supported_protocol_versions`, `call_tool`, `get_task`, `update_task`, `cancel_task`, `StreamableHttpServerConfig::with_stateless_protocol_metadata_required`, and `RequestContext::meta` against `3.12.x` docs/source.
 - [ ] **No-default-features builds**: Verify `cargo check -p ua-server --no-default-features` and `cargo check -p ua-tools --no-default-features` (without `mcp-server`, `mcp-gateway`, or `otel`).
@@ -408,7 +408,7 @@ Each slice is independently buildable, testable, reviewable, and revertible.
   - `crates/ua-server/Cargo.toml` (pin `3.12.x`; check `chrono` feature interaction)
   - `crates/ua-server/src/mcp.rs` (`supported_protocol_versions`, `discover`, cross-mode header guard in `guard_mcp_session`)
   - `crates/ua-tools/src/connect_probe.rs`, `crates/ua-cli/src/connect.rs`, `crates/ua-cli/src/ops/usage.rs` (dual-mode probe & `discover`)
-  - `crates/ua-server/tests/mcp_dual_mode.rs` (new: `2025-06-18` + `2026-07-28` discovery, SEP-2243 headers, cross-mode refusal)
+  - `crates/ua-server/tests/it/mcp_dual_mode.rs` (new: `2025-06-18` + `2026-07-28` discovery, SEP-2243 headers, cross-mode refusal)
 - **Risk tier**: **High-risk / security-sensitive** (touches `/mcp` session/transport middleware boundary in `ua-server/src/mcp.rs` + dependency pin). Requires architecture review + epic scope approval.
 - **Rollback plan**: Set `mcp_protocol_2026_enabled = false` in `config.toml` (instant runtime rollback to `<= 2025-11-25` only, no deploy needed; new connections fall back to `<= 2025-11-25`, while already connected `2026-07-28` clients fail with `400 / -32022` until they reconnect) or revert S1 commit cleanly (no schema migration).
 
@@ -422,7 +422,7 @@ Each slice is independently buildable, testable, reviewable, and revertible.
   - `crates/ua-server/src/mcp.rs` (wire handle verify/mint in `guard_mcp_session` + `UaMcp::caller` / `session_anchor`)
   - `crates/ua-server/src/auth.rs` (ensure `X-UA-Session` never elevates to verified anchor)
   - `crates/ua-tools/src/sessions.rs` (handle-scoped `profile_activate` / `profile_reset` + `session_end` revocation hook)
-  - `crates/ua-server/tests/mcp_dual_mode.rs` (cross-org, cross-caller, tampered, expired, revoked handle tests + `hdl:` reusable pass revocation tests)
+  - `crates/ua-server/tests/it/mcp_dual_mode.rs` (cross-org, cross-caller, tampered, expired, revoked handle tests + `hdl:` reusable pass revocation tests)
 - **Risk tier**: **High-risk (authority/session boundary)**. Requires architecture/security review and explicit maintainer approval (modifies `session_anchor_is_live` in `ua-store/src/approvals.rs` and session authentication boundary).
 - **Rollback plan**: Set `mcp_stateless_handles_enabled = false` (stops minting/accepting handles immediately; `2026-07-28` callers remain stateless with default profiles and one-shot approvals; `2025-06-18` unaffected). Additive SQLite table requires no down-migration.
 
@@ -432,7 +432,7 @@ Each slice is independently buildable, testable, reviewable, and revertible.
 - **Exact files**:
   - `crates/ua-server/Cargo.toml` (add `request-state`, `elicitation` features on `rmcp`)
   - `crates/ua-server/src/mcp.rs` (MRTR capability check, `RequestStateCodec` seal/open with `AD = org|owner|tool|payload_sha256`, retry verification, round cap, fallback to legacy `structured_error`)
-  - `crates/ua-server/tests/approval_provenance.rs` + `crates/ua-server/tests/mcp_dual_mode.rs` (MRTR happy path, unapproved `inputResponses: accept` refusal, mutated-args refusal, cross-caller replay refusal, post-consumption replay refusal, fallback without `elicitation.url` or `public_url`)
+  - `crates/ua-server/tests/it/approval_provenance.rs` + `crates/ua-server/tests/it/mcp_dual_mode.rs` (MRTR happy path, unapproved `inputResponses: accept` refusal, mutated-args refusal, cross-caller replay refusal, post-consumption replay refusal, fallback without `elicitation.url` or `public_url`)
 - **Risk tier**: **High-risk (approval boundary)**. Requires security/architecture review and explicit maintainer approval (touches approval transport boundary, even though `approvals::gate` and `approval_resolve` logic are untouched).
 - **Rollback plan**: Set `mcp_mrtr_approvals_enabled = false` (immediately reverts all `2026-07-28` approval responses to standard `structured_error` `approval_required` JSON). Zero schema changes.
 
@@ -444,7 +444,7 @@ Each slice is independently buildable, testable, reviewable, and revertible.
   - `crates/ua-store/src/mcp_tasks.rs` (new: `mcp_tasks.v1` + `organization.v1.tools.mcp_tasks` schema, startup sweep of interrupted in-process tasks, TTL pruning)
   - `crates/ua-server/src/mcp_tasks.rs` (new: `McpTaskBridge`, state mapper, concurrency caps, cooperative cancellation)
   - `crates/ua-server/src/mcp.rs` (advertise `io.modelcontextprotocol/tasks` in `discover` when enabled; wire `get_task`, `update_task`, `cancel_task`, and task materialization in `call_tool`)
-  - `crates/ua-server/tests/mcp_tasks.rs` (new: lifecycle, `input_required` task approval gate, cancel, TTL expiry, active-task cap, cross-org isolation)
+  - `crates/ua-server/tests/it/mcp_tasks.rs` (new: lifecycle, `input_required` task approval gate, cancel, TTL expiry, active-task cap, cross-org isolation)
 - **Risk tier**: **Elevated** (touches `ServerHandler` and task cancellation; security review recommended for multi-org isolation and `tasks/update` non-bypass verification).
 - **Rollback plan**: Set `mcp_tasks_extension_enabled = false` (`discover` stops advertising the extension and `tasks/*` return `MethodNotFound`). Additive SQLite table requires no down-migration.
 
@@ -454,7 +454,7 @@ Each slice is independently buildable, testable, reviewable, and revertible.
 - **Exact files**:
   - `crates/ua-server/src/telemetry.rs` (`OTEL_MCP_SEMCONV_VERSION`, `OTEL_SEMCONV_SCHEMA_URL`, `attach_mcp_parent` reading `_meta` + HTTP fallback)
   - `crates/ua-server/src/mcp.rs` (instrument `discover`, `list_*`, `call_tool`, `read_resource`, `get_prompt`, `tasks/*` with pinned MCP span attributes & redacted URI template / session digest)
-  - `crates/ua-server/tests/mcp_depth.rs` + `crates/ua-server/tests/oauth.rs` (SEP-414 `_meta.traceparent` test, anonymous rejection test, redaction assertion test, CIMD + `2026-07-28` end-to-end test)
+  - `crates/ua-server/tests/mcp_depth.rs` + `crates/ua-server/tests/it/oauth.rs` (SEP-414 `_meta.traceparent` test, anonymous rejection test, redaction assertion test, CIMD + `2026-07-28` end-to-end test)
   - `docs/mcp.md`, `docs/telemetry.md`, `docs/auth.md`, `docs/mcp-2026-07-28-design.md`
 - **Risk tier**: **Standard** (observability & docs, provided `auth.rs` / `approvals.rs` are untouched; standard independent PR review).
 - **Rollback plan**: Purely additive behind `--features otel` and `[telemetry].enabled`; reverting S5 removes MCP span attributes without affecting protocol or auth behavior.
