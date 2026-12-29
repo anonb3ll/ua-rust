@@ -1067,7 +1067,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                         "database",
                         db_status,
                         format!(
-                            "bytes={}, wal_bytes={}, journal_mode={jm}, quick_check={qc}, fk_violations={fk}, schema_parts={}",
+                            "bytes={}, wal_bytes={} (peak is only known to the running hub), journal_mode={jm}, quick_check={qc}, fk_violations={fk}, schema_parts={}",
                             h.bytes.unwrap_or(0),
                             wal,
                             h.schema_parts.unwrap_or(0)

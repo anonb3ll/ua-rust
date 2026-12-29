@@ -252,7 +252,7 @@ impl Drop for DirGuard {
     }
 }
 
-fn wal_sidecar_path(db_path: &Path) -> PathBuf {
+pub(crate) fn wal_sidecar_path(db_path: &Path) -> PathBuf {
     append_suffix(db_path, "-wal")
 }
 
