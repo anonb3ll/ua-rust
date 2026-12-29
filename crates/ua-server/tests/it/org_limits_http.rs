@@ -384,6 +384,43 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
     assert_eq!(h.hub.org_limits_usage(&builder()).unwrap(), before);
 }
 
+/// What `examples/bench_mixed.rs` counts as throttled is what this server
+/// answers, on each path the benchmark drives.
+#[tokio::test]
+async fn the_mixed_benchmark_counts_a_real_refusal_as_capacity() {
+    use crate::bench_mixed::bench_mixed::{Outcome, classify_http_response, registry_outcome};
+    let capacity = Outcome::Capacity(ORGANIZATION_LIMITED.into());
+    let h = setup(&limits(1, 1));
+    let refused = async |resource: &str| {
+        for resp in [
+            h.post("/api/tools/task_list", json!({})).await,
+            h.post("/api/tools/task_add", json!({ "title": "x" })).await,
+            h.get("/api/board").await,
+            h.get("/api/events/stream").await,
+        ] {
+            let status = resp.status();
+            assert!(resp.headers().contains_key(header::RETRY_AFTER));
+            let body = json_body(resp).await;
+            assert_eq!(body["resource"], resource);
+            assert_eq!(classify_http_response(status, body.to_string().as_bytes()), capacity);
+        }
+        let direct = h.state.registry.call(&h.hub, &builder(), "task_list", json!({})).await;
+        assert_eq!(registry_outcome(&direct), capacity);
+        assert_eq!(direct.unwrap_err().details().unwrap()["resource"], resource);
+    };
+    refused("requests").await;
+    h.advance(9);
+    let _slot = h.take(Work::Write).await.unwrap();
+    refused("in_flight").await;
+
+    // Limits that cannot be enforced are a failure of the run, not a throttle.
+    let broken = setup("enabled: true\n");
+    let resp = broken.get("/api/board").await;
+    let status = resp.status();
+    let outcome = classify_http_response(status, text_body(resp).await.as_bytes());
+    assert!(matches!(outcome, Outcome::Error(_)), "{outcome:?}");
+}
+
 #[tokio::test]
 async fn limits_that_cannot_be_enforced_are_a_503() {
     let h = setup("enabled: true\n");
