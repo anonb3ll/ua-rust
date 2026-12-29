@@ -612,17 +612,24 @@ pub(crate) fn consume(
         "payload_sha256": binding_sha256(&row_binding(auth)),
     });
     let spent_snap = if let Some(sha) = recorded_sha {
-        let mode_str = recorded_mode.as_deref().unwrap_or(live_policy.mode.as_str());
-        crate::policy_binding::put_stored_event_fields(&mut ev, Some(&sha), recorded_rev, Some(mode_str));
+        let (eff_rev, eff_mode) = if live_policy.digest.eq_ignore_ascii_case(&sha)
+            && live_policy.mode == crate::policy_binding::PolicyBindingMode::ConfigRevision
+        {
+            (live_policy.revision.or(recorded_rev), live_policy.mode)
+        } else {
+            (
+                recorded_rev,
+                recorded_mode
+                    .as_deref()
+                    .and_then(crate::policy_binding::PolicyBindingMode::parse)
+                    .unwrap_or(live_policy.mode),
+            )
+        };
+        crate::policy_binding::put_stored_event_fields(&mut ev, Some(&sha), eff_rev, Some(eff_mode.as_str()));
         Some(crate::policy_binding::PolicySnapshot {
             digest: sha,
-            revision: recorded_rev,
-            mode: match mode_str {
-                "config_revision" => crate::policy_binding::PolicyBindingMode::ConfigRevision,
-                "unregistered_drift" => crate::policy_binding::PolicyBindingMode::UnregisteredDrift,
-                "unregistered_builtin" => crate::policy_binding::PolicyBindingMode::UnregisteredBuiltin,
-                _ => crate::policy_binding::PolicyBindingMode::LegacyLabelOnly,
-            },
+            revision: eff_rev,
+            mode: eff_mode,
             latest_captured_revision: live_policy.latest_captured_revision,
         })
     } else {

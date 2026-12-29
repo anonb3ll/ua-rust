@@ -956,6 +956,125 @@ pub fn classify_human_resolver(
     Ok(HumanResolverClass::UnverifiedLabel)
 }
 
+// ---------------------------------------------------------------------------
+// Policy binding repository helpers (`#3416`, `#3397` S1)
+// ---------------------------------------------------------------------------
+
+/// Latest captured `(revision, document_sha256)` row in `config_revisions` for
+/// `kind = 'policy'`, if any.
+pub fn latest_captured_policy(conn: &Connection) -> UaResult<Option<(i64, String)>> {
+    if !table_exists(conn, "config_revisions")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT revision, document_sha256 FROM config_revisions WHERE kind = 'policy' \
+             ORDER BY revision DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Stamp request-time evaluated policy identity onto a newly parked approval row.
+pub fn stamp_approval_policy_request(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    digest: &str,
+    revision: Option<i64>,
+    mode: &str,
+    rule: Option<&str>,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET policy_digest = ?3, policy_revision = ?4, policy_binding_mode = ?5, \
+         policy_rule = ?6 WHERE org_id = ?1 AND id = ?2",
+        params![org, approval_id, digest, revision, mode, rule],
+    )?;
+    Ok(())
+}
+
+/// Stamp consume-time evaluated policy identity onto an approval row without
+/// overwriting its request-time `policy_digest`.
+pub fn stamp_approval_policy_consumed(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    digest: &str,
+    revision: Option<i64>,
+    mode: &str,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET consumed_policy_digest = ?3, consumed_policy_revision = ?4, \
+         consumed_policy_binding_mode = ?5 WHERE org_id = ?1 AND id = ?2",
+        params![org, approval_id, digest, revision, mode],
+    )?;
+    Ok(())
+}
+
+/// Read the request-time `(policy_digest, policy_revision, policy_binding_mode)`
+/// recorded on an approval row.
+pub fn approval_policy_fields(
+    conn: &Connection,
+    org: &str,
+    approval_id: i64,
+) -> UaResult<(Option<String>, Option<i64>, Option<String>)> {
+    Ok(conn
+        .query_row(
+            "SELECT policy_digest, policy_revision, policy_binding_mode FROM approvals \
+             WHERE org_id = ?1 AND id = ?2",
+            params![org, approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None)))
+}
+
+/// Retire a one-shot approved pass whose bound `policy_digest` no longer
+/// matches the live policy so subsequent retries can park and consume a fresh
+/// approval under the live policy.
+pub fn expire_approval_for_policy_change(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    now: &str,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET status = 'expired', updated_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'approved'",
+        params![org, approval_id, now],
+    )?;
+    Ok(())
+}
+
+/// Retire any matching `pending` approval rows bound to a different
+/// `policy_digest` when parking a new request under `live_digest` so stale
+/// pending cards cannot remain open or be approved after a policy edit.
+#[allow(clippy::too_many_arguments)]
+pub fn expire_stale_pending_for_policy_change(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    tool: &str,
+    canon: &str,
+    requester: &str,
+    requester_kind: Option<&str>,
+    requester_id: Option<&str>,
+    live_digest: &str,
+    now: &str,
+) -> UaResult<usize> {
+    let n = tx.execute(
+        "UPDATE approvals SET status = 'expired', updated_at = ?8 \
+         WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+         AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
+         OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 \
+             AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) \
+             AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+         AND status = 'pending' AND policy_digest IS NOT NULL AND policy_digest != ?7",
+        params![tool, canon, requester, org, requester_id, requester_kind, live_digest, now],
+    )?;
+    Ok(n)
+}
+
 #[cfg(test)]
 mod provenance_resolver_tests {
     use super::*;

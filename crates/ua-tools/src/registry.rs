@@ -1419,10 +1419,10 @@ impl Registry {
             let session_anchor = reusable_allowed.then(approvals::current_verified_session_anchor).flatten();
             let (h, c, n, a, p_rule) =
                 (hub.clone(), caller.clone(), gate_tool.clone(), gate_args, policy_rule.clone());
-            let outcome = match hub
+            let (outcome, policy_changed) = match hub
                 .db()
                 .write_async(move |tx| {
-                    approvals::gate_via_with_policy(
+                    approvals::gate_via_with_policy_detail(
                         tx,
                         h.cfg(),
                         &c,
@@ -1442,6 +1442,16 @@ impl Registry {
                     return Err(e);
                 }
             };
+            if let Some(pc) = policy_changed {
+                span.record("ua.approval.outcome", "policy_changed");
+                span.record("ua.approval.id", pc.approval_id);
+                release_reservation(&mut reservation).await;
+                crate::approvals::notify_pending(hub, caller.org_id.as_str(), &gate_tool, pc.approval_id)
+                    .await;
+                let err = pc.into_error();
+                record_decision_routed(hub, &caller, name, routed.as_deref(), &err, "").await;
+                return Err(err);
+            }
             match outcome {
                 GateOutcome::Pass { approval_id } => {
                     span.record("ua.approval.outcome", "pass");
@@ -1942,6 +1952,7 @@ impl Registry {
                 };
                 Ok::<_, policy::Refusal>((door, own, rule))
             };
+            let capture_exempt = crate::policy_binding::is_policy_capture_exempt(name, &args);
             let verdict = if reserve {
                 // Construct `ReservationGuard` inside the blocking closure
                 // immediately after `db.write` commits so that if the
@@ -1959,8 +1970,9 @@ impl Registry {
                         let snap =
                             crate::policy_binding::resolve_for_loaded(tx, &cfg_owned, Some(&policy_doc_sha))?;
                         crate::policy_binding::observe_in_tx(tx, &snap)?;
-                        if let Err(err) =
-                            crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
+                        if !capture_exempt
+                            && let Err(err) =
+                                crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
                         {
                             return Ok(Err(policy::Refusal { error: err, rule: String::new() }));
                         }
@@ -1991,8 +2003,9 @@ impl Registry {
                     .read_async(move |c2| {
                         let snap =
                             crate::policy_binding::resolve_for_loaded(c2, &cfg_owned, Some(&policy_doc_sha))?;
-                        if let Err(err) =
-                            crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
+                        if !capture_exempt
+                            && let Err(err) =
+                                crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
                         {
                             return Ok(Err(policy::Refusal { error: err, rule: String::new() }));
                         }
@@ -2035,7 +2048,9 @@ impl Registry {
                 mode: crate::policy_binding::PolicyBindingMode::UnregisteredBuiltin,
                 latest_captured_revision: None,
             };
-            if let Err(err) = crate::policy_binding::require_captured_if_configured(hub.cfg(), &builtin_snap)
+            if !crate::policy_binding::is_policy_capture_exempt(name, &args)
+                && let Err(err) =
+                    crate::policy_binding::require_captured_if_configured(hub.cfg(), &builtin_snap)
             {
                 record_decision_routed(hub, &caller, name, routed, &err, "").await;
                 return Err(err);

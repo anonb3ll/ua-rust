@@ -426,25 +426,31 @@ async fn one_time_approval(
         .write_async(move |tx| {
             continuity::require_review_at_head(tx, &caller.org_id, task_id, &head)?;
             let cfg = hub.cfg();
-            match approvals::gate(tx, cfg, &caller, MERGE_TOOL, &payload)? {
+            let (outcome, policy_changed) = approvals::gate_via_with_policy_detail(
+                tx,
+                cfg,
+                &caller,
+                MERGE_TOOL,
+                &payload,
+                None,
+                false,
+                None,
+                None,
+            )?;
+            if let Some(pc) = policy_changed {
+                return Ok(Err(pc.into_error()));
+            }
+            match outcome {
                 GateOutcome::Pass { approval_id } => {
                     let (dig, rev, mode) =
                         crate::policy_binding::approval_policy_fields(tx, &caller.org_id, approval_id)?;
                     let snap = dig.map(|digest| crate::policy_binding::PolicySnapshot {
                         digest,
                         revision: rev,
-                        mode: match mode.as_deref() {
-                            Some("config_revision") => {
-                                crate::policy_binding::PolicyBindingMode::ConfigRevision
-                            }
-                            Some("unregistered_drift") => {
-                                crate::policy_binding::PolicyBindingMode::UnregisteredDrift
-                            }
-                            Some("unregistered_builtin") => {
-                                crate::policy_binding::PolicyBindingMode::UnregisteredBuiltin
-                            }
-                            _ => crate::policy_binding::PolicyBindingMode::LegacyLabelOnly,
-                        },
+                        mode: mode
+                            .as_deref()
+                            .and_then(crate::policy_binding::PolicyBindingMode::parse)
+                            .unwrap_or(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly),
                         latest_captured_revision: rev,
                     });
                     Ok(Ok((approval_id, snap)))

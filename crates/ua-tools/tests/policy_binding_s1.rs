@@ -331,15 +331,9 @@ async fn approval_consume_refuses_policy_edit_between_request_and_consume_uncapt
     assert_eq!(rp["approved_policy_sha256"], v1_sha);
     assert_eq!(rp["presented_policy_sha256"], v2_sha);
 
-    // Capturing rev 2 still refuses the rev 1 approval.
+    // Capturing rev 2 keeps the retired rev 1 pass expired and reuses the freshly parked v2 card
+    // (no manual revoke required).
     reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
-        .await
-        .unwrap();
-    let refused2 = reg.call(&hub, &dev, "task_delete", json!({ "id": tid })).await.unwrap_err();
-    assert_eq!(refused2.reason_code(), Some("binding_changed"), "{refused2}");
-
-    // Revoke stale rev 1 pass, request + approve fresh pass under rev 2 -> succeeds!
-    reg.call(&hub, &op, "approval_resolve", json!({ "id": approval_id, "decision": "revoke" }))
         .await
         .unwrap();
     let err2 = reg.call(&hub, &dev, "task_delete", json!({ "id": tid })).await.unwrap_err();
@@ -347,6 +341,7 @@ async fn approval_consume_refuses_policy_edit_between_request_and_consume_uncapt
         ua_core::UaError::ApprovalRequired { approval_id, .. } => approval_id,
         other => panic!("expected fresh ApprovalRequired under rev 2, got {other:?}"),
     };
+    assert_ne!(approval_id_2, approval_id);
     reg.call(&hub, &op, "approval_resolve", json!({ "id": approval_id_2, "decision": "approve" }))
         .await
         .unwrap();
@@ -720,4 +715,520 @@ async fn v5_end_to_end_policy_trace_matrix_t1_t3b_t6_t7a_t8_t9() {
     )
     .unwrap();
     assert!(!leg_strict.ok && leg_strict.exit_code == 2);
+}
+
+/// Finding #1 + reusable-pass gap:
+/// - Policy edit after one-shot approval retires the stale pass, ledgers the refusal ONCE
+///   per (pass, live_digest), parks a fresh approval request under the live policy, and lets
+///   the agent proceed after approving the new card with NO manual revoke.
+/// - Policy edit while a request is still `pending` retires the stale pending card when a
+///   fresh pending card is parked under the live policy.
+/// - Policy edit after a reusable session pass retires the stale reusable pass, ledgers the
+///   refusal once, parks a new request under the live policy, and never blocks a valid live pass.
+#[tokio::test]
+async fn policy_change_retires_old_pass_parks_new_request_and_handles_reusable_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy_path = tmp.path().join("policy.yaml");
+    let v1_text = "rules:\n  - {name: gate_delete, type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n";
+    std::fs::write(&policy_path, v1_text).unwrap();
+
+    let mut cfg = Config::for_home(tmp.path().join("h-f1"));
+    cfg.workspace = Some(ws.clone());
+    cfg.enforce_auth = true;
+    cfg.human_identities = vec!["operator".into()];
+    cfg.policy_file = Some(policy_path.clone());
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.approval_reusable_passes_enabled = true;
+    cfg.approval_reusable_pass_max_hours = 8.0;
+    cfg.approval_reusable_pass_default_max_uses = 10;
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let op = operator_caller();
+    let dev = agent_caller("builder-1");
+
+    // 1. One-shot approval under v1 -> edit to v2 -> retry retires old pass, parks new pending card,
+    //    ledgers refusal once, and succeeds after approving new card WITHOUT manual revoke.
+    let tid = hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO tasks (org_id, title, status, priority, project, created_at, updated_at) \
+                 VALUES ('default', 'f1-task', 'open', 'med', 'default', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+    let err1 = reg.call(&hub, &dev, "task_delete", json!({ "id": tid })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: a1, .. } = err1 else {
+        panic!("expected pending approval, got {err1:?}");
+    };
+    reg.call(&hub, &op, "approval_resolve", json!({ "id": a1, "decision": "approve" })).await.unwrap();
+
+    // Edit policy.yaml to v2 (different document digest).
+    let v2_text = "rules:\n  - {name: gate_delete_v2, type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n";
+    std::fs::write(&policy_path, v2_text).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+
+    let err_chg = reg.call(&hub, &dev, "task_delete", json!({ "id": tid })).await.unwrap_err();
+    assert_eq!(err_chg.reason_code(), Some("binding_changed"), "expected binding_changed: {err_chg:?}");
+    assert!(err_chg.to_string().contains("policy_changed"), "{err_chg}");
+
+    // Old pass a1 must be retired (`expired`), and a fresh pending row a2 must already exist.
+    let (a1_status, a2_id): (String, i64) = hub
+        .db()
+        .read(|c| {
+            let s: String = c.query_row("SELECT status FROM approvals WHERE id = ?1", [a1], |r| r.get(0))?;
+            let new_id: i64 = c.query_row(
+                "SELECT id FROM approvals WHERE tool = 'task_delete' AND status = 'pending' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((s, new_id))
+        })
+        .unwrap();
+    assert_eq!(a1_status, "expired", "stale pass must be retired so agent is never stuck");
+    assert_ne!(a2_id, a1);
+    assert!(
+        err_chg.to_string().contains(&a2_id.to_string()),
+        "error must name new approval id {a2_id}: {err_chg}"
+    );
+
+    // Second retry before approving a2 reuses a2 and does NOT duplicate the binding_changed refusal event.
+    let err_retry = reg.call(&hub, &dev, "task_delete", json!({ "id": tid })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: a2_again, .. } = err_retry else {
+        panic!("expected pending reuse of a2, got {err_retry:?}");
+    };
+    assert_eq!(a2_again, a2_id);
+    let refusal_count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.approval.refused' \
+                 AND payload LIKE '%\"policy_changed\"%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(refusal_count, 1, "policy_changed refusal must be ledgered once per pass+digest");
+
+    // Approve a2 with NO manual revoke of a1 -> retry succeeds!
+    reg.call(&hub, &op, "approval_resolve", json!({ "id": a2_id, "decision": "approve" })).await.unwrap();
+    reg.call(&hub, &dev, "task_delete", json!({ "id": tid })).await.unwrap();
+
+    // 2. Stale pending card under v2 -> edit policy to v3 -> retry retires stale pending card and parks v3 card.
+    let tid2 = hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO tasks (org_id, title, status, priority, project, created_at, updated_at) \
+                 VALUES ('default', 'f1-pending', 'open', 'med', 'default', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+    let err_p1 = reg.call(&hub, &dev, "task_delete", json!({ "id": tid2 })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: p1, .. } = err_p1 else {
+        panic!("expected pending p1: {err_p1:?}");
+    };
+    let v3_text = "rules:\n  - {name: gate_delete_v3, type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n";
+    std::fs::write(&policy_path, v3_text).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    let err_p2 = reg.call(&hub, &dev, "task_delete", json!({ "id": tid2 })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: p2, .. } = err_p2 else {
+        panic!("expected pending p2: {err_p2:?}");
+    };
+    assert_ne!(p2, p1);
+    let p1_status: String = hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT status FROM approvals WHERE id = ?1", [p1], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(p1_status, "expired", "stale pending card under old digest must be retired");
+
+    // 3. Reusable session pass with changed policy: retired on mismatch, parks new request, recovers cleanly.
+    let now = ua_core::time::now();
+    let agent_id = "agent-f1-reusable";
+    let anchor = "cred:cred-f1-1";
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE orgs SET approval_reusable_pass_tools = '[\"task_add\"]' WHERE id = 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('default', 'builder-r', ?1, ?2, ?2)",
+                rusqlite::params![agent_id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO session_credentials \
+                 (org_id, credential_id, token_sha256, agent_label, node, item_id, attempt, \
+                  tools_json, issued_by, issued_at, idle_expires_at, expires_at, kind) \
+                 VALUES ('default', 'cred-f1-1', 'hash-f1-1', 'builder-r', 'node-1', 'item-1', 1, \
+                         '[\"task_add\"]', 'operator', ?1, '2099-01-01T00:00:00+00:00', \
+                         '2099-01-01T00:00:00+00:00', 'node')",
+                rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut rdev = agent_caller("builder-r");
+    rdev.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    rdev.principal_id = Some(agent_id.into());
+
+    let err_r1 = ua_tools::approvals::with_verified_session_anchor(
+        Some(anchor.to_string()),
+        reg.call(&hub, &rdev, "task_add", json!({ "title": "reusable-1" })),
+    )
+    .await
+    .unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: ra1, .. } = err_r1 else {
+        panic!("expected pending ra1: {err_r1:?}");
+    };
+    reg.call(
+        &hub,
+        &op,
+        "approval_resolve",
+        json!({ "id": ra1, "decision": "approve", "pass_scope": "session" }),
+    )
+    .await
+    .unwrap();
+    // Works under v3.
+    ua_tools::approvals::with_verified_session_anchor(
+        Some(anchor.to_string()),
+        reg.call(&hub, &rdev, "task_add", json!({ "title": "reusable-1" })),
+    )
+    .await
+    .unwrap();
+
+    // Change policy to v4 -> reusable pass is retired, binding_changed returned naming new approval id,
+    // and approving the new session pass lets subsequent calls succeed.
+    let v4_text = "rules:\n  - {name: gate_delete_v4, type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n";
+    std::fs::write(&policy_path, v4_text).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    let err_r_chg = ua_tools::approvals::with_verified_session_anchor(
+        Some(anchor.to_string()),
+        reg.call(&hub, &rdev, "task_add", json!({ "title": "reusable-2" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_r_chg.reason_code(), Some("binding_changed"), "{err_r_chg:?}");
+    let ra2: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM approvals WHERE tool = 'task_add' AND status = 'pending' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "approval_resolve",
+        json!({ "id": ra2, "decision": "approve", "pass_scope": "session" }),
+    )
+    .await
+    .unwrap();
+    ua_tools::approvals::with_verified_session_anchor(
+        Some(anchor.to_string()),
+        reg.call(&hub, &rdev, "task_add", json!({ "title": "reusable-2" })),
+    )
+    .await
+    .unwrap();
+}
+
+/// Finding #2: `require_captured_policy = true` must exempt `config_revision_manage(action="capture")`
+/// so an operator can recover from drift (drift -> refused -> capture -> works).
+#[tokio::test]
+async fn require_captured_policy_exempts_capture_and_recovers_from_drift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy_path = tmp.path().join("policy.yaml");
+    std::fs::write(&policy_path, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
+
+    let hub = make_hub(&tmp.path().join("h-f2"), &ws, Some(policy_path.clone()), true);
+    let reg = builtin_registry();
+    let op = operator_caller();
+    let dev = agent_caller("builder-1");
+
+    // 1. Uncaptured drift refuses ordinary tool calls.
+    let err = reg.call(&hub, &dev, "task_add", json!({ "title": "blocked-by-drift" })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("uncaptured_policy_drift"), "{err:?}");
+
+    // 2. Capture action is exempted from the drift block so operator can capture rev 1.
+    reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+
+    // 3. After capture, normal tool calls succeed.
+    reg.call(&hub, &dev, "task_add", json!({ "title": "works-after-capture" })).await.unwrap();
+
+    // 4. Subsequent edit re-triggers drift -> capture recovers again.
+    std::fs::write(&policy_path, "rules:\n  - {name: allow_v2, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    let err2 = reg.call(&hub, &dev, "task_add", json!({ "title": "blocked-again" })).await.unwrap_err();
+    assert_eq!(err2.reason_code(), Some("uncaptured_policy_drift"), "{err2:?}");
+    reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(&hub, &dev, "task_add", json!({ "title": "works-after-capture-2" })).await.unwrap();
+}
+
+/// Finding #3 (3a, 3b) + one-time approval E2E v5 trace (hub & org).
+#[tokio::test]
+async fn v5_end_to_end_one_time_approval_and_same_digest_revisions_3a_3b() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    init_repo(&ws);
+    let policy_path = tmp.path().join("policy.yaml");
+    let v1_text = "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n";
+    std::fs::write(&policy_path, v1_text).unwrap();
+    let v1_sha = ua_tools::policy_binding::policy_text_sha256(v1_text).unwrap();
+
+    let reg = builtin_registry();
+    let op = operator_caller();
+    let dev = agent_caller("builder-1");
+    let rev = agent_caller("reviewer-1");
+    let sk = SigningKey::from_bytes(&[0x44; 32]);
+    let key_id = "k-s1-3ab";
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor {
+        key_id: key_id.into(),
+        public_key: hex::encode(sk.verifying_key().to_bytes()),
+    });
+
+    let make_branch = |branch: &str, file: &str| {
+        git(&ws, &["checkout", "-b", branch]);
+        std::fs::write(ws.join(file), format!("{branch}\n")).unwrap();
+        git(&ws, &["add", file]);
+        git(&ws, &["commit", "-m", &format!("feat: {branch}")]);
+        let head = git(&ws, &["rev-parse", "HEAD"]);
+        git(&ws, &["checkout", "main"]);
+        head
+    };
+
+    // --- 1. Clean one-time approval (`approval_id`) under captured rev 1 -> hub proven-match + org hub-assertion ---
+    let hub1 = make_hub(&tmp.path().join("h-appr"), &ws, Some(policy_path.clone()), false);
+    reg.call(&hub1, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub1,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+    let _h1 = make_branch("feat/appr-1", "a1.txt");
+    let t1 =
+        reg.call(&hub1, &dev, "task_add", json!({ "title": "appr-1", "project": "default" })).await.unwrap()
+            ["id"]
+            .as_i64()
+            .unwrap();
+    reg.call(&hub1, &dev, "task_claim", json!({ "id": t1, "branch": "feat/appr-1" })).await.unwrap();
+    reg.call(&hub1, &dev, "task_update", json!({ "id": t1, "status": "done" })).await.unwrap();
+    let err = reg.call(&hub1, &rev, "git_merge_task", json!({ "task_id": t1 })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: aid1, .. } = err else {
+        panic!("expected pending merge approval: {err:?}");
+    };
+    reg.call(&hub1, &op, "approval_resolve", json!({ "id": aid1, "decision": "approve" })).await.unwrap();
+    reg.call(&hub1, &rev, "git_merge_task", json!({ "task_id": t1 })).await.unwrap();
+
+    let cp1 = write_signed_hub_checkpoint(&hub1, &sk, key_id, "cp-appr-1");
+    let hub1_dir = tempfile::tempdir().unwrap();
+    hub1.db()
+        .read(|c| {
+            export_bundle(
+                c,
+                hub1_dir.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp1,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(hub1_dir.path(), &sk, key_id);
+    let hub1_strict = verify_bundle_dir_with_options(
+        hub1_dir.path(),
+        &trust,
+        MAX_BUNDLE_FILE_BYTES,
+        MAX_BUNDLE_TOTAL_BYTES,
+        true,
+    )
+    .unwrap();
+    assert!(hub1_strict.ok && hub1_strict.exit_code == 0, "approval hub v5 strict failed: {hub1_strict:?}");
+    assert_eq!(hub1_strict.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::ProvenMatch));
+
+    let org1_inline = hub1
+        .db()
+        .read(|c| {
+            export_org_bundle_in_memory(
+                c,
+                &OrgBundleExportOptions {
+                    org_id: ua_core::DEFAULT_ORG.into(),
+                    key_id: Some(key_id.into()),
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..OrgBundleExportOptions::default()
+                },
+            )
+        })
+        .unwrap();
+    let org1_dir = tempfile::tempdir().unwrap();
+    materialize_inline(org1_dir.path(), &org1_inline.files);
+    sign_bundle_offline(org1_dir.path(), &sk, key_id);
+    let org1_v = verify_bundle_dir(org1_dir.path(), &trust).unwrap();
+    assert!(org1_v.ok);
+    assert_eq!(org1_v.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::HubAssertion));
+    assert_eq!(org1_v.policy_trace.as_ref().map(|p| p.reason.as_str()), Some("org_bundle_policy_withheld"));
+
+    // --- 2. Case 3(a) E2E: request/approve under uncaptured file, capture same file as rev 1, merge ---
+    let hub3a = make_hub(&tmp.path().join("h-3a"), &ws, Some(policy_path.clone()), false);
+    reg.call(
+        &hub3a,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+    let _h3a = make_branch("feat/3a", "a3a.txt");
+    let t3a = reg
+        .call(&hub3a, &dev, "task_add", json!({ "title": "t-3a", "project": "default" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub3a, &dev, "task_claim", json!({ "id": t3a, "branch": "feat/3a" })).await.unwrap();
+    reg.call(&hub3a, &dev, "task_update", json!({ "id": t3a, "status": "done" })).await.unwrap();
+    let err3a = reg.call(&hub3a, &rev, "git_merge_task", json!({ "task_id": t3a })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: aid3a, .. } = err3a else {
+        panic!("expected pending 3a: {err3a:?}");
+    };
+    reg.call(&hub3a, &op, "approval_resolve", json!({ "id": aid3a, "decision": "approve" })).await.unwrap();
+    // Now capture the exact same policy file as rev 1 before consuming!
+    reg.call(&hub3a, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(&hub3a, &rev, "git_merge_task", json!({ "task_id": t3a })).await.unwrap();
+    let cp3a = write_signed_hub_checkpoint(&hub3a, &sk, key_id, "cp-3a");
+    let dir3a = tempfile::tempdir().unwrap();
+    hub3a
+        .db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir3a.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp3a,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(dir3a.path(), &sk, key_id);
+    let v3a = verify_bundle_dir(dir3a.path(), &trust).unwrap();
+    assert!(v3a.ok && v3a.exit_code == 0, "Case 3(a) E2E must not mismatch: {v3a:?}");
+    assert_eq!(v3a.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::HubAssertion));
+
+    // --- 3. Case 3(b) E2E: record at rev 1, comment-only edit + capture rev 2 (same digest), merge ---
+    let hub3b = make_hub(&tmp.path().join("h-3b"), &ws, Some(policy_path.clone()), false);
+    reg.call(&hub3b, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub3b,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+    let h3b = make_branch("feat/3b", "a3b.txt");
+    let t3b = reg
+        .call(&hub3b, &dev, "task_add", json!({ "title": "t-3b", "project": "default" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub3b, &dev, "task_claim", json!({ "id": t3b, "branch": "feat/3b" })).await.unwrap();
+    let auth3b = reg
+        .call(
+            &hub3b,
+            &op,
+            "policy_authorization_record",
+            json!({ "repo": "acme/widget", "head_sha": h3b, "task_id": t3b, "policy_ref": "release-policy-1" }),
+        )
+        .await
+        .unwrap()["authorization"]["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub3b, &dev, "task_update", json!({ "id": t3b, "status": "done" })).await.unwrap();
+    // Comment-only edit + capture -> rev 2 with identical canonical document_sha256.
+    std::fs::write(&policy_path, format!("# comment-only edit\n{v1_text}")).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    reg.call(&hub3b, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(&hub3b, &rev, "git_merge_task", json!({ "task_id": t3b, "policy_authorization_id": auth3b }))
+        .await
+        .unwrap();
+    let cp3b = write_signed_hub_checkpoint(&hub3b, &sk, key_id, "cp-3b");
+    let dir3b = tempfile::tempdir().unwrap();
+    hub3b
+        .db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir3b.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp3b,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(dir3b.path(), &sk, key_id);
+    let v3b_strict = verify_bundle_dir_with_options(
+        dir3b.path(),
+        &trust,
+        MAX_BUNDLE_FILE_BYTES,
+        MAX_BUNDLE_TOTAL_BYTES,
+        true,
+    )
+    .unwrap();
+    assert!(v3b_strict.ok && v3b_strict.exit_code == 0, "Case 3(b) E2E must prove match: {v3b_strict:?}");
+    let pt3b = v3b_strict.policy_trace.expect("policy_trace");
+    assert_eq!(pt3b.result, TraceResult::ProvenMatch);
+    assert_eq!(pt3b.policy_document_sha256.as_deref(), Some(v1_sha.as_str()));
 }

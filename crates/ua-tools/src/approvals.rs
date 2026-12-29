@@ -607,8 +607,39 @@ pub fn gate_via_with_options(
     gate_via_with_policy(tx, cfg, caller, tool, args, via, reusable_pass_allowed, session_anchor, None)
 }
 
+/// Outcome when a previously approved pass was retired because the evaluated
+/// policy document changed (`#3416`, `#3397` R4) and a fresh pending approval
+/// was parked under the live policy so the caller can recover without a manual
+/// revoke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyChangedRefusal {
+    pub stale_approval_id: i64,
+    pub approval_id: i64,
+    pub approved_policy_sha256: String,
+    pub presented_policy_sha256: String,
+}
+
+impl PolicyChangedRefusal {
+    pub fn into_error(&self) -> UaError {
+        UaError::denied(
+            "binding_changed",
+            format!(
+                "approval {} was bound to policy digest {}, but the live policy digest is {} \
+                 (policy_changed); approval {} was requested for the current policy",
+                self.stale_approval_id,
+                self.approved_policy_sha256,
+                self.presented_policy_sha256,
+                self.approval_id,
+            ),
+        )
+    }
+}
+
+/// Like [`gate_via_with_options`], recording the matched policy rule name and
+/// returning any [`PolicyChangedRefusal`] after committing the retired pass and
+/// newly parked approval under the live policy.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gate_via_with_policy(
+pub(crate) fn gate_via_with_policy_detail(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
     caller: &Caller,
@@ -618,11 +649,13 @@ pub(crate) fn gate_via_with_policy(
     reusable_pass_allowed: bool,
     session_anchor: Option<&str>,
     policy_rule: Option<&str>,
-) -> UaResult<GateOutcome> {
+) -> UaResult<(GateOutcome, Option<PolicyChangedRefusal>)> {
     let org = caller.org_id.as_str();
     require_org(tx, org)?;
     let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
-    crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    if !crate::policy_binding::is_policy_capture_exempt(tool, args) {
+        crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    }
     crate::policy_binding::observe_in_tx(tx, &live_policy)?;
     let canon = canonical_payload(args);
     let sha = payload_sha256(tool, args);
@@ -648,7 +681,7 @@ pub(crate) fn gate_via_with_policy(
             .hashes(Some(sha.clone()), Some(sha))
             .via(via);
         refused(tx, org, &caller.label, &r, None)?;
-        return Ok(GateOutcome::Denied { approval_id, reason });
+        return Ok((GateOutcome::Denied { approval_id, reason }, None));
     }
 
     // Consume the oldest live pass whose policy binding matches the live policy.
@@ -667,7 +700,7 @@ pub(crate) fn gate_via_with_policy(
     // The newest pass found expired, or mismatched by policy digest, if no live
     // matching pass covers the call.
     let mut lapsed: Option<(i64, Option<String>)> = None;
-    let mut policy_mismatch: Option<(i64, String)> = None;
+    let mut policy_mismatch: Option<(i64, String, bool)> = None;
     for (id, resolved_at, req_policy_digest) in passes {
         if ua_store::approvals::has_reusable_pass_for_approval(tx, org, id)? {
             continue;
@@ -683,7 +716,8 @@ pub(crate) fn gate_via_with_policy(
         if let Some(ref req_digest) = req_policy_digest
             && !req_digest.eq_ignore_ascii_case(&live_policy.digest)
         {
-            policy_mismatch = Some((id, req_digest.clone()));
+            ua_store::approvals::expire_approval_for_policy_change(tx, org, id, &now)?;
+            policy_mismatch = Some((id, req_digest.clone(), false));
             continue;
         }
         tx.execute(
@@ -698,25 +732,7 @@ pub(crate) fn gate_via_with_policy(
         crate::policy_binding::put_event_fields(&mut event, &live_policy);
         ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
         ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
-        return Ok(GateOutcome::Pass { approval_id: id });
-    }
-    if let Some((id, req_digest)) = policy_mismatch {
-        let r = Refusal::new(tool, RefusalReason::BindingChanged)
-            .approval(id)
-            .task(task_id)
-            .hashes(Some(sha.clone()), Some(sha))
-            .policy_hashes(Some(req_digest.clone()), Some(live_policy.digest.clone()))
-            .detail("policy_changed")
-            .via(via);
-        refused(tx, org, &caller.label, &r, None)?;
-        return Err(UaError::denied(
-            "binding_changed",
-            format!(
-                "approval {id} was bound to policy digest {req_digest}, but the live policy digest is {} \
-                 (policy_changed); request a new approval",
-                live_policy.digest
-            ),
-        ));
+        return Ok((GateOutcome::Pass { approval_id: id }, None));
     }
     if let Some((id, resolved_at)) = lapsed {
         // The call parks a new request below; the expiry that refused it is
@@ -803,28 +819,29 @@ pub(crate) fn gate_via_with_policy(
                 if let Some(req_digest) = src_policy_digest
                     && !req_digest.eq_ignore_ascii_case(&live_policy.digest)
                 {
-                    let r = Refusal::new(tool, RefusalReason::BindingChanged)
-                        .approval(pass.source_approval_id)
-                        .task(task_id)
-                        .hashes(None, Some(sha.clone()))
-                        .policy_hashes(Some(req_digest.clone()), Some(live_policy.digest.clone()))
-                        .detail("policy_changed")
-                        .via(via);
-                    refused(tx, org, &caller.label, &r, None)?;
-                    return Err(UaError::denied(
-                        "binding_changed",
-                        format!(
-                            "reusable pass from approval {} was bound to policy digest {req_digest}, but the live \
-                             policy digest is {} (policy_changed); request a new approval",
-                            pass.source_approval_id, live_policy.digest
-                        ),
-                    ));
+                    ua_store::approvals::expire_pass(tx, org, pass.id, &now)?;
+                    policy_mismatch = Some((pass.source_approval_id, req_digest, true));
+                    continue;
                 }
                 ua_store::approvals::consume_pass(tx, &pass, &sha, via, &caller.label, &now)?;
-                return Ok(GateOutcome::Pass { approval_id: pass.source_approval_id });
+                return Ok((GateOutcome::Pass { approval_id: pass.source_approval_id }, None));
             }
         }
     }
+
+    // Retire any stale `pending` cards bound to a different policy digest before
+    // reusing or parking a request under the live policy.
+    ua_store::approvals::expire_stale_pending_for_policy_change(
+        tx,
+        org,
+        tool,
+        &canon,
+        &caller.label,
+        requester_kind,
+        requester_id.as_deref(),
+        &live_policy.digest,
+        &now,
+    )?;
 
     // Reuse an identical pending request bound to the same live policy (or legacy NULL),
     // or park a new one.
@@ -839,25 +856,72 @@ pub(crate) fn gate_via_with_policy(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(approval_id) = pending {
+    let approval_id = if let Some(approval_id) = pending {
         if reusable_pass_allowed && let Some(anchor) = session_anchor {
             ua_store::approvals::set_requested_session_anchor_if_empty(tx, org, approval_id, anchor)?;
         }
-        return Ok(GateOutcome::Pending { approval_id });
+        approval_id
+    } else {
+        park(
+            tx,
+            caller,
+            tool,
+            &canon,
+            &now,
+            via,
+            reusable_pass_allowed,
+            session_anchor,
+            Some(&live_policy),
+            policy_rule,
+        )?
+    };
+    if let Some((stale_id, req_digest, is_reusable)) = policy_mismatch {
+        let r = Refusal::new(tool, RefusalReason::BindingChanged)
+            .approval(stale_id)
+            .task(task_id)
+            .hashes(if is_reusable { None } else { Some(sha.clone()) }, Some(sha))
+            .policy_hashes(Some(req_digest.clone()), Some(live_policy.digest.clone()))
+            .detail("policy_changed")
+            .via(via);
+        let dedupe = format!("{REFUSED}:policy_changed:{stale_id}:{}", live_policy.digest);
+        refused(tx, org, &caller.label, &r, Some(dedupe))?;
+        return Ok((
+            GateOutcome::Pending { approval_id },
+            Some(PolicyChangedRefusal {
+                stale_approval_id: stale_id,
+                approval_id,
+                approved_policy_sha256: req_digest,
+                presented_policy_sha256: live_policy.digest,
+            }),
+        ));
     }
-    park(
+    Ok((GateOutcome::Pending { approval_id }, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_via_with_policy(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    tool: &str,
+    args: &Value,
+    via: Option<&str>,
+    reusable_pass_allowed: bool,
+    session_anchor: Option<&str>,
+    policy_rule: Option<&str>,
+) -> UaResult<GateOutcome> {
+    gate_via_with_policy_detail(
         tx,
+        cfg,
         caller,
         tool,
-        &canon,
-        &now,
+        args,
         via,
         reusable_pass_allowed,
         session_anchor,
-        Some(&live_policy),
         policy_rule,
     )
-    .map(|approval_id| GateOutcome::Pending { approval_id })
+    .map(|(outcome, _)| outcome)
 }
 
 /// [`payload_sha256`] of a payload already in canonical text form.
@@ -1042,7 +1106,7 @@ pub fn peek(
     if let Some((approval_id, reason)) = denied {
         return Ok(Some(RequestState::Denied { approval_id, reason }));
     }
-    let live_digest = crate::policy_binding::resolve_live_fresh(c, cfg).ok().map(|s| s.digest);
+    let live_digest = crate::policy_binding::resolve_live_fresh(c, cfg)?.digest;
     let mut stmt = c.prepare(
         "SELECT id, resolved_at, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
          AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
@@ -1059,8 +1123,8 @@ pub fn peek(
         if ua_store::approvals::has_reusable_pass_for_approval(c, org, approval_id)? {
             continue;
         }
-        if let (Some(rd), Some(ld)) = (req_digest.as_deref(), live_digest.as_deref())
-            && !rd.eq_ignore_ascii_case(ld)
+        if let Some(rd) = req_digest.as_deref()
+            && !rd.eq_ignore_ascii_case(&live_digest)
         {
             continue;
         }
@@ -1077,7 +1141,7 @@ pub fn peek(
             "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
              AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
-             AND status = 'pending' AND (policy_digest IS NULL OR ?7 IS NULL OR policy_digest = ?7) \
+             AND status = 'pending' AND (policy_digest IS NULL OR policy_digest = ?7) \
              ORDER BY id ASC LIMIT 1",
             params![tool, canon, requester, org, requester_id, requester_kind, live_digest],
             |r| r.get(0),
@@ -1124,14 +1188,28 @@ pub fn request_with_options(
     }
     let now = ua_core::time::now();
     let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
-    crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    if !crate::policy_binding::is_policy_capture_exempt(tool, args) {
+        crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    }
     crate::policy_binding::observe_in_tx(tx, &live_policy)?;
+    let canon = canonical_payload(args);
+    ua_store::approvals::expire_stale_pending_for_policy_change(
+        tx,
+        &caller.org_id,
+        tool,
+        &canon,
+        &caller.label,
+        kind,
+        id.as_deref(),
+        &live_policy.digest,
+        &now,
+    )?;
     let session_anchor = reusable_eligible.then(current_verified_session_anchor).flatten();
     let approval_id = park(
         tx,
         caller,
         tool,
-        &canonical_payload(args),
+        &canon,
         &now,
         None,
         reusable_eligible,

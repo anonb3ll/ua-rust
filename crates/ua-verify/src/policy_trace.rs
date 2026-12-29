@@ -4,12 +4,15 @@
 //! - `proven-match`: independently corroborated from hash-verified ledger rows,
 //!   signed bundle integrity, `policy/revisions.json` clear document recomputation,
 //!   and `PolicyTimeline` continuity (`independently_verified: true`).
-//! - `hub-assertion`: authenticated hub claim where clear policy bytes or direct
-//!   hub merge observation are unavailable (`org_bundle_policy_withheld`,
-//!   `unregistered_drift`, `unregistered_builtin`, `forge_merge_assertion`).
+//! - `hub-assertion`: authenticated hub claim where clear policy bytes, direct
+//!   hub merge observation, or corroborating pre-window/redacted rows are
+//!   unavailable (`org_bundle_policy_withheld`, `unregistered_drift`,
+//!   `unregistered_builtin`, `forge_merge_assertion`, `outside_bundle_window`,
+//!   `redacted_corroborating_event`).
 //! - `mismatch`: authenticated records disagree, digest fails to recompute,
-//!   required corroborating ledger event was dropped, or cross-org/head splice
-//!   detected (always refuses with exit `1`).
+//!   required corroborating ledger event was dropped inside a full-range
+//!   unredacted bundle, or cross-org/head splice detected (always refuses with
+//!   exit `1`).
 //! - `missing-legacy`: required recorded policy binding is absent (historical
 //!   `legacy_label_only` rows, `v1`–`v4` time-inferred bundles, or no released
 //!   artifact in the bundle).
@@ -105,6 +108,41 @@ fn i64_field(v: &Value, k: &str) -> Option<i64> {
     v.get(k).and_then(Value::as_i64)
 }
 
+fn cannot_prove_or_mismatch(
+    starts_at_genesis: bool,
+    has_redacted: bool,
+    mismatch_reason: &'static str,
+    policy_revision: Option<i64>,
+    policy_document_sha256: Option<String>,
+    policy_binding_mode: Option<String>,
+) -> PolicyTraceReport {
+    if !starts_at_genesis {
+        PolicyTraceReport::new(
+            TraceResult::HubAssertion,
+            "outside_bundle_window",
+            policy_revision,
+            policy_document_sha256,
+            policy_binding_mode,
+        )
+    } else if has_redacted {
+        PolicyTraceReport::new(
+            TraceResult::HubAssertion,
+            "redacted_corroborating_event",
+            policy_revision,
+            policy_document_sha256,
+            policy_binding_mode,
+        )
+    } else {
+        PolicyTraceReport::new(
+            TraceResult::Mismatch,
+            mismatch_reason,
+            policy_revision,
+            policy_document_sha256,
+            policy_binding_mode,
+        )
+    }
+}
+
 /// Evaluate offline `policy_trace` for `manifest` and its verified ledger/policy
 /// files.
 ///
@@ -126,6 +164,14 @@ pub fn evaluate_policy_trace(
             None,
         );
     }
+
+    let starts_at_genesis = match manifest.class {
+        Class::Hub => {
+            events.first().and_then(|e| e.seq) == Some(1) && manifest.counts.unhashed_legacy_prefix == 0
+        }
+        Class::Org => events.first().and_then(|e| e.org_seq) == Some(1),
+    };
+    let any_redacted = events.iter().any(|e| e.redacted);
 
     let timeline = PolicyTimeline::build(events, revisions);
     let mut config_events: BTreeMap<i64, (usize, String)> = BTreeMap::new();
@@ -200,8 +246,9 @@ pub fn evaluate_policy_trace(
             task_matches && str_field(p, "head").is_some_and(|h| h.eq_ignore_ascii_case(&art.sha256))
         });
         let Some((_, _, mp)) = matching_merge else {
-            return PolicyTraceReport::new(
-                TraceResult::Mismatch,
+            return cannot_prove_or_mismatch(
+                starts_at_genesis,
+                any_redacted,
                 "artifact_policy_binding_mismatch",
                 art.recorded_policy_revision,
                 art.recorded_policy_document_sha256.clone(),
@@ -251,8 +298,11 @@ pub fn evaluate_policy_trace(
     };
 
     for (merge_pos, merge_ev, mp) in &hub_merges {
+        let has_redacted_before = events[..*merge_pos].iter().any(|e| e.redacted);
         let rep = eval_hub_merge(
             manifest,
+            starts_at_genesis,
+            has_redacted_before,
             *merge_pos,
             merge_ev,
             mp,
@@ -289,9 +339,61 @@ pub fn evaluate_policy_trace(
     })
 }
 
+/// Check a single `PolicyRevision` record and its optional `agent.config.revision`
+/// event against the target canonical digest `sha`.
+///
+/// Returns:
+/// - `Err("policy_digest_mismatch")` if the stored digest, clear document
+///   recomputation, or config event digest disagrees with `sha` (real tamper).
+/// - `Ok(true)` if the revision is present in `policy/revisions.json` with a
+///   clear document recomputing to `sha` AND has a hash-verified
+///   `agent.config.revision` event at `pos <= bound_pos`.
+/// - `Ok(false)` otherwise (e.g. org bundle with withheld document, or missing
+///   config event).
+fn verify_revision_against_digest(
+    rev: i64,
+    sha: &str,
+    bound_pos: Option<usize>,
+    policy_rev_map: &BTreeMap<i64, &PolicyRevision>,
+    config_events: &BTreeMap<i64, (usize, String)>,
+) -> Result<bool, &'static str> {
+    if let Some((_, ev_sha)) = config_events.get(&rev)
+        && !ev_sha.eq_ignore_ascii_case(sha)
+    {
+        return Err("policy_digest_mismatch");
+    }
+    let Some(rev_rec) = policy_rev_map.get(&rev) else {
+        return Ok(false);
+    };
+    if !rev_rec.document_sha256.eq_ignore_ascii_case(sha) {
+        return Err("policy_digest_mismatch");
+    }
+    let Some(doc_str) = rev_rec.document.as_deref() else {
+        return Ok(false);
+    };
+    let Ok(parsed_doc) = serde_json::from_str::<Value>(doc_str) else {
+        return Err("policy_digest_mismatch");
+    };
+    let recomputed = sha256_hex(to_hub_canonical_string(&parsed_doc).as_bytes());
+    if !recomputed.eq_ignore_ascii_case(sha) {
+        return Err("policy_digest_mismatch");
+    }
+    let Some((cfg_pos, _)) = config_events.get(&rev) else {
+        return Ok(false);
+    };
+    if let Some(limit) = bound_pos
+        && *cfg_pos > limit
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_hub_merge(
     manifest: &Manifest,
+    starts_at_genesis: bool,
+    has_redacted_before: bool,
     merge_pos: usize,
     merge_ev: &Event,
     mp: &Value,
@@ -339,13 +441,17 @@ fn eval_hub_merge(
     }
 
     // Corroborate the authorization or one-time approval chain in the ledger.
-    let (decision_pos, decision_ts, spend_pos, spend_ts) =
+    // The canonical digest is the identity; revision numbers may differ across
+    // lifecycle steps when the canonical policy document is identical (e.g.
+    // capture after request or comment-only edit + capture).
+    let (decision_pos, decision_ts, decision_rev, decision_mode, spend_pos, spend_ts, spend_rev, spend_mode) =
         if let Some(auth_id) = i64_field(mp, "policy_authorization_id") {
             let (Some((rec_pos, rec_ev, rec_p)), Some((con_pos, con_ev, con_p))) =
                 (auth_recorded.get(&auth_id), auth_consumed.get(&auth_id))
             else {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
+                return cannot_prove_or_mismatch(
+                    starts_at_genesis,
+                    has_redacted_before,
                     "missing_authorization_event",
                     merge_rev,
                     merge_sha,
@@ -367,10 +473,8 @@ fn eval_hub_merge(
                     merge_mode,
                 );
             }
-            if str_field(rec_p, "policy_document_sha256") != Some(sha.as_str())
-                || str_field(con_p, "policy_document_sha256") != Some(sha.as_str())
-                || i64_field(rec_p, "policy_revision") != merge_rev
-                || i64_field(con_p, "policy_revision") != merge_rev
+            if !str_field(rec_p, "policy_document_sha256").is_some_and(|s| s.eq_ignore_ascii_case(sha))
+                || !str_field(con_p, "policy_document_sha256").is_some_and(|s| s.eq_ignore_ascii_case(sha))
             {
                 return PolicyTraceReport::new(
                     TraceResult::Mismatch,
@@ -380,13 +484,23 @@ fn eval_hub_merge(
                     merge_mode,
                 );
             }
-            (*rec_pos, rec_ev.created_at.as_str(), *con_pos, con_ev.created_at.as_str())
+            (
+                *rec_pos,
+                rec_ev.created_at.as_str(),
+                i64_field(rec_p, "policy_revision"),
+                str_field(rec_p, "policy_binding_mode"),
+                *con_pos,
+                con_ev.created_at.as_str(),
+                i64_field(con_p, "policy_revision"),
+                str_field(con_p, "policy_binding_mode"),
+            )
         } else if let Some(aid) = i64_field(mp, "approval_id") {
             let (Some((req_pos, req_ev, req_p)), Some((_, res_ev, res_p)), Some((con_pos, con_ev, con_p))) =
                 (appr_requested.get(&aid), appr_resolved.get(&aid), appr_consumed.get(&aid))
             else {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
+                return cannot_prove_or_mismatch(
+                    starts_at_genesis,
+                    has_redacted_before,
                     "missing_approval_event",
                     merge_rev,
                     merge_sha,
@@ -405,12 +519,13 @@ fn eval_hub_merge(
                     merge_mode,
                 );
             }
-            if str_field(req_p, "policy_document_sha256") != Some(sha.as_str())
-                || str_field(res_p, "policy_document_sha256") != Some(sha.as_str())
-                || str_field(con_p, "policy_document_sha256") != Some(sha.as_str())
-                || i64_field(req_p, "policy_revision") != merge_rev
-                || i64_field(res_p, "policy_revision") != merge_rev
-                || i64_field(con_p, "policy_revision") != merge_rev
+            let res_sha_ok = match str_field(res_p, "policy_document_sha256") {
+                Some(s) => s.eq_ignore_ascii_case(sha),
+                None => false,
+            };
+            if !str_field(req_p, "policy_document_sha256").is_some_and(|s| s.eq_ignore_ascii_case(sha))
+                || !res_sha_ok
+                || !str_field(con_p, "policy_document_sha256").is_some_and(|s| s.eq_ignore_ascii_case(sha))
             {
                 return PolicyTraceReport::new(
                     TraceResult::Mismatch,
@@ -420,7 +535,16 @@ fn eval_hub_merge(
                     merge_mode,
                 );
             }
-            (*req_pos, req_ev.created_at.as_str(), *con_pos, con_ev.created_at.as_str())
+            (
+                *req_pos,
+                req_ev.created_at.as_str(),
+                i64_field(req_p, "policy_revision"),
+                str_field(req_p, "policy_binding_mode"),
+                *con_pos,
+                con_ev.created_at.as_str(),
+                i64_field(con_p, "policy_revision"),
+                str_field(con_p, "policy_binding_mode"),
+            )
         } else {
             return PolicyTraceReport::new(
                 TraceResult::Mismatch,
@@ -431,146 +555,146 @@ fn eval_hub_merge(
             );
         };
 
-    match merge_mode.as_deref() {
-        Some("unregistered_drift") => PolicyTraceReport::new(
+    // Any revision explicitly named on the merge, decision, or spend events
+    // must never contradict `sha` (catches tampered policy documents even if
+    // another event was unregistered).
+    for named_rev in [merge_rev, decision_rev, spend_rev].into_iter().flatten() {
+        if let Err(reason) =
+            verify_revision_against_digest(named_rev, sha, None, policy_rev_map, config_events)
+        {
+            return PolicyTraceReport::new(
+                TraceResult::Mismatch,
+                reason,
+                Some(named_rev),
+                merge_sha,
+                merge_mode,
+            );
+        }
+    }
+
+    let any_unregistered_drift =
+        [merge_mode.as_deref(), decision_mode, spend_mode].contains(&Some("unregistered_drift"));
+    let any_unregistered_builtin =
+        [merge_mode.as_deref(), decision_mode, spend_mode].contains(&Some("unregistered_builtin"));
+
+    if any_unregistered_drift {
+        return PolicyTraceReport::new(
             TraceResult::HubAssertion,
             "unregistered_drift",
-            merge_rev,
+            spend_rev.or(merge_rev).or(decision_rev),
             merge_sha,
-            merge_mode,
-        ),
-        Some("unregistered_builtin") => PolicyTraceReport::new(
+            Some("unregistered_drift".into()),
+        );
+    }
+    if any_unregistered_builtin {
+        return PolicyTraceReport::new(
             TraceResult::HubAssertion,
             "unregistered_builtin",
-            merge_rev,
+            spend_rev.or(merge_rev).or(decision_rev),
             merge_sha,
-            merge_mode,
-        ),
-        Some("config_revision") => {
-            let Some(rev) = merge_rev else {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_revision_missing",
-                    None,
-                    merge_sha,
-                    merge_mode,
-                );
-            };
-            let Some(rev_rec) = policy_rev_map.get(&rev) else {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_revision_missing",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            };
-            if !rev_rec.document_sha256.eq_ignore_ascii_case(sha) {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_digest_mismatch",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            }
-            // Org bundles intentionally withhold `PolicyRevisionRecord.document`
-            // (and hub-global `agent.config.revision` events in non-default orgs):
-            // verify the stored digest matches and cap at `hub-assertion` per R2.
-            if manifest.class == Class::Org || rev_rec.document.is_none() {
-                if let Some((_, ev_sha)) = config_events.get(&rev)
-                    && !ev_sha.eq_ignore_ascii_case(sha)
-                {
-                    return PolicyTraceReport::new(
-                        TraceResult::Mismatch,
-                        "policy_digest_mismatch",
-                        merge_rev,
-                        merge_sha,
-                        merge_mode,
-                    );
-                }
-                return PolicyTraceReport::new(
-                    TraceResult::HubAssertion,
-                    "org_bundle_policy_withheld",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            }
-
-            // Hub bundle: require unbroken `agent.config.revision` event,
-            // timeline continuity at decision and spend, and independent SHA-256
-            // recomputation from the clear exported document.
-            let Some((cfg_pos, cfg_sha)) = config_events.get(&rev) else {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_revision_unbound",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            };
-            if !cfg_sha.eq_ignore_ascii_case(sha) {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_digest_mismatch",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            }
-            let in_force_decision = timeline.in_force_at(Some(decision_pos), decision_ts);
-            let in_force_spend = timeline.in_force_at(Some(spend_pos), spend_ts);
-            let ordered = *cfg_pos <= decision_pos && decision_pos <= spend_pos && spend_pos <= merge_pos;
-            if in_force_decision.map(|(r, _)| r) != Some(rev)
-                || in_force_spend.map(|(r, _)| r) != Some(rev)
-                || !ordered
-            {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_revision_not_in_force",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            }
-
-            let Some(doc_str) = rev_rec.document.as_deref() else {
-                return PolicyTraceReport::new(
-                    TraceResult::HubAssertion,
-                    "org_bundle_policy_withheld",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            };
-            let Ok(parsed_doc) = serde_json::from_str::<Value>(doc_str) else {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_digest_mismatch",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            };
-            let recomputed = sha256_hex(to_hub_canonical_string(&parsed_doc).as_bytes());
-            if !recomputed.eq_ignore_ascii_case(sha) {
-                return PolicyTraceReport::new(
-                    TraceResult::Mismatch,
-                    "policy_digest_mismatch",
-                    merge_rev,
-                    merge_sha,
-                    merge_mode,
-                );
-            }
-            PolicyTraceReport::new(TraceResult::ProvenMatch, "verified", merge_rev, merge_sha, merge_mode)
-        }
-        _ => PolicyTraceReport::new(
-            TraceResult::Mismatch,
-            "invalid_policy_binding_mode",
-            merge_rev,
-            merge_sha,
-            merge_mode,
-        ),
+            Some("unregistered_builtin".into()),
+        );
     }
+
+    let effective_rev = spend_rev.or(merge_rev).or(decision_rev);
+    let Some(rev) = effective_rev else {
+        return PolicyTraceReport::new(
+            TraceResult::Mismatch,
+            "policy_revision_missing",
+            None,
+            merge_sha,
+            merge_mode,
+        );
+    };
+
+    // Org bundles intentionally withhold `PolicyRevisionRecord.document`
+    // (and hub-global `agent.config.revision` events in non-default orgs):
+    // verify the stored digest matches and cap at `hub-assertion` per R2.
+    if manifest.class == Class::Org || policy_rev_map.get(&rev).is_some_and(|r| r.document.is_none()) {
+        if !policy_rev_map.contains_key(&rev) {
+            return cannot_prove_or_mismatch(
+                starts_at_genesis,
+                has_redacted_before,
+                "policy_revision_missing",
+                Some(rev),
+                merge_sha,
+                merge_mode,
+            );
+        }
+        return PolicyTraceReport::new(
+            TraceResult::HubAssertion,
+            "org_bundle_policy_withheld",
+            Some(rev),
+            merge_sha,
+            merge_mode,
+        );
+    }
+
+    if decision_pos > spend_pos || spend_pos > merge_pos {
+        return PolicyTraceReport::new(
+            TraceResult::Mismatch,
+            "policy_revision_not_in_force",
+            Some(rev),
+            merge_sha,
+            merge_mode,
+        );
+    }
+
+    // Hub bundle: verify that BOTH `decision_pos` and `spend_pos` had an
+    // in-force captured policy revision whose canonical SHA-256 equals `sha`
+    // (accepting a different revision number at spend when its document digest
+    // is identical, e.g. comment-only capture or rollback to an earlier doc).
+    let in_force_dec = timeline.in_force_at(Some(decision_pos), decision_ts).map(|(r, _)| r);
+    let in_force_spend = timeline.in_force_at(Some(spend_pos), spend_ts).map(|(r, _)| r);
+
+    let (Some(dec_r), Some(spend_r)) = (in_force_dec, in_force_spend) else {
+        return cannot_prove_or_mismatch(
+            starts_at_genesis,
+            has_redacted_before,
+            "policy_revision_unbound",
+            Some(rev),
+            merge_sha,
+            merge_mode,
+        );
+    };
+
+    let dec_proven =
+        match verify_revision_against_digest(dec_r, sha, Some(decision_pos), policy_rev_map, config_events) {
+            Ok(b) => b,
+            Err(reason) => {
+                return PolicyTraceReport::new(
+                    TraceResult::Mismatch,
+                    reason,
+                    Some(dec_r),
+                    merge_sha,
+                    merge_mode,
+                );
+            }
+        };
+    let spend_proven =
+        match verify_revision_against_digest(spend_r, sha, Some(spend_pos), policy_rev_map, config_events) {
+            Ok(b) => b,
+            Err(reason) => {
+                return PolicyTraceReport::new(
+                    TraceResult::Mismatch,
+                    reason,
+                    Some(spend_r),
+                    merge_sha,
+                    merge_mode,
+                );
+            }
+        };
+
+    if !dec_proven || !spend_proven {
+        return cannot_prove_or_mismatch(
+            starts_at_genesis,
+            has_redacted_before,
+            "policy_revision_unbound",
+            Some(spend_r),
+            merge_sha,
+            merge_mode,
+        );
+    }
+
+    PolicyTraceReport::new(TraceResult::ProvenMatch, "verified", Some(spend_r), merge_sha, merge_mode)
 }

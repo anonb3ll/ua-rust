@@ -16,7 +16,7 @@
 //!   `binding_changed` (`detail: "policy_changed"`) if the evaluated digest
 //!   differs from the request/record-time digest.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
@@ -94,6 +94,16 @@ impl PolicyBindingMode {
             Self::LegacyLabelOnly => "legacy_label_only",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "config_revision" => Some(Self::ConfigRevision),
+            "unregistered_drift" => Some(Self::UnregisteredDrift),
+            "unregistered_builtin" => Some(Self::UnregisteredBuiltin),
+            "legacy_label_only" => Some(Self::LegacyLabelOnly),
+            _ => None,
+        }
+    }
 }
 
 /// Resolved identity of the live policy evaluated for a call, approval, or
@@ -136,25 +146,7 @@ pub fn policy_text_sha256(raw: &str) -> Result<String, String> {
 /// Latest captured `(revision, document_sha256)` row in `config_revisions` for
 /// `kind = 'policy'`, if any.
 pub fn latest_captured_policy(conn: &Connection) -> UaResult<Option<(i64, String)>> {
-    let has_table: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if !has_table {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            "SELECT revision, document_sha256 FROM config_revisions WHERE kind = 'policy' \
-             ORDER BY revision DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+    ua_store::approvals::latest_captured_policy(conn)
 }
 
 /// Resolve the [`PolicySnapshot`] for a policy digest already loaded by
@@ -220,31 +212,29 @@ fn read_live_file_digest(cfg: &Config) -> UaResult<String> {
 /// Resolve the live [`PolicySnapshot`] by re-reading `cfg.policy_file` fresh
 /// from disk (immune to mtime granularity during request-vs-consume checks).
 pub fn resolve_live_fresh(conn: &Connection, cfg: &Config) -> UaResult<PolicySnapshot> {
-    let latest = latest_captured_policy(conn)?;
-    let latest_captured_revision = latest.as_ref().map(|(rev, _)| *rev);
-    if cfg.policy_file.is_none() {
-        return Ok(PolicySnapshot {
-            digest: builtin_default_sha256(),
-            revision: None,
-            mode: PolicyBindingMode::UnregisteredBuiltin,
-            latest_captured_revision,
-        });
+    resolve_for_loaded(conn, cfg, None)
+}
+
+/// True when `tool` + `args` is the operator policy-capture recovery call
+/// (`config_revision_manage(action="capture", kind="policy")`), which must be
+/// exempted from `require_captured_policy` drift refusal so an operator can
+/// capture a drifted file without disabling the flag. Profile, human, and
+/// policy-rule checks still apply.
+pub(crate) fn is_policy_capture_exempt(tool: &str, args: &Value) -> bool {
+    if tool != "config_revision_manage" {
+        return false;
     }
-    let digest = read_live_file_digest(cfg)?;
-    match latest {
-        Some((rev, sha)) if sha.eq_ignore_ascii_case(&digest) => Ok(PolicySnapshot {
-            digest,
-            revision: Some(rev),
-            mode: PolicyBindingMode::ConfigRevision,
-            latest_captured_revision: Some(rev),
-        }),
-        _ => Ok(PolicySnapshot {
-            digest,
-            revision: None,
-            mode: PolicyBindingMode::UnregisteredDrift,
-            latest_captured_revision,
-        }),
+    let action = args.get("action").and_then(Value::as_str).map(str::trim);
+    if action != Some("capture") {
+        return false;
     }
+    let kind = args
+        .get("params")
+        .and_then(|p| p.get("kind"))
+        .and_then(Value::as_str)
+        .or_else(|| args.get("kind").and_then(Value::as_str))
+        .map(str::trim);
+    matches!(kind, None | Some("policy"))
 }
 
 /// Enforce opt-in `require_captured_policy = true` (default `false`, CTO
@@ -296,12 +286,15 @@ pub fn stamp_approval_request(
     snap: &PolicySnapshot,
     rule: Option<&str>,
 ) -> UaResult<()> {
-    tx.execute(
-        "UPDATE approvals SET policy_digest = ?3, policy_revision = ?4, policy_binding_mode = ?5, \
-         policy_rule = ?6 WHERE org_id = ?1 AND id = ?2",
-        params![org, approval_id, snap.digest, snap.revision, snap.mode.as_str(), rule],
-    )?;
-    Ok(())
+    ua_store::approvals::stamp_approval_policy_request(
+        tx,
+        org,
+        approval_id,
+        &snap.digest,
+        snap.revision,
+        snap.mode.as_str(),
+        rule,
+    )
 }
 
 /// Stamp consume-time evaluated policy identity onto an approval row without
@@ -312,12 +305,14 @@ pub fn stamp_approval_consumed(
     approval_id: i64,
     snap: &PolicySnapshot,
 ) -> UaResult<()> {
-    tx.execute(
-        "UPDATE approvals SET consumed_policy_digest = ?3, consumed_policy_revision = ?4, \
-         consumed_policy_binding_mode = ?5 WHERE org_id = ?1 AND id = ?2",
-        params![org, approval_id, snap.digest, snap.revision, snap.mode.as_str()],
-    )?;
-    Ok(())
+    ua_store::approvals::stamp_approval_policy_consumed(
+        tx,
+        org,
+        approval_id,
+        &snap.digest,
+        snap.revision,
+        snap.mode.as_str(),
+    )
 }
 
 /// Read the request-time `(policy_digest, policy_revision, policy_binding_mode)`
@@ -327,15 +322,7 @@ pub fn approval_policy_fields(
     org: &str,
     approval_id: i64,
 ) -> UaResult<(Option<String>, Option<i64>, Option<String>)> {
-    Ok(conn
-        .query_row(
-            "SELECT policy_digest, policy_revision, policy_binding_mode FROM approvals \
-             WHERE org_id = ?1 AND id = ?2",
-            params![org, approval_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .unwrap_or((None, None, None)))
+    ua_store::approvals::approval_policy_fields(conn, org, approval_id)
 }
 
 /// Populate `policy_document_sha256`, `policy_revision` (when `Some`), and
