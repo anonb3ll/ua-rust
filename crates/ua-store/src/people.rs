@@ -709,8 +709,9 @@ pub fn revoke_membership_sessions(tx: &mut WriteTx<'_>, org_id: &str, user_id: &
 }
 
 /// Insert an organization row (`org_create`, slice M3). `profiles_json`,
-/// the `allowed_profiles` column, is a JSON array; `None` keeps the schema's
-/// default.
+/// the `allowed_profiles` column, is a JSON array; `None` takes
+/// [`crate::org::NEW_ORG_PROFILES`], not the column's default, which is the
+/// list from before the `approver` profile and cannot be changed in place.
 pub fn insert_org(
     tx: &mut WriteTx<'_>,
     id: &str,
@@ -719,17 +720,11 @@ pub fn insert_org(
     profiles_json: Option<&str>,
 ) -> UaResult<()> {
     let now = ua_core::time::now();
-    if let Some(p) = profiles_json {
-        tx.execute(
-            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, slug, display_name, p, now],
-        )?;
-    } else {
-        tx.execute(
-            "INSERT INTO orgs (id, slug, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, slug, display_name, now],
-        )?;
-    }
+    let new_org = serde_json::to_string(crate::org::NEW_ORG_PROFILES)?;
+    tx.execute(
+        "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, slug, display_name, profiles_json.unwrap_or(&new_org), now],
+    )?;
     Ok(())
 }
 

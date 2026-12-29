@@ -19,11 +19,12 @@
 //! grants or seats calls [`holds`] with the caller's verified id, never a
 //! comparison of labels.
 
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
 use ua_core::names::{self, NameKind};
 use ua_core::{Profile, UaError, UaResult};
-use ua_store::org::{ActorPair, NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow};
+use ua_store::org::{ActorPair, NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow, SqliteOrg};
 
 use crate::authz::OrgRole;
 
@@ -654,6 +655,51 @@ pub fn resolve_updated_allowed_profiles(
         merged.sort();
     }
     Ok(merged)
+}
+
+/// Refuse settings under which nobody in `org` could decide an approval (task
+/// #3456): no role in the resulting `approval_roles` gets, under the resulting
+/// `allowed_profiles`, a profile that carries `approval_resolve`. Undoing such
+/// a change needs an approval itself. In the default organization the hub
+/// owners decide, whatever these lists say.
+pub fn require_a_decider(
+    c: &Connection,
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    allowed: Option<&[String]>,
+    roles: Option<&[String]>,
+) -> UaResult<()> {
+    if org == ua_core::DEFAULT_ORG {
+        return Ok(());
+    }
+    let allowed = match allowed {
+        Some(requested) => validate_allowed_profiles(requested)?,
+        None => SqliteOrg::new(c).allowed_profiles(org)?,
+    };
+    let roles = match roles {
+        Some(requested) => validate_approver_roles(requested)?,
+        None => SqliteOrg::new(c).approval_roles(org)?,
+    };
+    let defs = ua_store::profiles::load_org_defs(c, org)?;
+    let catalog = catalog.with_org_overlay(org, &defs.defs, &defs.corrupt, &allowed);
+    let decides = roles.iter().filter_map(|r| OrgRole::parse(r)).any(|role| {
+        catalog
+            .resolve_for_org(org, &crate::people::role_profile(role, &allowed))
+            .is_some_and(|p| p.allows_tool("approval_resolve"))
+    });
+    if decides {
+        return Ok(());
+    }
+    Err(UaError::conflict_code(
+        "no_approver",
+        format!(
+            "nobody could decide this organization's approvals: under allowed_profiles [{}] no role in \
+             approval_roles [{}] gets a profile that allows approval_resolve; keep \"approver\" or \
+             \"coordinator\" in allowed_profiles and \"org_owner\" in approval_roles; nothing was written",
+            allowed.join(", "),
+            roles.join(", ")
+        ),
+    ))
 }
 
 /// Validate and canonicalize an organization's reusable approval pass tool

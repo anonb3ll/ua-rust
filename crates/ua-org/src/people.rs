@@ -250,8 +250,9 @@ pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
 ///    or hub-owner-only `operator`), and in `orgs.allowed_profiles`, use it.
 /// 2. Otherwise, pick the first org-assignable profile in the role-appropriate
 ///    default ladder that is in `orgs.allowed_profiles`:
-///    - `org_owner` / `org_admin`: `coordinator`, `lead`, `developer`,
+///    - `org_owner`: `coordinator`, `approver`, `lead`, `developer`,
 ///      `reviewer`, `public`
+///    - `org_admin`: `coordinator`, `lead`, `developer`, `reviewer`, `public`
 ///    - `team_lead`: `lead`, `developer`, `reviewer`, `public`
 ///    - `member`: `developer`, `reviewer`, `public`
 ///    - `auditor`: `reviewer`, `public`
@@ -269,22 +270,35 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
     let Some(role) = crate::authz::OrgRole::parse(&m.role) else {
         return Ok(Profile::Reviewer);
     };
-    let allowed: Vec<Profile> = SqliteOrg::new(c)
-        .allowed_profiles(org_id)?
-        .into_iter()
-        .filter_map(|p| Profile::parse_org_assignable_id(p.trim()).ok())
-        .collect();
-    let is_allowed = |p: &Profile| p.org_assignable() && allowed.contains(p);
-
+    let allowed = SqliteOrg::new(c).allowed_profiles(org_id)?;
     if let Some(raw) = m.profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Ok(explicit) = Profile::parse_org_assignable_id(raw)
-        && is_allowed(&explicit)
+        && admits(&allowed, &explicit)
     {
         return Ok(explicit);
     }
+    Ok(role_profile(role, &allowed))
+}
 
+/// Whether an organization's `allowed_profiles` admit `p` for a membership.
+fn admits(allowed: &[String], p: &Profile) -> bool {
+    p.org_assignable()
+        && allowed.iter().any(|a| Profile::parse_org_assignable_id(a.trim()).is_ok_and(|a| a == *p))
+}
+
+/// The profile a membership holding `role` gets when it names none: step 2 of
+/// [`resolve_person_profile`], under the organization's `allowed_profiles`.
+pub fn role_profile(role: crate::authz::OrgRole, allowed: &[String]) -> Profile {
     let ladder: &[Profile] = match role {
-        crate::authz::OrgRole::OrgOwner | crate::authz::OrgRole::OrgAdmin => {
+        crate::authz::OrgRole::OrgOwner => &[
+            Profile::Coordinator,
+            Profile::Approver,
+            Profile::Lead,
+            Profile::Developer,
+            Profile::Reviewer,
+            Profile::Public,
+        ],
+        crate::authz::OrgRole::OrgAdmin => {
             &[Profile::Coordinator, Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
         }
         crate::authz::OrgRole::TeamLead => {
@@ -293,7 +307,7 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
         crate::authz::OrgRole::Member => &[Profile::Developer, Profile::Reviewer, Profile::Public],
         crate::authz::OrgRole::Auditor => &[Profile::Reviewer, Profile::Public],
     };
-    Ok(ladder.iter().find(|p| is_allowed(p)).cloned().unwrap_or(Profile::Public))
+    ladder.iter().find(|p| admits(allowed, p)).cloned().unwrap_or(Profile::Public)
 }
 
 /// User `user_id`'s membership in `org_id`, if it signs in: what a login or

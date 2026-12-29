@@ -232,13 +232,17 @@ async fn org_b_approver_roles_default_to_owner_and_only_the_owner_configures_the
         assert_eq!(reason(&e), "invalid_argument", "{bad:?}: {e:?}");
     }
     let settings = h
-        .settings_update(&b_owner, &b_owner2, json!({ "approval_roles": ["member", "team_lead"] }))
+        .settings_update(
+            &b_owner,
+            &b_owner2,
+            json!({ "approval_roles": ["member", "org_owner", "team_lead"] }),
+        )
         .await
         .unwrap();
     assert_eq!(settings["changed"], true, "{settings}");
     assert_eq!(
         settings["settings"]["approval_roles"],
-        json!(["team_lead", "member"]),
+        json!(["org_owner", "team_lead", "member"]),
         "canonical order: strongest first"
     );
     // The new roles decide the next approval; an unlisted writer still cannot.
@@ -253,7 +257,46 @@ async fn org_b_approver_roles_default_to_owner_and_only_the_owner_configures_the
     let embedder =
         h.settings_update(&b_owner, &b_member, json!({ "allow_remote_embedder": true })).await.unwrap();
     assert_eq!(embedder["changed"], true, "{embedder}");
-    assert_eq!(embedder["settings"]["approval_roles"], json!(["team_lead", "member"]), "{embedder}");
+    assert_eq!(
+        embedder["settings"]["approval_roles"],
+        json!(["org_owner", "team_lead", "member"]),
+        "{embedder}"
+    );
+}
+
+/// Task #3456: settings under which nobody could decide an approval are
+/// refused, whichever of the two lists would cause it.
+#[tokio::test]
+async fn settings_that_leave_nobody_to_approve_are_refused() {
+    let h = H::new(true);
+    let b_owner = person(ORG_B, "b-owner", "u-b-owner");
+    let b_owner2 = person(ORG_B, "b-owner2", "u-b-owner2");
+    // `org-b` allows `coordinator` and `developer`.
+    for bad in [
+        json!({ "allowed_profiles": ["developer"] }),
+        json!({ "allowed_profiles": ["developer", "lead"] }),
+        json!({ "approval_roles": ["member"] }),
+        json!({ "approval_roles": ["team_lead", "member"] }),
+        // `approver` is the owner's alone; an admin gets `lead`.
+        json!({ "allowed_profiles": ["approver", "lead"], "approval_roles": ["org_admin"] }),
+    ] {
+        let e = h.settings_update(&b_owner, &b_owner2, bad.clone()).await.unwrap_err();
+        assert_eq!(reason(&e), "no_approver", "{bad}: {e:?}");
+    }
+    for good in [
+        json!({ "approval_roles": ["org_admin"] }),
+        json!({ "allowed_profiles": ["approver", "lead"], "approval_roles": ["org_owner"] }),
+    ] {
+        let v = h.settings_update(&b_owner, &b_owner2, good.clone()).await;
+        assert_eq!(v.as_ref().map(|v| &v["changed"]).ok(), Some(&json!(true)), "{good}: {v:?}");
+        h.hub
+            .db()
+            .write(|tx| {
+                tx.execute("UPDATE orgs SET approval_roles = '[\"org_owner\"]' WHERE id = ?1", [ORG_B])?;
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 /// Owner decision 2026-12-16: an `org_owner` may resolve its own request in

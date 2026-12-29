@@ -347,6 +347,7 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         OrgRole::OrgAdmin
     };
     let requested_allowed = args.allowed_profiles.clone();
+    let requested_roles = args.approval_roles.clone();
     let input = UpdateOrgSettings {
         allow_remote_embedder: args.allow_remote_embedder,
         approval_roles: args.approval_roles,
@@ -421,6 +422,15 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
                             )
                         })?;
                 }
+            }
+            if requested_allowed.is_some() || requested_roles.is_some() {
+                ua_org::require_a_decider(
+                    tx,
+                    hub.profile_catalog(),
+                    &org,
+                    requested_allowed.as_deref(),
+                    requested_roles.as_deref(),
+                )?;
             }
             ua_org::update_settings(tx, &org, input, &caller.label)
         })

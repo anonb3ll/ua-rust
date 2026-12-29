@@ -129,7 +129,7 @@ Today, `Registry::admit` applies `policy::overlay_profile` (`crates/ua-tools/src
 ## 6. Seeding compiled defaults and versioning
 
 1. **Compiled defaults stay the immutable seed (`crates/ua-core/src/profiles.json`).**
-   - Every hub boots with all 10 built-in definitions loaded into the in-memory `ProfileCatalog` as `source = "builtin"`, `version = 0`.
+   - Every hub boots with all 11 built-in definitions loaded into the in-memory `ProfileCatalog` as `source = "builtin"`, `version = 0`.
    - Built-in definitions are never mutated in place in SQLite; an organization that customizes a built-in name (for example, narrowing `developer` in `org-acme`) writes an org-scoped override row in `org_profiles` (`org_id = 'org-acme'`, `name = 'developer'`), shadowing the built-in default **only for that organization**.
    - Deleting an org override cleanly reverts that organization to the compiled built-in default.
    - `acp-session` cannot be overridden in any org; `operator` cannot be overridden or assigned in non-default orgs.
