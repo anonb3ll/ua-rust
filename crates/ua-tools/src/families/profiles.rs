@@ -612,6 +612,25 @@ async fn put(ctx: ToolCtx, args: PutArgs) -> UaResult<Value> {
                 )
                 .map_err(UaError::invalid)?;
 
+            // Task #3458 (Q1 = Option 1A): verify the resulting overlay still
+            // leaves at least one active decider before parking an approval and
+            // inside the commit transaction.
+            let mut after_defs = loaded.defs.clone();
+            after_defs.insert(name.clone(), def.clone());
+            let mut after_corrupt = loaded.corrupt.clone();
+            after_corrupt.remove(&name);
+            let roles = SqliteOrg::new(tx).approval_roles(&org_for_tx)?;
+            let holders = ua_org::active_decider_holders(tx, &org_for_tx)?;
+            ua_org::require_a_decider_with_defs(
+                hub_for_tx.profile_catalog(),
+                &org_for_tx,
+                &allowed,
+                &roles,
+                &holders,
+                &after_defs,
+                &after_corrupt,
+            )?;
+
             let op = if existing.is_some() { "update" } else { "create" };
             let bound_payload = json!({
                 "org_id": org_for_tx,
@@ -805,6 +824,25 @@ async fn rollback(ctx: ToolCtx, args: RollbackArgs) -> UaResult<Value> {
                     &allowed,
                 )
                 .map_err(UaError::invalid)?;
+
+            // Task #3458 (Q1 = Option 1A): verify the resulting overlay still
+            // leaves at least one active decider before parking an approval and
+            // inside the commit transaction.
+            let mut after_defs = loaded.defs.clone();
+            after_defs.insert(name.clone(), target_def.clone());
+            let mut after_corrupt = loaded.corrupt.clone();
+            after_corrupt.remove(&name);
+            let roles = SqliteOrg::new(tx).approval_roles(&org_for_tx)?;
+            let holders = ua_org::active_decider_holders(tx, &org_for_tx)?;
+            ua_org::require_a_decider_with_defs(
+                hub_for_tx.profile_catalog(),
+                &org_for_tx,
+                &allowed,
+                &roles,
+                &holders,
+                &after_defs,
+                &after_corrupt,
+            )?;
 
             let bound_payload = json!({
                 "org_id": org_for_tx,

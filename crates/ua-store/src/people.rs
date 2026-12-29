@@ -612,6 +612,22 @@ pub fn active_owner_count(c: &Connection, org_id: &str) -> UaResult<i64> {
     )?)
 }
 
+/// Every `(role, explicit_profile)` pair held by an **active** user in
+/// `org_id` (task `#3458`): used by the active-holder decider check so a role
+/// in `approval_roles` counts only when at least one active member holds it
+/// and resolves to a profile carrying `approval_resolve`.
+pub fn active_membership_roles(c: &Connection, org_id: &str) -> UaResult<Vec<(String, Option<String>)>> {
+    let mut stmt = c.prepare(
+        "SELECT m.role, m.profile \
+         FROM org_memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ?1 AND u.status = 'active'",
+    )?;
+    let rows = stmt
+        .query_map([org_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// Insert a new user (`bootstrap = 0`, active) with a hub-minted id and
 /// return the id. A user is never created from a name.
 pub fn insert_user(tx: &mut WriteTx<'_>) -> UaResult<String> {

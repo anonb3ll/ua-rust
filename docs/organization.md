@@ -2487,15 +2487,24 @@ still held that older list, in any order. A list somebody had changed was left
 alone. An older build does not know the name: an owner is refused again, as
 before.
 
-`org_settings_update` refuses (`no_approver`) a change of `allowed_profiles` or
-`approval_roles` after which no approver role would get a profile that allows
-`approval_resolve`. An organization that is already in that state, or was
-created with such a list, cannot repair it: the change itself waits for an
-approval, and a hub owner cannot decide another organization's approvals (task
-#3456). One more change can leave it there: the organization's own `approver`
-profile, which replaces the built-in one and cannot carry `approval_resolve`.
-`profile_definition_put` and `profile_definition_rollback` do not check for
-this (task #3458). Only a rehearsal store has a second organization today.
+`org_settings_update`, `org_create`, `profile_definition_put`, and
+`profile_definition_rollback` all refuse (`no_approver`) a resulting state
+after which no active member holding a role in `approval_roles` gets a profile
+that allows `approval_resolve` (tasks #3456, #3458). A role in `approval_roles`
+counts only when at least one active membership holds it and resolves (through
+its explicit profile if set, else its role ladder under `allowed_profiles` and
+the organization's profile overlay) to a profile carrying `approval_resolve`.
+An organization already locked out of approvals — including through a
+shadowing or corrupt `approver` profile override — can be repaired by a
+verified hub owner in the default organization via `org_approver_recover`,
+which is lockout-only (`not_locked_out` while any active decider exists) and
+strictly additive on `allowed_profiles` and/or `approval_roles` (for example,
+adding `coordinator` so the organization's own owner can delete a broken
+`approver` override through the working approval path and remove `coordinator`
+again). `org_approver_recover` writes an `agent.org.settings` event with
+originator `system` in the target organization (carrying no hub-owner label)
+and an IDs-only `agent.governance.hub_recovery` audit event in `default`.
+Only a rehearsal store has a second organization today.
 
 ## Authority checks
 

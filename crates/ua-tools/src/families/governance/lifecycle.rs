@@ -121,7 +121,7 @@ use ua_core::names::{self, NameKind};
 use ua_org::authz::{Authority, Authz, OrgRole, require_org_operator};
 
 pub const CHANNEL: &str = "agent.lifecycle";
-pub const HUB_RECOVERY_CHANNEL: &str = "agent.governance.hub_recovery";
+pub use ua_org::members::HUB_RECOVERY_CHANNEL;
 const MAX_OWNER: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
