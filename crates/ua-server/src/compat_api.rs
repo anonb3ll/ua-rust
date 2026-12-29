@@ -206,8 +206,11 @@ async fn all_tasks(
             args.insert("cursor".into(), json!(c));
         }
         match state.registry.call(&state.hub, caller, "task_list", Value::Object(args)).await {
-            Ok(v) => {
-                out.extend(v.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default());
+            Ok(mut v) => {
+                // Taken, not cloned: a page holds up to 500 rows.
+                if let Some(Value::Array(rows)) = v.get_mut("tasks").map(Value::take) {
+                    out.extend(rows);
+                }
                 cursor = v.get("next_cursor").and_then(Value::as_str).map(str::to_string);
                 if cursor.is_none() {
                     return (out, None, false);
@@ -312,7 +315,7 @@ async fn tasks_view(
             extra.insert("project".into(), json!(p));
         }
         let (done, e, t) = all_tasks(&state, &caller, "done", &extra).await;
-        out["completed"] = json!(done);
+        out["completed"] = Value::Array(done);
         out["completed_after"] = json!(after);
         out["completed_truncated"] = json!(t);
         if let Some(e) = e {
@@ -1496,18 +1499,20 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
         .iter()
         .map(|(status, label)| {
             let cards = columns.remove(status).unwrap_or_default();
-            json!({
+            let mut column = json!({
                 "status": status,
                 "label": label,
                 "count": cards.len(),
-                "cards": cards,
                 "hidden_by_default": *status == "cancelled",
-            })
+            });
+            // Moved in, here and below: `json!` copies a value it names, and
+            // these hold every card.
+            column["cards"] = Value::Array(cards);
+            column
         })
         .collect();
     let mut out = json!({
         "as_of": ts_from_s(now),
-        "columns": column_rows,
         "swimlane_by": swimlane_by,
         "wip": { "lanes": wip_lanes, "agents": wip_agents, "agent_cap": null },
         "alerts": [],
@@ -1526,6 +1531,7 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
             "done_window_days": DONE_WINDOW_DAYS,
         },
     });
+    out["columns"] = Value::Array(column_rows);
     if !errors.is_empty() {
         out["error"] = json!(errors.join("; "));
         out["errors"] = json!(errors);

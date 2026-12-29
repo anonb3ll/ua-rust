@@ -1026,3 +1026,51 @@ async fn doctor_reports_policy_capture_and_drift_without_leaking_to_other_organi
         assert!(!b_drifted_text.contains(hidden), "{hidden} in {b_drifted_text}");
     }
 }
+
+#[tokio::test]
+async fn metrics_snapshot_and_doctor_report_wal_peak_for_default_org_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::for_home(dir.path().join("home"));
+    let hub = Hub::open(cfg).unwrap();
+    add_org_b(&hub);
+    let reg = builtin_registry();
+    let default_caller = agent("lead-1", Profile::Lead);
+    let other = org_b_lead();
+
+    // Generate WAL activity, then truncate the WAL back to 0 bytes so peak > current.
+    for i in 0..20 {
+        call(&reg, &hub, &default_caller, "task_add", json!({ "title": format!("wal-peak-{i}") })).await;
+    }
+    let before = call(&reg, &hub, &default_caller, "metrics_snapshot", json!({})).await;
+    let wal_before = before["wal_bytes"].as_u64().expect("default org sees wal_bytes");
+    let peak_before = before["wal_peak_bytes"].as_u64().expect("default org sees wal_peak_bytes");
+    assert!(wal_before > 0, "expected non-empty WAL after writes: {before}");
+    assert!(peak_before >= wal_before, "peak must be >= current: {before}");
+
+    let (busy, _, _) = hub.db().checkpoint_truncate().unwrap();
+    assert!(!busy);
+
+    let after = call(&reg, &hub, &default_caller, "metrics_snapshot", json!({})).await;
+    assert_eq!(after["wal_bytes"].as_u64(), Some(0), "WAL truncated to 0: {after}");
+    assert!(
+        after["wal_peak_bytes"].as_u64().unwrap() >= peak_before,
+        "peak must survive WAL truncation: {after}"
+    );
+
+    let doc = call(&reg, &hub, &default_caller, "system_doctor", json!({})).await;
+    let db_stats = &doc["database"];
+    let doc_wal = db_stats["wal_bytes"].as_u64().expect("database.wal_bytes present");
+    let doc_peak = db_stats["wal_peak_bytes"].as_u64().expect("database.wal_peak_bytes present");
+    assert!(doc_peak >= peak_before && doc_peak > doc_wal, "{doc}");
+    assert!(check(&doc, "database")["detail"].as_str().unwrap().contains("bytes since start"), "{doc}");
+
+    // Non-default organization omits shared-hub wal_* fields from metrics_snapshot
+    // while keeping db_size_bytes.
+    let other_metrics = call(&reg, &hub, &other, "metrics_snapshot", json!({})).await;
+    assert!(other_metrics["db_size_bytes"].as_i64().unwrap() > 0, "{other_metrics}");
+    assert!(other_metrics.get("wal_bytes").is_none(), "non-default org must omit wal_bytes: {other_metrics}");
+    assert!(
+        other_metrics.get("wal_peak_bytes").is_none(),
+        "non-default org must omit wal_peak_bytes: {other_metrics}"
+    );
+}

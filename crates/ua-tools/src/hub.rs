@@ -296,7 +296,7 @@ impl Hub {
         Self::from_parts(cfg, db, profiles)
     }
 
-    /// Base hub profile catalog (10 built-ins + `[profile_definitions.<name>]`).
+    /// Base hub profile catalog (11 built-ins + `[profile_definitions.<name>]`).
     pub fn profile_catalog(&self) -> &ua_core::ProfileCatalog {
         &self.inner.profiles
     }

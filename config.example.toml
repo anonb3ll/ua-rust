@@ -365,8 +365,9 @@ export_timeout_ms = 5000
 sample_ratio = 1.0
 
 # Default profile per identity. Unlisted identities get "developer". Profiles:
-# coordinator, lead, developer, reviewer, operator, research, acp-session,
-# remote-vault-curator, remote-assistant, public (see docs/policy.md).
+# coordinator, lead, approver, developer, reviewer, operator, research,
+# acp-session, remote-vault-curator, remote-assistant, public (see
+# docs/policy.md).
 [profiles]
 operator = "operator"
 lead-1 = "lead"

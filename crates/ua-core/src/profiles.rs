@@ -24,13 +24,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// `ua-tools/src/families/continuity/queue.rs` with zero `profiles.json` edits).
 const OPERATOR_DENIED_COORD_ACTIONS: &[&str] = &["queue_park", "queue_fold", "queue_unpark"];
 
-/// Session profile identifier: one of the 10 compiled built-in profiles or a
+/// Session profile identifier: one of the 11 compiled built-in profiles or a
 /// validated user-defined slug (`Profile::Custom(slug)`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Profile {
     Developer,
     /// The developer surface plus review and verification tools.
     Lead,
+    /// The lead surface plus deciding approvals (task #3448). Which person may
+    /// decide which approval stays `approval_resolve`'s own check.
+    Approver,
     /// Reads and reviews; cannot write files, claim work or delegate.
     Reviewer,
     /// Every tool; the built-in unrestricted profile.
@@ -64,9 +67,10 @@ impl<'de> Deserialize<'de> for Profile {
 }
 
 impl Profile {
-    pub const ALL: [Profile; 10] = [
+    pub const ALL: [Profile; 11] = [
         Profile::Developer,
         Profile::Lead,
+        Profile::Approver,
         Profile::Reviewer,
         Profile::Coordinator,
         Profile::Operator,
@@ -91,6 +95,7 @@ impl Profile {
         match self {
             Profile::Developer => "developer",
             Profile::Lead => "lead",
+            Profile::Approver => "approver",
             Profile::Reviewer => "reviewer",
             Profile::Coordinator => "coordinator",
             Profile::Operator => "operator",
@@ -108,16 +113,23 @@ impl Profile {
         matches!(self, Profile::AcpSession)
     }
 
-    /// True iff this is one of the 10 compiled built-in profiles.
+    /// True iff this is one of the 11 compiled built-in profiles.
     pub fn is_builtin(&self) -> bool {
         !matches!(self, Profile::Custom(_))
     }
 
     /// True iff this built-in profile contributes to a non-default
     /// organization's custom-profile upper-bound ceiling (every built-in
-    /// except `coordinator`, `operator`, and `acp-session`).
+    /// except `approver`, `coordinator`, `operator`, and `acp-session`).
     pub fn is_non_default_ceiling_builtin(&self) -> bool {
-        !matches!(self, Profile::Coordinator | Profile::Operator | Profile::AcpSession | Profile::Custom(_))
+        !matches!(
+            self,
+            Profile::Approver
+                | Profile::Coordinator
+                | Profile::Operator
+                | Profile::AcpSession
+                | Profile::Custom(_)
+        )
     }
 
     /// True iff `name` is one of the 5 reserved legacy compatibility aliases.
@@ -240,6 +252,7 @@ impl Profile {
         name.parse::<Profile>().ok().map(|p| match p {
             Profile::Developer => "developer",
             Profile::Lead => "lead",
+            Profile::Approver => "approver",
             Profile::Reviewer => "reviewer",
             Profile::Coordinator => "coordinator",
             Profile::Operator => "operator",
@@ -252,7 +265,7 @@ impl Profile {
         })
     }
 
-    /// Declarative built-in constraints for the 10 compiled defaults
+    /// Declarative built-in constraints for the 11 compiled defaults
     /// (`docs/profiles.md` §3).
     pub fn builtin_constraints(&self) -> ProfileConstraints {
         match self {
@@ -278,6 +291,7 @@ impl Profile {
             Profile::Coordinator => true,
             Profile::Developer => !s.developer_denied.contains(tool),
             Profile::Lead => s.lead_extra.contains(tool) || !s.developer_denied.contains(tool),
+            Profile::Approver => s.approver_extra.contains(tool) || Profile::Lead.allows_tool(tool),
             Profile::Reviewer => tool != "crew_intervene" && !s.reviewer_denied.contains(tool),
             Profile::Operator => s.operator_allowed.contains(tool),
             Profile::Research => s.research_allowed.contains(tool),
@@ -347,6 +361,7 @@ impl Profile {
         vec![
             ("DEVELOPER_DENIED_TOOLS", &s.developer_denied),
             ("LEAD_EXTRA_TOOLS", &s.lead_extra),
+            ("APPROVER_EXTRA_TOOLS", &s.approver_extra),
             ("REVIEWER_DENIED_TOOLS", &s.reviewer_denied),
             ("RESEARCH_ALLOWED_TOOLS", &s.research_allowed),
             ("OPERATOR_ALLOWED_TOOLS", &s.operator_allowed),
@@ -1096,7 +1111,7 @@ impl ProfileCatalog {
         Ok(())
     }
 
-    /// Compile all 10 built-in profiles plus `[profile_definitions.<name>]`
+    /// Compile all 11 built-in profiles plus `[profile_definitions.<name>]`
     /// validated strictly against `universe` (fail closed on unknown tools,
     /// unknown actions, `read_only_only` violations, cycles, or reserved names).
     pub fn compile(defs: &BTreeMap<String, ProfileDef>, universe: ToolUniverse) -> Result<Self, String> {
@@ -1629,7 +1644,7 @@ impl ProfileCatalog {
         self.profiles.get(id.as_str())
     }
 
-    /// Resolve one of the 10 untouched compiled built-in profiles.
+    /// Resolve one of the 11 untouched compiled built-in profiles.
     pub fn resolve_builtin(&self, id: &ProfileId) -> Option<&ResolvedProfile> {
         self.builtins.get(id.as_str())
     }
@@ -1639,7 +1654,7 @@ impl ProfileCatalog {
     /// When this catalog was built via [`Self::with_org_overlay`] for `org_id`,
     /// resolves against that organization's overlaid profiles; when this is the
     /// hub base catalog, default organization sees `[profile_definitions]` and
-    /// any non-default organization sees only the 10 compiled built-ins.
+    /// any non-default organization sees only the 11 compiled built-ins.
     pub fn resolve_for_org(&self, org_id: &str, id: &ProfileId) -> Option<&ResolvedProfile> {
         if self.org_id.as_deref() == Some(org_id) || (self.org_id.is_none() && org_id == crate::DEFAULT_ORG) {
             self.profiles.get(id.as_str())
@@ -1876,6 +1891,7 @@ fn compile_custom_def(
 struct RawSets {
     developer_denied_tools: BTreeSet<String>,
     lead_extra_tools: BTreeSet<String>,
+    approver_extra_tools: BTreeSet<String>,
     reviewer_denied_tools: BTreeSet<String>,
     research_allowed_tools: BTreeSet<String>,
     operator_allowed_tools: BTreeSet<String>,
@@ -1891,6 +1907,7 @@ struct RawSets {
 struct Sets {
     developer_denied: BTreeSet<String>,
     lead_extra: BTreeSet<String>,
+    approver_extra: BTreeSet<String>,
     reviewer_denied: BTreeSet<String>,
     research_allowed: BTreeSet<String>,
     operator_allowed: BTreeSet<String>,
@@ -1908,6 +1925,7 @@ static SETS: LazyLock<Sets> = LazyLock::new(|| {
     Sets {
         developer_denied: raw.developer_denied_tools,
         lead_extra: raw.lead_extra_tools,
+        approver_extra: raw.approver_extra_tools,
         reviewer_denied: raw.reviewer_denied_tools,
         research_allowed: raw.research_allowed_tools,
         operator_allowed: raw.operator_allowed_tools,
@@ -2029,6 +2047,23 @@ mod tests {
             assert!(!p.allows_tool("relay_manage"), "{p} must not see relay_manage");
         }
         assert!(Profile::Coordinator.allows_tool("relay_manage"));
+    }
+
+    #[test]
+    fn an_approver_is_a_lead_who_decides_approvals_and_nothing_more() {
+        let tools: BTreeSet<&String> = Profile::tool_lists().into_iter().flat_map(|(_, l)| l).collect();
+        let differ: Vec<&str> = tools
+            .iter()
+            .filter(|t| Profile::Approver.allows_tool(t) != Profile::Lead.allows_tool(t))
+            .map(|t| t.as_str())
+            .collect();
+        assert_eq!(differ, ["approval_resolve"]);
+        assert!(Profile::Approver.allows_tool("approval_resolve"));
+        assert!(Profile::Approver.org_assignable());
+        assert!(
+            !Profile::Approver.is_non_default_ceiling_builtin(),
+            "an organization's own profiles must not reach approval_resolve through this one"
+        );
     }
 
     #[test]

@@ -610,7 +610,7 @@ async fn non_default_org_ignores_default_org_overrides_and_custom_profiles() {
     let def_custom = org_agent(DEFAULT_ORG, "def-custom", Profile::Custom("triage-readonly".into()));
     assert!(reg.call(&hub, &def_custom, "task_list", json!({})).await.is_ok());
 
-    // Non-default org (`org-b`) resolves strictly against the 10 compiled built-ins:
+    // Non-default org (`org-b`) resolves strictly against the 11 compiled built-ins:
     // 1. Widened default-org `public` override never reaches `org-b`.
     let b_pub = org_agent("org-b", "b-pub", Profile::Public);
     assert!(!hub.allows_tool(&b_pub, "memory_search"));

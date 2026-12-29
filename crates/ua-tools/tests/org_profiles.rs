@@ -303,6 +303,39 @@ async fn non_default_org_ceiling_enforced_at_commit_and_resolution_time() {
     );
 }
 
+/// Task #3448: an organization's own profile named `approver` replaces the
+/// built-in one, and stays below the ceiling, so it never carries
+/// `approval_resolve`.
+#[tokio::test]
+async fn an_organizations_own_approver_profile_replaces_the_built_in_one() {
+    let (hub, reg) = test_hub();
+    let (alice, bob) = seed_org_with_two_owners(&hub, "org-d", &["coordinator", "approver", "lead"]);
+    let approver = Caller { profile: Profile::Approver, ..bob.clone() };
+    assert!(hub.allows_tool(&approver, "approval_resolve"));
+
+    for definition in [
+        json!({ "extends": "approver" }),
+        json!({ "mode": "allow_list", "allow_tools": ["task_list", "approval_resolve"] }),
+    ] {
+        let args = json!({ "name": "approver", "definition": definition });
+        let err = reg.call(&hub, &alice, "profile_definition_put", args.clone()).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{args}: {err:?}");
+    }
+
+    let args = json!({
+        "name": "approver",
+        "definition": { "mode": "allow_list", "allow_tools": ["task_list", "profile_status"] }
+    });
+    approve_and_retry(&hub, &reg, &alice, &bob, "profile_definition_put", args).await;
+    assert!(hub.allows_tool(&approver, "task_list"));
+    assert!(!hub.allows_tool(&approver, "approval_resolve"));
+    let err = reg
+        .call(&hub, &approver, "approval_resolve", json!({ "id": 1, "decision": "approve" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+}
+
 #[tokio::test]
 async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fail_closed() {
     let (hub, reg) = test_hub();
@@ -353,7 +386,7 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
         &alice,
         &bob,
         "org_settings_update",
-        json!({ "allowed_profiles": ["developer", "reviewer", "public", "narrow-bound"] }),
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "approver", "narrow-bound"] }),
     )
     .await;
 
@@ -633,7 +666,7 @@ async fn two_broken_profiles_can_be_repaired_individually_by_put_rollback_and_de
         &alice,
         &bob,
         "org_settings_update",
-        json!({ "allowed_profiles": ["developer", "reviewer", "public"] }),
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "approver"] }),
     )
     .await;
 
@@ -908,7 +941,7 @@ async fn allowed_profiles_admission_referential_safety_and_rollback() {
         &alice,
         &bob,
         "org_settings_update",
-        json!({ "allowed_profiles": ["developer", "reviewer", "public", "triage-only"] }),
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "approver", "triage-only"] }),
     )
     .await;
     assert_eq!(admitted["changed"], true);
@@ -936,7 +969,7 @@ async fn allowed_profiles_admission_referential_safety_and_rollback() {
         &alice,
         &bob,
         "org_settings_update",
-        json!({ "allowed_profiles": ["developer", "reviewer", "public"] }),
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "approver"] }),
     )
     .await;
     assert_eq!(rem_in_use.reason_code(), Some("profile_in_use"), "{rem_in_use:?}");
@@ -959,7 +992,7 @@ async fn allowed_profiles_admission_referential_safety_and_rollback() {
         &alice,
         &bob,
         "org_settings_update",
-        json!({ "allowed_profiles": ["developer", "reviewer", "public"] }),
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "approver"] }),
     )
     .await;
     let deleted = approve_and_retry(
@@ -1251,7 +1284,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         &alice,
         &bob,
         "org_settings_update",
-        json!({ "allowed_profiles": ["developer", "reviewer", "public", "triage-narrow"] }),
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "approver", "triage-narrow"] }),
     )
     .await;
     let ok =

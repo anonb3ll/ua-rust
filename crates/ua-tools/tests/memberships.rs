@@ -735,6 +735,12 @@ async fn org_create_is_closed_outside_a_rehearsal_store() {
         "org_owner:acme-owner",
         "the named user is the only member; the creator gets none"
     );
+    // Task #3448: the default list lets the owner decide approvals.
+    let owner_profile = {
+        let (org, op) = (org.clone(), op.clone());
+        hub.db().read(move |c| ua_tools::people::resolve_person_profile(c, &org, &op)).unwrap()
+    };
+    assert_eq!(owner_profile, ua_core::Profile::Approver);
 
     // Task #3096: `org_create` rejects non-org-assignable profiles (`operator`
     // and `acp-session`) in `allowed_profiles`.

@@ -10,7 +10,8 @@ disk).
 ## Try a first task with two assistants
 
 Start in **Inbox** when there are no pending decisions, or open
-`/ui/work?example=welcome`. The example is an editable invitation for
+`/ui/app/work?example=welcome` (legacy `/ui/work?example=welcome` redirects
+there). The example is an editable invitation for
 volunteers. Previewing it creates nothing. Choose **Create task** to save
 a real task in the workspace. A rejected form keeps your draft in the
 response, with recognized secrets removed. A request held for approval
@@ -41,8 +42,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Page | Path | What it shows and does |
 |---|---|---|
 | Needs you | `/ui/app/approvals`, `/ui/app/approvals/{id}` | The queue of approvals, questions and tasks that wait for the signed-in person (`coordination_manage` `needs_you`; questions are answered in place), then the React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, what a pending `task_delete` would remove and what the requester says it is doing, separate attestation receipt strip, and live SSE updates. |
-| Work | `/ui/work` | Task board grouped by status, filtered by project, priority and search; a form to create a task. |
-| Task | `/ui/tasks/{id}` | Detail with notes, comments and dependencies; update fields, append a note, comment, add or remove a dependency. |
+| Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
 | Plans | `/ui/plans`, `/ui/plans/{id}` | Plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. |
 | Delegation | `/ui/delegations/{id}` | One delegation's fields and spec. |
 | Agents | `/ui/agents` | The roster with liveness and live sessions. |
@@ -207,12 +207,13 @@ UI prints JSON.
   `/ui/kg/review`, and `/ui/kg/graph` remain available as fallback).
 
 Every Control Center navigation screen now has a React view under `/ui/app`;
-classic `/ui/work`, `/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`,
-`/ui/delegations/{id}`, `/ui/agents`, `/ui/messages`, `/ui/runs`,
-`/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
-`/ui/computations`, `/ui/computations/{id}`, `/ui/activity`, `/ui/kg`,
-`/ui/kg/entities/{id}`, `/ui/kg/review`, and `/ui/kg/graph` remain available
-as fallbacks until retired.
+classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, and `/ui/tasks/{id}`
+answer `302 Found` to their `/ui/app` views; classic `/ui/plans`,
+`/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/agents`, `/ui/messages`,
+`/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`,
+`/ui/memory/{id}`, `/ui/computations`, `/ui/computations/{id}`,
+`/ui/activity`, `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, and
+`/ui/kg/graph` remain available as fallbacks until retired.
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so

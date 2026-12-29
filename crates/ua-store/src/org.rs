@@ -12,6 +12,8 @@
 //! inside this module. A write runs on the caller's [`WriteTx`] so the row and
 //! its ledger event commit in one transaction.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -61,6 +63,72 @@ BEGIN SELECT RAISE(ABORT, 'organizations are suspended, never deleted'); END;
 /// narrower set a new organization starts with).
 const DEFAULT_ORG_PROFILES: &str = "[\"public\",\"remote-assistant\",\"remote-vault-curator\",\"research\",\
      \"acp-session\",\"operator\",\"reviewer\",\"developer\",\"lead\",\"coordinator\"]";
+
+/// The `allowed_profiles` a new organization starts with (`org_create`).
+pub const NEW_ORG_PROFILES: &[&str] = &[
+    "public",
+    "remote-assistant",
+    "research",
+    "acp-session",
+    "reviewer",
+    "developer",
+    "lead",
+    APPROVER_PROFILE,
+];
+
+/// The `allowed_profiles` column's own default (`ua-org`'s `orgs` table): the
+/// list an organization was created with before [`APPROVER_PROFILE`]. It is
+/// history, so it never follows a later change of [`NEW_ORG_PROFILES`].
+const COLUMN_DEFAULT_PROFILES: &[&str] =
+    &["public", "remote-assistant", "research", "acp-session", "reviewer", "developer", "lead"];
+
+/// The lead surface plus `approval_resolve` (task #3448): what lets an
+/// `org_owner` use the approvals the role already gives.
+const APPROVER_PROFILE: &str = "approver";
+
+/// `organization.v2.approver_profile`: allow [`APPROVER_PROFILE`] in every
+/// organization whose `allowed_profiles` is still a list the hub wrote, in
+/// any order: the column's default, or the default organization's every
+/// profile. A list somebody chose stays as it is
+/// (`docs/organization.md`, *Organization settings*).
+pub const APPROVER_PROFILE_PART: Procedure = Procedure {
+    name: "organization.v2.approver_profile",
+    version: 1,
+    standalone: false,
+    run: allow_approver_profile,
+    args: &[],
+};
+
+fn allow_approver_profile(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+    let seeded: BTreeSet<String> = serde_json::from_str(DEFAULT_ORG_PROFILES)?;
+    let column_default: BTreeSet<String> = COLUMN_DEFAULT_PROFILES.iter().map(|p| p.to_string()).collect();
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id, allowed_profiles FROM orgs ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut ran = Vec::new();
+    for (id, raw) in rows {
+        // A list that does not read as names is not one the hub wrote.
+        let Ok(mut list) = serde_json::from_str::<Vec<String>>(&raw) else { continue };
+        let set: BTreeSet<String> = list.iter().map(|p| p.trim().to_string()).collect();
+        let untouched = if id == DEFAULT_ORG { set == seeded } else { set == column_default };
+        if !untouched {
+            continue;
+        }
+        list.push(APPROVER_PROFILE.to_string());
+        let new = serde_json::to_string(&list)?;
+        conn.execute("UPDATE orgs SET allowed_profiles = ?1 WHERE id = ?2", params![new, id])?;
+        ran.push(format!(
+            "UPDATE orgs SET allowed_profiles = {} WHERE id = {};",
+            sql_literal(&new),
+            sql_literal(&id)
+        ));
+    }
+    if ran.is_empty() {
+        ran.push("-- no organization still holds a list the hub wrote".to_string());
+    }
+    Ok(ran.join("\n"))
+}
 
 const SEED_SQL: &str = "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, \
      memory_default_visibility, created_at) VALUES (?1, ?1, 'Default organization', 'active', ?2, 'org', ?3)";
@@ -1570,6 +1638,38 @@ mod tests {
             generated.contains(created_at.as_str()) && generated.contains("CREATE TABLE orgs"),
             "{generated}"
         );
+    }
+
+    /// Task #3448: only a list the hub wrote gains the `approver` profile.
+    #[test]
+    fn the_approver_profile_reaches_organizations_that_never_chose_a_list() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(ORGS_SQL).unwrap();
+        conn.execute(SEED_SQL, (DEFAULT_ORG, DEFAULT_ORG_PROFILES, "2026-01-01T00:00:00+00:00")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO orgs (id, slug, display_name, created_at) VALUES ('untouched', 'u', 'U', 'x'); \
+             INSERT INTO orgs (id, slug, display_name, created_at, allowed_profiles) VALUES \
+             ('sorted', 's', 'S', 'x', '[\" acp-session\",\"developer\",\"lead\",\"public\",\"remote-assistant\",\"research\",\"reviewer\"]'), \
+             ('chosen', 'c', 'C', 'x', '[\"developer\",\"lead\"]'), \
+             ('widened', 'w', 'W', 'x', '[\"public\",\"remote-assistant\",\"research\",\"acp-session\",\"reviewer\",\"developer\",\"lead\",\"coordinator\"]'), \
+             ('odd', 'o', 'O', 'x', '[1]');",
+        )
+        .unwrap();
+        let list = |id: &str| -> String {
+            conn.query_row("SELECT allowed_profiles FROM orgs WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        let record = allow_approver_profile(&conn, &[]).unwrap();
+        for id in [DEFAULT_ORG, "untouched", "sorted"] {
+            assert!(list(id).ends_with(",\"approver\"]"), "{id}: {}", list(id));
+            assert!(record.contains(&format!("WHERE id = '{id}'")), "{record}");
+        }
+        assert_eq!(list("untouched"), serde_json::to_string(NEW_ORG_PROFILES).unwrap());
+        assert_eq!(list("chosen"), "[\"developer\",\"lead\"]");
+        assert!(list("widened").ends_with(",\"coordinator\"]"), "{}", list("widened"));
+        assert_eq!(list("odd"), "[1]");
+
+        let again = allow_approver_profile(&conn, &[]).unwrap();
+        assert!(again.starts_with("--"), "a second run changes nothing: {again}");
     }
 
     #[test]
