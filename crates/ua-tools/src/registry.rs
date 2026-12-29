@@ -633,6 +633,16 @@ fn permitted<F: Future>(permit: Option<&Arc<Permit>>, fut: F) -> impl Future<Out
     held(permit.cloned().map(|p| p as Hold), fut)
 }
 
+/// What an adapter takes an organization's budget for ([`Registry::org_permit`]).
+#[derive(Clone, Copy)]
+pub enum Spend<'a> {
+    /// The call it is about to make, at that call's own price.
+    Call { name: &'a str, args: &'a Value },
+    /// A request of several calls, or of work that is no call: `work` is what
+    /// the strongest of them needs. `operation` names it in the permit.
+    Work { operation: &'a str, work: Work },
+}
+
 impl SpawnedCallScope {
     fn capture() -> Self {
         Self::capture_with_cancel(CANCEL_SCOPE.try_with(Clone::clone).ok().flatten())
@@ -1876,24 +1886,47 @@ impl Registry {
         result
     }
 
-    /// Take the organization's budget for a call of `name` before running
-    /// it, for an adapter that does work of its own first (after
-    /// authentication, before anything expensive). Run that work and the
-    /// call inside [`ua_store::hold::scope`] with the permit: the call then
-    /// rides on it and is not charged again. [`Registry::call`] takes the
-    /// same permit itself when none is held, so an adapter with nothing to
-    /// do first needs neither.
+    /// Take the budget of one request of `caller`'s organization, for an
+    /// adapter that does work of its own before a call or makes several
+    /// (after authentication, before anything expensive). Keep the permit
+    /// until the work ends: inside [`ua_store::hold::scope`] with it, every
+    /// call it covers rides on it and is not charged again. An adapter that
+    /// makes one plain [`Registry::call`] needs nothing: the call takes the
+    /// same permit itself.
     ///
-    /// `Ok(None)` when limits are off, for an exempt control and for the hub
-    /// itself. See [`Hub::org_permit`] for the refusals.
-    pub fn org_permit(
+    /// The organization is checked first, exactly as a call checks it, so one
+    /// that is unknown or suspended never gets a budget. Refuses with
+    /// [`crate::org_limits::ORGANIZATION_LIMITED`] or
+    /// [`crate::org_limits::ORGANIZATION_LIMITS_UNAVAILABLE`], with nothing
+    /// written.
+    ///
+    /// `Ok(None)` when limits are off, for the hub itself, and for a call
+    /// that is an exempt control, takes its budget in its own handler, or
+    /// names no tool (the call itself then answers, uncharged).
+    pub async fn org_permit(
         &self,
         hub: &Hub,
         caller: &Caller,
-        name: &str,
-        args: &Value,
+        spend: Spend<'_>,
     ) -> UaResult<Option<Arc<Permit>>> {
-        self.org_permit_for(hub, caller, name, args, false)
+        if matches!(hub.org_limits(), Limits::Off) || admission::hub_internal(caller) {
+            return Ok(None);
+        }
+        match spend {
+            Spend::Work { operation, work } => {
+                // Whether an auditor may write is each call's to refuse.
+                require_caller_org(hub, caller, true).await?;
+                admission::acquire(&hub.org_limits(), caller, operation, work)
+            }
+            Spend::Call { name, args } => {
+                let Some(def) = self.tools.get(name) else { return Ok(None) };
+                if !matches!(admission::classify(self, name, args).1, Admission::Charged(_)) {
+                    return Ok(None);
+                }
+                require_caller_org(hub, caller, def.read_only).await?;
+                self.org_permit_for(hub, caller, name, args, false)
+            }
+        }
     }
 
     /// With `filing`, the call is not made but an approval for it is filed,
@@ -1912,6 +1945,10 @@ impl Registry {
         }
         match admission::classify(self, name, args) {
             (_, Admission::Control) => Ok(None),
+            (_, Admission::SelfAdmitting) if !filing => Ok(None),
+            (operation, Admission::SelfAdmitting) => {
+                admission::acquire(&limits, caller, &operation, Work::Write)
+            }
             (operation, Admission::Charged(work)) => {
                 let work = if filing { Work::Write } else { work };
                 admission::acquire(&limits, caller, &operation, work)
@@ -2586,6 +2623,9 @@ async fn record_call<T>(
 ) {
     let outcome = match result {
         Ok(_) => "ok",
+        Err(e) if admission::refused_by_handler(tool.action_tool.unwrap_or(tool.tool), e) => {
+            return release_reservation(reservation).await;
+        }
         Err(e) => e.code(),
     };
     record_call_outcome(hub, caller, tool, started_at, elapsed, outcome, reservation, page).await;

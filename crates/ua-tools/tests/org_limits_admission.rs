@@ -16,7 +16,7 @@ use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, Ua
 use ua_store::hold::Hold;
 use ua_tools::approvals::with_verified_session_anchor;
 use ua_tools::org_limits::{Clock, ORGANIZATION_LIMITED, ORGANIZATION_LIMITS_UNAVAILABLE, Permit, Work};
-use ua_tools::{Hub, Registry, builtin_registry};
+use ua_tools::{Hub, Registry, Spend, builtin_registry};
 
 const LIMITED: Option<&str> = Some(ORGANIZATION_LIMITED);
 const UNAVAILABLE: Option<&str> = Some(ORGANIZATION_LIMITS_UNAVAILABLE);
@@ -157,17 +157,27 @@ impl Harness {
         self.call(who, "coordination_manage", json!({ "action": action, "params": params })).await
     }
 
-    fn take(&self, who: &Caller, work: Work) -> Option<Arc<Permit>> {
-        let permit = self.hub.org_permit(who, "held", work).unwrap();
+    /// The permit of one whole request.
+    async fn try_take(&self, who: &Caller, work: Work) -> Result<Option<Arc<Permit>>, UaError> {
+        self.reg.org_permit(&self.hub, who, Spend::Work { operation: "held", work }).await
+    }
+
+    /// The permit an adapter takes ahead of one call.
+    async fn ahead(&self, who: &Caller, name: &str, args: Value) -> Option<Arc<Permit>> {
+        self.reg.org_permit(&self.hub, who, Spend::Call { name, args: &args }).await.unwrap()
+    }
+
+    async fn take(&self, who: &Caller, work: Work) -> Option<Arc<Permit>> {
+        let permit = self.try_take(who, work).await.unwrap();
         assert!(permit.is_some(), "limits are off");
         permit
     }
 
     /// Spend every token the organization has; how many requests it had.
-    fn drain(&self, who: &Caller) -> u32 {
+    async fn drain(&self, who: &Caller) -> u32 {
         let mut spent = 0;
         loop {
-            match self.hub.org_permit(who, "drain", Work::Read) {
+            match self.try_take(who, Work::Read).await {
                 Ok(permit) => assert!(permit.is_some(), "limits are off"),
                 Err(e) => {
                     assert_eq!(e.reason_code(), LIMITED);
@@ -326,7 +336,7 @@ async fn limits_that_are_off_change_no_output_and_no_row() {
         let me = dev();
         assert!(h.hub.org_limits_usage(&me).is_none());
         assert!(h.hub.org_limits_fault().is_none());
-        assert!(h.reg.org_permit(&h.hub, &me, "task_add", &json!({ "title": "x" })).unwrap().is_none());
+        assert!(h.ahead(&me, "task_add", json!({ "title": "x" })).await.is_none());
     }
 }
 
@@ -383,13 +393,13 @@ async fn a_refused_call_writes_nothing_and_spends_no_approval() {
 
     // Slots first, while there are tokens: one running write holds the write
     // slot, then one more call holds the last call slot.
-    let write = h.take(&me, Work::Write);
+    let write = h.take(&me, Work::Write).await;
     refuses_without_a_trace(&h, &me, &approved, &unasked, "writes_in_flight").await;
-    let read = h.take(&me, Work::Read);
+    let read = h.take(&me, Work::Read).await;
     refuses_without_a_trace(&h, &me, &approved, &unasked, "in_flight").await;
     assert_eq!(h.err(&me, "task_list", json!({})).await.reason_code(), LIMITED);
     drop((write, read));
-    h.drain(&me);
+    h.drain(&me).await;
     refuses_without_a_trace(&h, &me, &approved, &unasked, "requests").await;
 
     // The approval is still there to spend.
@@ -422,7 +432,7 @@ async fn one_organization_cannot_spend_or_see_anothers_budget() {
     add_org(&h.hub, "org-b", "active");
     let (a, b) = (dev_in("org-a"), dev_in("org-b"));
     h.advance(5);
-    let _slots = (h.take(&a, Work::Write), h.take(&a, Work::Read));
+    let _slots = (h.take(&a, Work::Write).await, h.take(&a, Work::Read).await);
     let e = h.err(&a, "task_add", json!({ "title": "x" })).await;
     assert_eq!(e.reason_code(), LIMITED);
     assert!(!format!("{e:?}").contains("org-"), "a refusal names an organization: {e:?}");
@@ -435,7 +445,7 @@ async fn one_organization_cannot_spend_or_see_anothers_budget() {
     let (of_a, of_b) = (h.hub.org_limits_usage(&a).unwrap(), h.hub.org_limits_usage(&b).unwrap());
     assert_eq!((of_a.in_flight, of_a.refused["in_flight"]), (2, 2));
     assert_eq!((of_b.in_flight, of_b.refused.len()), (0, 0));
-    assert_eq!(h.drain(&b), 3, "org-b paid for its own two calls only");
+    assert_eq!(h.drain(&b).await, 3, "org-b paid for its own two calls only");
 }
 
 // ---------------------------------------------------------------------------
@@ -497,9 +507,9 @@ async fn controls_answer_with_every_token_and_slot_spent() {
     let to_deny = pending(&h.err(&me, "task_delete", json!({ "id": task })).await);
     let to_approve = pending(&h.err(&me, "task_delete", json!({ "id": extra })).await);
 
-    h.drain(&me);
+    h.drain(&me).await;
     h.advance(1);
-    let slot = h.take(&me, Work::Write);
+    let slot = h.take(&me, Work::Write).await;
     assert_eq!(add("three").await.unwrap_err().reason_code(), LIMITED);
     assert_eq!(h.err(&op, "task_list", json!({})).await.reason_code(), LIMITED, "a person's work is charged");
 
@@ -542,16 +552,16 @@ async fn a_routed_action_costs_one_request_and_one_slot() {
     let me = dev();
     h.advance(3);
     h.ok(&me, "plan_manage", json!({ "action": "list" })).await;
-    assert_eq!(h.drain(&me), 2);
+    assert_eq!(h.drain(&me).await, 2);
     h.advance(3);
     let lead = caller("lead-1", ActorKind::Agent, Profile::Coordinator, DEFAULT_ORG);
     let e = h.coordinate(&lead, "handoff", json!({})).await.unwrap_err();
     assert_eq!(e.code(), "invalid_argument", "{e:?}");
-    assert_eq!(h.drain(&me), 2, "a call refused after admission still costs its request");
+    assert_eq!(h.drain(&me).await, 2, "a call refused after admission still costs its request");
     h.advance(3);
     h.ok(&me, "goal_manage", json!({ "action": "list" })).await;
     h.ok(&me, "task_add", json!({ "title": "x" })).await;
-    assert_eq!(h.drain(&me), 1);
+    assert_eq!(h.drain(&me).await, 1);
     assert_eq!(h.running(&me), (0, 0));
 }
 
@@ -565,7 +575,7 @@ async fn a_profile_or_policy_refusal_has_spent_one_request() {
     assert_eq!(h.err(&reviewer, "delegate", json!({})).await.reason_code(), Some("profile_denied"));
     assert_eq!(h.err(&me, "profile_status", json!({})).await.reason_code(), Some("policy_deny"));
     assert_eq!(h.running(&me), (0, 0));
-    assert_eq!(h.drain(&me), 3);
+    assert_eq!(h.drain(&me).await, 3);
 }
 
 #[tokio::test]
@@ -573,7 +583,7 @@ async fn another_identity_in_the_same_request_pays_for_itself() {
     let h = setup(&limits(2, 1));
     let (me, op) = (dev(), human());
     h.advance(4);
-    let mine = h.reg.org_permit(&h.hub, &me, "task_add", &json!({ "title": "x" })).unwrap();
+    let mine = h.ahead(&me, "task_add", json!({ "title": "x" })).await;
     ua_store::hold::scope(hold_of(&mine), async {
         h.ok(&me, "task_list", json!({})).await;
         // Refused at once, not queued behind the permit it is nested in.
@@ -590,19 +600,20 @@ async fn another_identity_in_the_same_request_pays_for_itself() {
     })
     .await;
     drop(mine);
-    assert_eq!(h.drain(&me), 2, "one for the request, one for the other identity");
+    assert_eq!(h.drain(&me).await, 2, "one for the request, one for the other identity");
 }
 
 #[tokio::test]
 async fn a_held_permit_covers_equal_or_smaller_work_only() {
     let h = setup(&limits(2, 1));
+    add_org(&h.hub, "org-b", "active");
     let me = dev();
     let list = || h.call(&me, "task_list", json!({}));
     let add = || h.call(&me, "task_add", json!({ "title": "x" }));
 
     // An adapter takes a write permit first: everything inside rides on it.
     h.advance(4);
-    let write = h.reg.org_permit(&h.hub, &me, "task_add", &json!({ "title": "x" })).unwrap();
+    let write = h.ahead(&me, "task_add", json!({ "title": "x" })).await;
     assert_eq!(h.running(&me), (1, 1));
     ua_store::hold::scope(hold_of(&write), async {
         add().await.unwrap();
@@ -610,19 +621,19 @@ async fn a_held_permit_covers_equal_or_smaller_work_only() {
     })
     .await;
     drop(write);
-    assert_eq!(h.drain(&me), 3);
+    assert_eq!(h.drain(&me).await, 3);
 
     // Under a read permit a read is covered and a write takes its own.
     h.advance(4);
-    let read = h.reg.org_permit(&h.hub, &me, "task_list", &json!({})).unwrap();
+    let read = h.ahead(&me, "task_list", json!({})).await;
     assert_eq!(h.running(&me), (1, 0));
     ua_store::hold::scope(hold_of(&read), async {
         list().await.unwrap();
         add().await.unwrap();
         // Another organization's permit covers nothing here.
-        let theirs = h.take(&dev_in("org-b"), Work::Write);
+        let theirs = h.take(&dev_in("org-b"), Work::Write).await;
         let e = ua_store::hold::scope(hold_of(&theirs), async {
-            let _last = h.take(&me, Work::Write);
+            let _last = h.take(&me, Work::Write).await;
             add().await.unwrap_err()
         })
         .await;
@@ -630,7 +641,7 @@ async fn a_held_permit_covers_equal_or_smaller_work_only() {
     })
     .await;
     drop(read);
-    assert_eq!(h.drain(&me), 1, "the read, the write inside it and the last one");
+    assert_eq!(h.drain(&me).await, 1, "the read, the write inside it and the last one");
     assert_eq!(h.running(&me), (0, 0));
 }
 
@@ -683,7 +694,7 @@ async fn the_slot_is_released_once_when_the_work_ends() {
         let me = Caller { enforce_profile: false, ..dev() };
         h.advance(20);
         // One other running write: a slot returned twice would lower this.
-        let _other = h.take(&me, Work::Write);
+        let _other = h.take(&me, Work::Write).await;
         let start = |end: &'static str| {
             let (hub, reg, me) = (h.hub.clone(), h.reg.clone(), me.clone());
             tokio::spawn(async move { reg.call(&hub, &me, "ending_test_tool", json!({ "end": end })).await })
@@ -747,7 +758,7 @@ async fn a_deferred_call_and_a_direct_read_hold_the_slot_too() {
     assert_eq!(h.running(&me), (0, 0));
     drop(h.reg.start_deferred(&h.hub, &me, "task_add", json!({ "title": "never run" })).await.unwrap());
     h.settles(&me, (0, 0)).await;
-    assert_eq!(h.drain(&me), 1);
+    assert_eq!(h.drain(&me).await, 1);
 }
 
 /// Giving up a prepared call deletes its policy reservation: the slot stays
@@ -793,7 +804,7 @@ async fn an_edited_file_changes_ceilings_and_keeps_tokens_and_running_calls() {
     let h = setup(&limits(3, 2));
     let me = dev();
     h.advance(5);
-    let held = [h.take(&me, Work::Write), h.take(&me, Work::Read)];
+    let held = [h.take(&me, Work::Write).await, h.take(&me, Work::Read).await];
     h.rewrite(&limits(1, 1));
     assert_eq!(h.err(&me, "task_list", json!({})).await.reason_code(), LIMITED);
     assert_eq!(h.running(&me), (2, 1), "running calls are not evicted");
@@ -804,7 +815,7 @@ async fn an_edited_file_changes_ceilings_and_keeps_tokens_and_running_calls() {
     for broken in ["enabled: true\n", "enabled: true\nceilings: {}\n"] {
         h.rewrite(broken);
         assert!(h.hub.org_limits_fault().is_some(), "{broken:?}");
-        let _slot = h.take(&me, Work::Read);
+        let _slot = h.take(&me, Work::Read).await;
         assert_eq!(h.err(&me, "task_list", json!({})).await.reason_code(), LIMITED);
     }
     std::fs::remove_file(&h.limits).unwrap();
@@ -813,7 +824,7 @@ async fn an_edited_file_changes_ceilings_and_keeps_tokens_and_running_calls() {
 
     h.rewrite(&limits(9, 9));
     assert_eq!(h.hub.org_limits_fault(), None);
-    assert_eq!(h.drain(&me), 0, "5 accrued, 5 spent above: a reload refills nothing");
+    assert_eq!(h.drain(&me).await, 0, "5 accrued, 5 spent above: a reload refills nothing");
 }
 
 /// The last valid file decides, also when it said that limits are off.
@@ -921,27 +932,91 @@ async fn only_the_single_serving_process_enforces_limits() {
     std::fs::write(&file, limits(1, 1)).unwrap();
     cfg.organization_limits_file = Some(file.clone());
     let me = dev();
-    let permit = |hub: &Hub| hub.org_permit(&me, "held", Work::Read);
+    let reg = builtin_registry();
+    let permit =
+        async |hub: &Hub| reg.org_permit(hub, &me, Spend::Work { operation: "held", work: Work::Read }).await;
 
     // A command line beside the hub has no budget to share.
     let cli = Hub::open(cfg.clone()).unwrap();
-    assert!(permit(&cli).unwrap().is_none());
+    assert!(permit(&cli).await.unwrap().is_none());
     assert!(cli.org_limits_fault().is_none());
 
     let own = ua_store::ServeLock::acquire(&cfg.db_path()).unwrap();
     let serving = Hub::open_serving(cfg.clone(), &own).unwrap();
-    assert_eq!(permit(&serving).unwrap_err().reason_code(), LIMITED, "enforced, and no token yet");
+    assert_eq!(permit(&serving).await.unwrap_err().reason_code(), LIMITED, "enforced, and no token yet");
 
     let other = ua_store::ServeLock::acquire(&dir.path().join("other").join("ua.db")).unwrap();
     let unproven = Hub::open_serving(cfg, &other).unwrap();
-    assert_eq!(permit(&unproven).unwrap_err().reason_code(), UNAVAILABLE);
+    assert_eq!(permit(&unproven).await.unwrap_err().reason_code(), UNAVAILABLE);
     assert!(unproven.org_limits_fault().unwrap().contains("serve lock"));
     std::fs::write(&file, "enabled: false\n").unwrap();
-    assert!(permit(&unproven).unwrap().is_none(), "nothing to prove while limits are off");
+    assert!(permit(&unproven).await.unwrap().is_none(), "nothing to prove while limits are off");
     std::fs::write(&file, limits(1, 1)).unwrap();
     assert_eq!(
-        permit(&unproven).unwrap_err().reason_code(),
+        permit(&unproven).await.unwrap_err().reason_code(),
         UNAVAILABLE,
         "a valid load before changes nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Claims, which admit themselves.
+
+/// A claim waits for the budget as it waits for work: a refused attempt
+/// changes nothing, holds nothing, and is made again until the wait is over.
+#[tokio::test]
+async fn a_refused_claim_changes_nothing_and_the_item_is_claimed_after_the_refill() {
+    let h = setup_with(Some(&limits(2, 1)), |_, cfg| cfg.approval_tools.clear());
+    let (me, op) = (dev(), human());
+    h.advance(9);
+    let facts = json!({
+        "backends": ["codex"],
+        "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work", "exists": true }],
+    });
+    h.ok(&me, "node_register", json!({ "node": "node-a", "facts": facts })).await;
+    let lead = caller("lead-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let work = json!({ "node": "node-a", "backend": "codex", "prompt": "x", "cwd": "/srv/work/repo" });
+    let id = pending(&h.err(&lead, "node_dispatch", work.clone()).await);
+    h.ok(&op, "approval_resolve", json!({ "id": id, "decision": "approve" })).await;
+    let item = h.ok(&lead, "node_dispatch", work).await["item_id"].clone();
+    h.drain(&me).await;
+
+    let op_id = "0123456789abcdef0123456789abcdef";
+    let issued = ua_core::time::now_ms() / 1000;
+    let claim = |wait: f64| {
+        let claim_op = json!({ "id": op_id, "mode": "claim", "issued_at": issued });
+        json!({ "node": "node-a", "wait_s": wait, "claim_op": claim_op })
+    };
+    let before = h.database();
+    for wait in [0.0, 1.2] {
+        let e = h.err(&me, "node_claim", claim(wait)).await;
+        assert_eq!(e.reason_code(), LIMITED, "never an empty answer: {e:?}");
+        assert_eq!(h.database(), before, "a refused claim wrote something");
+    }
+
+    let waiting = {
+        let (hub, reg, me, args) = (h.hub.clone(), h.reg.clone(), me.clone(), claim(20.0));
+        tokio::spawn(async move { reg.call(&hub, &me, "node_claim", args).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.running(&me), (0, 0), "a waiting claim holds a slot");
+    assert_eq!(h.database(), before);
+    h.advance(1);
+    let got = waiting.await.unwrap().unwrap();
+    assert_eq!(got["item"]["item_id"], item, "{got}");
+    assert_eq!(h.running(&me), (0, 0));
+    assert_eq!(h.drain(&me).await, 0, "the attempt that claimed was charged");
+
+    // Nothing left to claim: only the first look and the last are writes.
+    h.advance(9);
+    assert_eq!(
+        h.ok(&me, "node_claim", json!({ "node": "node-a", "wait_s": 2.5 })).await["item"],
+        Value::Null
+    );
+    assert_eq!(h.drain(&me).await, 7);
+    // One that could never run is charged and recorded like any bad call.
+    h.advance(2);
+    let bad = json!({ "node": "node-a", "claim_op": { "id": "x" } });
+    assert_eq!(h.err(&me, "node_claim", bad).await.code(), "invalid_argument");
+    assert_eq!(h.drain(&me).await, 1);
 }

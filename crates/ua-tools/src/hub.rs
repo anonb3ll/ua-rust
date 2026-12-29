@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use ua_core::Config;
 use ua_store::Db;
 
-use crate::admission::{self, Gate, Limits};
+use crate::admission::{Gate, Limits};
 use crate::ci::{CiVerifier, GitHubCiVerifier};
 use crate::families::github::credentials::{self, SharedWebhookRoutes};
-use crate::org_limits::{Clock, Permit, Usage, Work};
+use crate::org_limits::{Clock, Usage};
 
 /// Configuration, the database and the pluggable outside lookups. Cheap to clone.
 #[derive(Clone)]
@@ -326,26 +326,6 @@ impl Hub {
     /// The organization limits in force on this hub now.
     pub(crate) fn org_limits(&self) -> Limits {
         self.inner.limits.as_ref().map_or(Limits::Off, |g| g.limits())
-    }
-
-    /// Take the budget of one request of `caller`'s organization, for work
-    /// that is not a single tool call (a tool call uses
-    /// [`crate::Registry::org_permit`], which also knows the exempt
-    /// controls). Keep the permit until the work ends: scope it with
-    /// [`ua_store::hold::scope`], and the calls made inside ride on it.
-    ///
-    /// `Ok(None)` when limits are off or the hub itself is the caller. A
-    /// covering permit already in scope is returned instead of a second one.
-    /// Refuses with [`crate::org_limits::ORGANIZATION_LIMITED`] or
-    /// [`crate::org_limits::ORGANIZATION_LIMITS_UNAVAILABLE`], with nothing written.
-    /// `caller` must be an authenticated one: its organization gets a bucket.
-    pub fn org_permit(
-        &self,
-        caller: &ua_core::Caller,
-        operation: &str,
-        work: Work,
-    ) -> ua_core::UaResult<Option<Arc<Permit>>> {
-        admission::acquire(&self.org_limits(), caller, operation, work)
     }
 
     /// The caller's own organization's use of its limits; `None` while they

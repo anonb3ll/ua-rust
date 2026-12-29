@@ -18,7 +18,9 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 
 use crate::config_revisions;
 use crate::families::{continuity, governance, node_queue, routines, skill_sources, tasks};
-use crate::org_limits::{Clock, Controller, ORGANIZATION_LIMITS_UNAVAILABLE, Permit, Work};
+use crate::org_limits::{
+    Clock, Controller, ORGANIZATION_LIMITED, ORGANIZATION_LIMITS_UNAVAILABLE, Permit, Work,
+};
 use crate::org_limits_file::{self as file, Stamp};
 use crate::registry::{Registry, ToolCtx};
 use crate::routes::{self, Target};
@@ -178,7 +180,7 @@ fn unavailable() -> UaError {
 
 /// The hub acting on its own behalf (`Caller::system_for`): its jobs are not
 /// an organization's requests. No credential resolves to this caller.
-fn hub_internal(caller: &Caller) -> bool {
+pub(crate) fn hub_internal(caller: &Caller) -> bool {
     caller.kind == ActorKind::System && caller.transport == Transport::Internal
 }
 
@@ -198,6 +200,9 @@ pub(crate) enum Admission {
     Control,
     /// Spends a request, and a write for [`Work::Write`].
     Charged(Work),
+    /// Mostly waits, so its handler takes the budget itself, for each piece
+    /// of work and never while it sleeps. Nothing else charges it.
+    SelfAdmitting,
 }
 
 /// An operation with a class of its own: a tool, or the `tool:action` key of
@@ -272,6 +277,18 @@ const OWN_READS: &[Listed] = &[
     own("task_comment:get", params_are::<tasks::comments::GetParams>),
 ];
 
+/// Every operation whose handler calls [`acquire`] itself: before each write
+/// attempt, never across a wait.
+const SELF_ADMITTING: &[Listed] = &[tool("node_claim")];
+
+/// Whether a refusal of `operation` came from its own handler, which has then
+/// done nothing: the registry records such a call no more than one it
+/// refused itself.
+pub(crate) fn refused_by_handler(operation: &str, error: &UaError) -> bool {
+    SELF_ADMITTING.iter().any(|l| l.operation == operation)
+        && matches!(error.reason_code(), Some(ORGANIZATION_LIMITED | ORGANIZATION_LIMITS_UNAVAILABLE))
+}
+
 /// An operation whose tool definition checks all there is to check.
 const fn tool(operation: &'static str) -> Listed {
     Listed { operation, accepts: |_| true }
@@ -341,6 +358,8 @@ pub(crate) fn classify(reg: &Registry, name: &str, args: &Value) -> (String, Adm
         WRITE
     } else if let Some(accepted) = listed(CONTROLS) {
         if accepted { Admission::Control } else { WRITE }
+    } else if listed(SELF_ADMITTING) == Some(true) {
+        Admission::SelfAdmitting
     } else {
         let read = match def {
             Some(d) => d.read_only && !d.has_side_effects(&routed),
@@ -370,7 +389,7 @@ mod tests {
     #[test]
     fn every_listed_operation_exists_today() {
         let reg = crate::builtin_registry_shared();
-        for operation in CONTROLS.iter().chain(OWN_READS).map(|l| l.operation) {
+        for operation in CONTROLS.iter().chain(OWN_READS).chain(SELF_ADMITTING).map(|l| l.operation) {
             match operation.split_once(':') {
                 None => assert!(reg.get(operation).is_some(), "{operation} is not a registered tool"),
                 Some((manager, action)) => {
@@ -410,6 +429,20 @@ mod tests {
         let (operation, _) = classify(crate::builtin_registry_shared(), "coordination_manage", &handoff);
         assert_eq!(operation, "delegate");
         assert_eq!(coordinate("handoff", json!({ "to_agent": "builder-1", "title": "x" })), WRITE);
+    }
+
+    #[test]
+    fn only_a_valid_claim_admits_itself() {
+        assert_eq!(of("node_claim", json!({ "node": "builder-1", "wait_s": 5 })), Admission::SelfAdmitting);
+        assert_eq!(of("node_claim", json!({})), WRITE);
+        assert_eq!(of("node_heartbeat", json!({ "node": "builder-1" })), WRITE);
+        for (operation, e, own) in [
+            ("node_claim", unavailable(), true),
+            ("node_claim", UaError::not_found("x"), false),
+            ("task_add", unavailable(), false),
+        ] {
+            assert_eq!(refused_by_handler(operation, &e), own, "{operation} {e:?}");
+        }
     }
 
     #[test]
@@ -602,7 +635,7 @@ mod tests {
         assert_eq!(hub.org_limits_fault(), None);
         let (reg, me) = (crate::builtin_registry_shared(), operator());
         clock.0.store(1, std::sync::atomic::Ordering::SeqCst);
-        let _slot = hub.org_permit(&me, "held", Work::Write).unwrap().unwrap();
+        let _slot = acquire(&hub.org_limits(), &me, "held", Work::Write).unwrap().unwrap();
         let limited = reg.call(&hub, &me, "task_list", json!({})).await.unwrap_err();
         assert_eq!(limited.reason_code(), Some(crate::org_limits::ORGANIZATION_LIMITED));
         let used = hub.org_limits_usage(&me).unwrap();

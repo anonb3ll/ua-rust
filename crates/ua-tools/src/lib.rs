@@ -57,7 +57,7 @@ pub mod sessions;
 pub mod telemetry;
 
 pub use hub::Hub;
-pub use registry::{ApprovalRequest, HandlerGate, Registry, ToolCtx, ToolDef, tool};
+pub use registry::{ApprovalRequest, HandlerGate, Registry, Spend, ToolCtx, ToolDef, tool};
 
 use ua_store::{Part, SchemaPart};
 
