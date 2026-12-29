@@ -691,7 +691,7 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                 // this node's items (the serve sweep covers every node).
                 let (hub, node) = (ctx.hub.clone(), nodes::validate_node_name(&a.node)?);
                 let org = ctx.caller.org_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = ua_store::hold::spawn_blocking(move || {
                     command::deliver_pending(&hub, command::NoticeScope::Node(&org, &node))
                 })
                 .await;
