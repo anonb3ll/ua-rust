@@ -1,9 +1,78 @@
 # Proposed limits for organizations sharing a hub
 
-**Design only (task #3442).** Keep limits off by default, including on a
-self-hosted hub. No existing feature would require a plan, a license or an
-external service. Enabling admission controls needs a separate decision
-and review. No configuration in this document is available today.
+**Partly built.** Request, write and in-flight budgets (step 1 of the
+[implementation order](#implementation-order), task #3452) apply to governed
+tool calls and are off unless configured; see
+[Turning them on](#turning-them-on). HTTP 429 mapping, a doctor check, stream
+slots and stored bytes are still design (task #3442). Keep limits off by
+default, including on a self-hosted hub. No existing feature requires a plan,
+a license or an external service. Enabling limits on a shared hub needs a
+separate decision and review.
+
+## Turning them on
+
+Point `organization_limits_file` in the hub config at a YAML file:
+
+```yaml
+enabled: true
+ceiling:               # every field is required, 1 to 1,000,000
+  requests_per_second: 4
+  request_burst: 8
+  writes_per_second: 3
+  write_burst: 4
+  in_flight: 4
+  writes_in_flight: 2
+organizations:         # optional; can only tighten the ceiling
+  org-a: { in_flight: 2 }
+```
+
+The numbers are the first experiment [below](#demonstrate-fairness-before-rollout),
+not a recommendation. It is a file of its own because the policy digest covers
+the whole [policy file](policy.md): a limit edited there would retire every
+open approval.
+
+| State | Effect |
+| --- | --- |
+| Key unset, or the file does not say `enabled: true` | No limits: nothing is counted, refused or added to any output. |
+| Enabled and valid | A call takes one request and one call slot, and a write also one write and one write slot, before anything is stored for it. Otherwise it is refused with `organization_limited`, and nothing is written. |
+| Enabled and invalid, unreadable or missing, before any valid version was loaded | Every call except the controls is refused with `organization_limits_unavailable`. |
+| Changed to something invalid later | What the last valid file said stays in force, limits or none, and the hub logs the fault. |
+
+An empty file is invalid; `enabled: false` is how to turn limits off. Write a
+new version beside the file and rename it into place, so the hub never reads
+half of one.
+
+A changed file applies from the next call. It never refills a budget or stops
+a running call. Budgets start empty when `ua serve` starts. Only the process
+holding the database's serve lock counts; `ua` commands beside it are not
+limited. On a platform without that lock, enabled limits count as invalid.
+
+Calls the same caller makes inside a request share its budget entry, unless a
+write is nested in a read. A call the profile or policy then refuses has still
+spent its request; only the slot comes back. A call that searches memory is a
+write, because it records what it served. Unknown tools and arguments a tool
+would not accept are charged as writes, and so is every action of a manager
+tool that is not known to only read.
+
+These controls are never charged. In this step nothing else is set aside for
+them: only the existing authentication, policy and rate rules bound them, and a
+reserve for control traffic is later work.
+
+- `approval_pending`, `approval_resolve`, `approval_pass_revoke`,
+  `policy_authorization_revoke`
+- `delegate_cancel`, `dispatch_cancel`, `dispatch_retry_cancellation`,
+  `dispatch_confirm_cancellation`
+- `autonomous_cycle_kill`, `routine_pause` (to pause, not to resume),
+  `mcp_server_revoke`, `budget_override_revoke`, `provider_account_disable`
+- `org_member_remove`, `user_suspend`, `org_suspend`, `org_reactivate`,
+  `org_approver_recover`, `system_doctor`
+- `oauth_device_manage`: `revoke`
+- `dispatch_kill_switch`: `halt` and `status`
+- `skill_registry`: `source_revoke`
+- `config_revision_manage`: `capture`
+- `coordination_manage`: `session_credential_revoke`,
+  `handoff_receipt_revoke`, `node_item_cancel`, `agent_pause`,
+  `agent_terminate`, `agent_retire`, and `task_hold` to pause or cancel
 
 ## Problem and success criterion
 
