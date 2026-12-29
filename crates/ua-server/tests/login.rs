@@ -957,7 +957,7 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
     // Tenant access: reads of its own organization still work.
     let (status, v) = cookie_call(&hub, &removed, "task_list", json!({})).await;
     assert_eq!(status, 200, "{v}");
-    let page = hub.send(get("/ui/work", Some(&removed), None)).await;
+    let page = hub.send(get("/ui/plans", Some(&removed), None)).await;
     assert_eq!(page.status(), 200);
 
     // Control: the hub owner still listed keeps its hub authority.
@@ -1030,9 +1030,19 @@ async fn an_auditor_session_writes_through_no_adapter() {
         assert!(text.contains("role_read_only") || text.contains("auditor reads only"), "{path}: {text}");
     }
 
-    // The Control Center form.
-    let resp = hub.send(form("/ui/tasks", &[("title", "by auditor"), ("csrf", &csrf)], Some(&auditor))).await;
-    assert!(!resp.status().is_redirection() && !resp.status().is_success(), "{}", resp.status());
+    // The Control Center form (must be a live form route with the `/ui`
+    // `_csrf` field so refusal proves the auditor's `role_read_only` gate,
+    // not a 404 or CSRF failure).
+    let resp = hub
+        .send(form(
+            "/ui/kg/review/ontology/publish",
+            &[("kind", "class"), ("name", "AuditorClass"), ("_csrf", &csrf)],
+            Some(&auditor),
+        ))
+        .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN, "{}", resp.status());
+    let body = text_body(resp).await;
+    assert!(body.contains("role_read_only") || body.contains("auditor reads only"), "{body}");
 
     assert_eq!(counts(&hub), before, "nothing was written");
 }

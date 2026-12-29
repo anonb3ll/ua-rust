@@ -254,12 +254,6 @@ impl Ui {
 /// put arbitrary text on the page.
 fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
     let text = match code {
-        "task_created" => "Task created.",
-        "task_updated" => "Task updated.",
-        "note_added" => "Note appended.",
-        "comment_added" => "Comment added.",
-        "dependency_added" => "Dependency added.",
-        "dependency_removed" => "Dependency removed.",
         "kg_fact_accepted" => "Proposed fact accepted.",
         "kg_fact_rejected" => "Proposed fact rejected.",
         "kg_entity_merged" => "Entities merged.",
