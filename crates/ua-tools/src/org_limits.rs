@@ -20,6 +20,10 @@ use ua_core::{Caller, PrincipalKind, UaError};
 /// The reason code of every capacity refusal.
 pub const ORGANIZATION_LIMITED: &str = "organization_limited";
 
+/// The reason code of a call refused because limits are configured and the
+/// hub cannot enforce them.
+pub const ORGANIZATION_LIMITS_UNAVAILABLE: &str = "organization_limits_unavailable";
+
 /// Tokens are counted in thousandths so a refill never loses a fraction.
 const MILLI: u64 = 1_000;
 
@@ -264,8 +268,9 @@ pub struct Controller {
     inner: Arc<Inner>,
 }
 
-/// What a permit was issued for. Only the wrapper that acquired it and the
-/// action it resolved to may use it.
+/// What a permit was issued for. The operation is kept for `Debug` only: one
+/// request holds one permit, and the calls its caller makes inside it ride on
+/// that permit whatever they are named (see [`Permit::covers`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Binding {
     org_id: String,
@@ -303,14 +308,15 @@ impl Drop for Permit {
 }
 
 impl Permit {
-    /// Whether this permit covers `operation` for `caller` on `controller`.
-    /// A read permit never covers a write.
-    pub fn covers(&self, controller: &Controller, caller: &Caller, operation: &str, work: Work) -> bool {
+    /// Whether a call by `caller` inside the work this permit was taken for
+    /// needs no permit of its own: `controller` issued it, to the same
+    /// organization, label and verified principal, and it holds at least as
+    /// much. A read permit never covers a write.
+    pub fn covers(&self, controller: &Controller, caller: &Caller, work: Work) -> bool {
         Arc::ptr_eq(&self.inner, &controller.inner)
             && self.binding.org_id == caller.org_id
             && self.binding.label == caller.label
             && self.binding.principal == principal_of(caller)
-            && self.binding.operation == operation
             && (self.binding.work == Work::Write || work == Work::Read)
     }
 
@@ -675,24 +681,54 @@ mod tests {
     }
 
     #[test]
-    fn a_permit_covers_only_its_own_caller_operation_and_controller() {
+    fn a_permit_covers_its_own_caller_and_controller_up_to_its_work() {
         let (c, clock) = trial();
         let (other, _) = trial();
         let a = caller("org-a", "builder");
         clock.advance_ms(10_000);
         let read = c.try_acquire(&a, "task_list", Work::Read).unwrap();
-        assert!(read.covers(&c, &a, "task_list", Work::Read));
-        assert!(!read.covers(&c, &a, "task_list", Work::Write));
-        assert!(!read.covers(&c, &a, "task_add", Work::Read));
-        assert!(!read.covers(&other, &a, "task_list", Work::Read));
-        assert!(!read.covers(&c, &caller("org-b", "builder"), "task_list", Work::Read));
-        assert!(!read.covers(&c, &caller("org-a", "reviewer"), "task_list", Work::Read));
-        let mut renamed = a.clone();
-        renamed.principal_id = Some("another-id".into());
-        assert!(!read.covers(&c, &renamed, "task_list", Work::Read));
+        assert!(read.covers(&c, &a, Work::Read));
+        assert!(!read.covers(&c, &a, Work::Write));
+        assert!(!read.covers(&other, &a, Work::Read));
+        assert!(!read.covers(&c, &caller("org-b", "builder"), Work::Read));
+        assert!(!read.covers(&c, &caller("org-a", "reviewer"), Work::Read));
+        for principal_id in [Some("another-id".to_string()), None] {
+            assert!(!read.covers(&c, &Caller { principal_id, ..a.clone() }, Work::Read));
+        }
+        let plain = Caller { principal_kind: None, principal_id: None, ..a.clone() };
+        let unbound = c.try_acquire(&plain, "task_list", Work::Read).unwrap();
+        assert!(unbound.covers(&c, &plain, Work::Read), "no principal equals no principal");
+        assert!(!unbound.covers(&c, &a, Work::Read));
         let write = c.try_acquire(&a, "task_add", Work::Write).unwrap();
-        assert!(write.covers(&c, &a, "task_add", Work::Read));
+        assert!(write.covers(&c, &a, Work::Read) && write.covers(&c, &a, Work::Write));
+        assert!(format!("{write:?}").contains("task_add"));
         assert_eq!(write.org_id(), "org-a");
+    }
+
+    #[test]
+    fn an_organization_past_the_bound_is_refused_and_not_tracked() {
+        let (c, clock) = trial();
+        clock.advance_ms(10_000);
+        let known = caller("org-0", "builder");
+        {
+            let mut state = c.inner.lock();
+            for n in 0..MAX_ORGANIZATIONS {
+                state.buckets.insert(format!("org-{n}"), Bucket::default());
+            }
+        }
+        let late = caller("org-late", "builder");
+        for work in [Work::Read, Work::Write] {
+            assert_eq!(refused(&c, &late, work).resource, Resource::Organizations);
+        }
+        assert_eq!(c.inner.lock().buckets.len(), MAX_ORGANIZATIONS);
+        assert!(!c.inner.lock().buckets.contains_key("org-late"));
+        assert_eq!(
+            c.usage(&late),
+            Usage { revision: 1, in_flight: 0, writes_in_flight: 0, refused: BTreeMap::new() }
+        );
+        // One it already tracks is served as before.
+        assert_eq!(c.usage(&known).in_flight, 0);
+        drop(c.try_acquire(&known, "task_list", Work::Read).unwrap());
     }
 
     #[test]
