@@ -21,6 +21,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

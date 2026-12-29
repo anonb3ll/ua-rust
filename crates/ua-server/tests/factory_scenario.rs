@@ -357,6 +357,7 @@ fn b_owner_caller() -> Caller {
         org_id: OTHER_ORG.into(),
         principal_kind: Some(ua_core::names::PrincipalKind::User),
         principal_id: Some(B_OWNER_ID.into()),
+        oauth: None,
     }
 }
 
@@ -373,6 +374,7 @@ fn caller_in(org: &str, label: &str, kind: ActorKind, profile: Profile, transpor
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -628,6 +630,7 @@ impl Scenario {
             org_id: self.org.clone(),
             principal_kind: Some(ua_core::names::PrincipalKind::User),
             principal_id: Some(uid.into()),
+            oauth: None,
         }
     }
 

@@ -19,6 +19,7 @@ fn agent(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -921,6 +922,7 @@ mod bundle_corpus {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         }
     }
 
@@ -1313,6 +1315,7 @@ async fn ordinary_channel_events_are_org_isolated_across_query_and_evidence() {
         org_id: "org-a".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let org_a_dev = Caller { org_id: "org-a".into(), ..agent("dev-a") };
     let org_b_op = Caller { label: "ops-b".into(), org_id: "org-b".into(), ..org_a_op.clone() };
@@ -1326,6 +1329,7 @@ async fn ordinary_channel_events_are_org_isolated_across_query_and_evidence() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let default_dev = agent("dev-default");
 
@@ -1559,6 +1563,7 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(uid.into()),
+        oauth: None,
     };
     let agent_in = |org: &str, label: &str, profile: Profile| Caller {
         label: label.into(),
@@ -1570,6 +1575,7 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let def_op = Caller {
@@ -1582,6 +1588,7 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let def_auditor = person(ua_core::DEFAULT_ORG, "auditor-a", UID_DEF_AUDITOR, Profile::Reviewer);
     let def_member = person(ua_core::DEFAULT_ORG, "member-a", UID_DEF_MEMBER, Profile::Reviewer);
@@ -1830,6 +1837,7 @@ async fn evidence_tool_call_windows_match_distinct_windows_and_overlapping_calle
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let t1 = call(&reg, &hub, &a, "task_add", json!({ "title": "Window 1" })).await["id"].as_i64().unwrap();
@@ -1939,6 +1947,7 @@ async fn evidence_bundle_export_v4_merkle_opt_in_and_v3_refusal() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // Seed at least one event.

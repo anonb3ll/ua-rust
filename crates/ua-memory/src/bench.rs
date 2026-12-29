@@ -630,6 +630,7 @@ fn caller(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.to_string(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

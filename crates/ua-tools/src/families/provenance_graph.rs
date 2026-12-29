@@ -901,6 +901,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let q = ProvenanceQuery::TaskScope {
             task_id: None,
@@ -937,6 +938,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let (tid_sep, tid_nov_resolved, tid_nov_fallback, tid_jan) = hub

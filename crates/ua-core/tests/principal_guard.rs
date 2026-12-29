@@ -59,6 +59,7 @@ const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 /// The values the resolver's literals copy from the resolved credential.
 const RESOLVER_KIND: &str = "id.principal.as_ref().map(|p| p.0)";
 const RESOLVER_ID: &str = "id.principal.as_ref().map(|p| p.1.clone())";
+const RESOLVER_OAUTH: &str = "caller_oauth_for(id)";
 
 /// The one file that may build an `AuthIdentity` naming a principal.
 const AUTH_IDENTITY_HOME: &str = "ua-server/src/auth.rs";
@@ -75,6 +76,7 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
         let unix = path.to_string_lossy().replace('\\', "/");
         let mut resolver_left =
             RESOLVER_ALLOWED.iter().find(|(suffix, _)| unix.ends_with(suffix)).map_or(0, |(_, n)| *n);
+        let mut oauth_resolver_left = resolver_left;
         for ty in ["Caller", "AuthIdentity"] {
             for at in find_all(&m, &format!("{ty} {{")) {
                 let before = m[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
@@ -98,7 +100,19 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 }
                 let kind = field(body, "principal_kind").map(squash);
                 let id = field(body, "principal_id").map(squash);
+                let oauth = field(body, "oauth").map(squash);
                 let none = |v: &Option<String>| v.as_deref().is_none_or(|v| v == "None");
+                if !none(&oauth) {
+                    if oauth_resolver_left > 0 && oauth.as_deref() == Some(&squash(RESOLVER_OAUTH)) {
+                        oauth_resolver_left -= 1;
+                    } else {
+                        out.push(format!(
+                            "{name}:{}: Caller literal sets oauth (`{}`) outside the resolver",
+                            line_of(&m, at),
+                            oauth.unwrap_or_default()
+                        ));
+                    }
+                }
                 if none(&kind) && none(&id) {
                     continue;
                 }
@@ -117,7 +131,7 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 ));
             }
         }
-        for pat in [".principal_kind =", ".principal_id ="] {
+        for pat in [".principal_kind =", ".principal_id =", ".oauth ="] {
             for (at, _) in m.match_indices(pat) {
                 if m[at..].starts_with(&format!("{pat}=")) {
                     continue;
@@ -139,6 +153,11 @@ fn only_the_resolver_sets_a_callers_principal() {
     // Vacuity: the resolver's two literals are found and allowed.
     let m = without_tests(&resolver[0].1);
     assert_eq!(m.matches(RESOLVER_KIND).count(), 2, "the resolver's literals moved; update this guard");
+    assert_eq!(
+        m.matches(RESOLVER_OAUTH).count(),
+        2,
+        "the resolver's oauth literals moved; update this guard"
+    );
     let found = findings(&files);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -158,6 +177,8 @@ fn the_guard_catches_a_principal_set_anywhere_else() {
     );
     assert_eq!(at(tool, "fn f() { c.principal_kind = Some(PrincipalKind::Agent); }").len(), 1);
     assert_eq!(at(tool, "fn f() { c.principal_id = args.id; }").len(), 1);
+    assert_eq!(at(tool, "fn f() { c.oauth = Some(x); }").len(), 1);
+    assert_eq!(at(tool, "fn f() { Caller { label: x, oauth: Some(o) }; }").len(), 1);
     assert!(at(tool, "fn f() -> bool { c.principal_id == None }").is_empty());
     assert_eq!(at(tool, "fn f() { AuthIdentity { label: x, principal: Some(p) }; }").len(), 1);
     assert!(at(tool, "fn f() { AuthIdentity { label: x, principal: None }; }").is_empty());

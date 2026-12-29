@@ -109,6 +109,7 @@ fn agent(label: &str, profile: Profile, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -123,6 +124,7 @@ fn unverified_agent(label: &str) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -137,6 +139,7 @@ fn human(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

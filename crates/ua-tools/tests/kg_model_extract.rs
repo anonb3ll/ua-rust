@@ -44,6 +44,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Calle
         org_id: org_id.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

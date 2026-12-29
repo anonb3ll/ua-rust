@@ -54,6 +54,7 @@ impl Env {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         Env { _home: home, _ws: ws_dir, ws, hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), me }
     }

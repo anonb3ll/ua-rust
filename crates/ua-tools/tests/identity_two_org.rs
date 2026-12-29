@@ -61,6 +61,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -830,6 +831,7 @@ async fn row_11_agent_rename_keeps_id_grants_ownership_and_leaves_b_unchanged() 
         org_id: ORG_B.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some("u-b-owner".into()),
+        oauth: None,
     };
     let b_renamed =
         h.manage(&b_owner, "agent_rename", json!({ "agent": B_AGENT, "new_label": "agent-b-2" })).await;

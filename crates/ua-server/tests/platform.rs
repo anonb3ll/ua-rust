@@ -1214,6 +1214,7 @@ async fn provenance_graph_enforces_auth_and_profile_matrix() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let acp_err = hub
         .state

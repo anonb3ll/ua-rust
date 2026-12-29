@@ -740,6 +740,7 @@ fn setup_with_vault(
             org_id: org.clone(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         if org != DEFAULT_ORG || register_all_agents {
             let agent_id = ua_store::principals::mint_agent_id().to_string();
@@ -766,6 +767,7 @@ fn setup_with_vault(
             org_id: DEFAULT_ORG.to_string(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         },
     );
     Ok((hub, callers))
@@ -1929,6 +1931,7 @@ async fn latency_section(
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         for i in 0..LATENCY_WARMUP_QUERIES {
             let q = format!("ServiceBench{:04}", i * 13);
