@@ -358,8 +358,11 @@ mod tests {
             org_id: org.into(),
             principal: principal_id.map(|id| (PrincipalKind::Agent, id.into())),
             hub_bearer: true,
+            oauth_grant_id: None,
+            oauth_client_id: None,
             transport: crate::uds::Transport::Tcp,
         })
+        .unwrap()
     }
 
     #[test]

@@ -127,6 +127,21 @@ pub fn principal_digest(kind: PrincipalKind, principal_id: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Compute the deterministic, non-secret SHA-256 digest of an OAuth grant
+/// `(org_id, family_id)` shared across `CallerOwner` v2 (`ua-mcp-owner-v2`),
+/// MCP sessions, stateless context handles, and MCP tasks.
+pub fn oauth_grant_digest(org_id: &str, family_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ua-oauth-grant-v1\0");
+    let org_bytes = org_id.as_bytes();
+    h.update((org_bytes.len() as u64).to_be_bytes());
+    h.update(org_bytes);
+    let fid_bytes = family_id.as_bytes();
+    h.update((fid_bytes.len() as u64).to_be_bytes());
+    h.update(fid_bytes);
+    hex::encode(h.finalize())
+}
+
 /// Format the non-clear session/approval anchor for a verified context handle.
 pub fn handle_anchor(handle_hash: &str) -> String {
     format!("{HANDLE_ANCHOR_PREFIX}{handle_hash}")
@@ -579,6 +594,20 @@ mod tests {
             })
             .expect_err("suspended org must be refused");
         assert_eq!(err.code(), "denied");
+    }
+
+    #[test]
+    fn oauth_grant_digest_is_deterministic_hex_and_org_family_scoped() {
+        let g_a = oauth_grant_digest(DEFAULT_ORG, "01fam-a");
+        let g_b = oauth_grant_digest(DEFAULT_ORG, "01fam-b");
+        let g_other_org = oauth_grant_digest("org-b", "01fam-a");
+        assert!(is_valid_hex_sha256(&g_a));
+        assert_eq!(g_a, oauth_grant_digest(DEFAULT_ORG, "01fam-a"));
+        assert_ne!(g_a, g_b);
+        assert_ne!(g_a, g_other_org);
+        // Domain-separated from principal_digest and length-prefixed against concatenation collisions.
+        assert_ne!(g_a, principal_digest(PrincipalKind::Agent, "01fam-a"));
+        assert_ne!(oauth_grant_digest("ab", "c"), oauth_grant_digest("a", "bc"));
     }
 
     #[test]
