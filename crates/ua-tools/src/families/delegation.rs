@@ -1032,7 +1032,9 @@ fn notify_delegator(
     // The reply row leaves the agent ids out.
     let from_id = ua_store::principal_ids::delegator_id(tx, org, id)?;
     let to = ua_store::questions::current_label(tx, org, from_id.as_deref(), text("from_agent"))?;
-    let Some(to) = to.filter(|to| to != actor) else { return Ok(()) };
+    // An agent holding the service's own label cannot be mailed by it, and that
+    // refusal must not undo the outcome.
+    let Some(to) = to.filter(|to| to != actor && to != NOTICE_SENDER) else { return Ok(()) };
     let mut body = format!("Delegation {id} (task {}) to {} is {status}.", row["task_id"], text("to_agent"));
     let words = text("callback_result").trim();
     if !words.is_empty() {

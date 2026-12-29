@@ -733,3 +733,14 @@ async fn outcome_mail_follows_the_callback_and_skips_the_delegators_own_cancel()
     assert!(bodies[0].contains("is cancelled.") && bodies[0].contains("wrong repo"), "{bodies:?}");
     assert!(bodies[1].contains("is failed.") && bodies[1].contains("no access"), "{bodies:?}");
 }
+
+#[tokio::test]
+async fn a_delegator_named_like_the_mail_service_still_gets_its_delegation_closed() {
+    let (hub, reg, lead, me) = (hub(), builtin_registry(), agent("hub-delegations"), agent("builder-1"));
+    let id = delegate(&reg, &hub, &lead, "builder-1").await["delegation_id"].clone();
+    reg.call(&hub, &me, "delegate_claim", json!({ "id": id })).await.unwrap();
+    let args = json!({ "action": "complete", "params": { "id": id, "expected_claim_generation": 1, "result": "done" } });
+    let out = reg.call(&hub, &me, "delegation_manage", args).await.unwrap();
+    assert_eq!(out["completed"], true, "{out}");
+    assert!(notices(&reg, &hub, &lead).await.is_empty());
+}
