@@ -160,6 +160,16 @@ buttons; one click never covers two of them. Another agent's words are shown
 with their text direction isolated. When nobody could be told of an answer, the
 page says so.
 
+Who may decide is the rule of `approval_resolve`, in the browser too: in an
+organization other than the default one, a person whose role is in its
+`approval_roles` and whose profile allows the tool. The default
+`allowed_profiles` of a new organization give its owner `lead`, which does not,
+so a hub owner must allow a wider profile there first. The approval's own page says
+beforehand why a person may not approve it. A person whose access is read only
+(an auditor, or an owner of a suspended organization) or whose profile leaves
+out the queue reads the approvals below it and is told that nothing waits for
+them.
+
 The page keeps one live stream, which names the approval, question and task
 events it needs (`/api/events/stream?channels=…`), and the polling fallback.
 A trailing `*` makes a name a prefix there, as in `event_log_query`.
@@ -182,6 +192,10 @@ on the approval's own page:
   approval does not record which session asked, so the page says how many there
   are and never picks one. An approval without a recorded agent id has no such
   part.
+
+Whoever may read an approval in their organization sees both parts, because
+they explain what is being approved. That includes a custom profile with
+`approval_pending` but without `task_list` or `session_list`.
 
 The approval still binds the payload alone. Neither part is stored or compared,
 and both are read when the page loads, so they can change before the decision.

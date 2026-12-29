@@ -64,11 +64,20 @@ async function fetchNeedsYou(signal?: AbortSignal): Promise<NeedsYouResponse> {
   return v;
 }
 
+/**
+ * Refusals of the person's role or access profile. The answer stays the same
+ * until an administrator changes one, and nothing here waits for such a person.
+ */
+const NO_QUEUE = new Set(["role_read_only", "organization_suspended", "profile_denied", "action_denied"]);
+
+export const hasNoQueue = (error: unknown): boolean =>
+  error instanceof ApiError && error.reasonCode !== undefined && NO_QUEUE.has(error.reasonCode);
+
 export const needsYouQuery = (pollMs: number | false = false) =>
   queryOptions({
     queryKey: needsYouKey,
     queryFn: ({ signal }) => fetchNeedsYou(signal),
-    refetchInterval: pollMs,
+    refetchInterval: (query) => (hasNoQueue(query.state.error) ? false : pollMs),
   });
 
 export function answerQuestion(vars: { id: string; option?: string; text?: string }): Promise<AnswerResult> {
