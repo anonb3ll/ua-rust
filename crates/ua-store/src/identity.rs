@@ -261,9 +261,8 @@ const REFERENCES: &[Reference] = &[
 /// reference.
 const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 
-/// Hub-internal service sender labels (`docs/organization.md` §"Reserved
-/// senders", `ua-tools/src/families/messaging.rs`: `RESERVED_SENDERS` and
-/// `RESERVED_SENDER_PREFIX`): the hub writes these directly into
+/// Hub-internal service sender labels (`docs/organization.md` §3, "Names the
+/// hub keeps for itself"): the hub writes these directly into
 /// `message_index.sender` via `send_system` without an `agents` row.
 ///
 /// Exempt on `message_index.sender` only — never on recipients, task claims,
@@ -271,6 +270,58 @@ const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 pub fn is_hub_reserved_sender(name: &str) -> bool {
     name.eq_ignore_ascii_case("pr-watch")
         || (name.len() > 4 && name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hub-")))
+}
+
+/// Whether `name` is kept for the hub's own messages, so no new agent may
+/// take it and no unverified caller may send as it: `system`, `pr-watch` and
+/// everything starting with `hub-`, ignoring ASCII case. The whole prefix is
+/// kept, so a hub sender added later is covered before it ships. The one rule
+/// for every path that creates an agent label, for `message_send` and for the
+/// importer; [`is_hub_reserved_sender`] is the narrower set the identity
+/// report exempts on stored senders.
+pub fn is_reserved_agent_label(name: &str) -> bool {
+    name.eq_ignore_ascii_case("system")
+        || name.eq_ignore_ascii_case("pr-watch")
+        || name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hub-"))
+}
+
+/// The distinct labels [`is_reserved_agent_label`] keeps for the hub that an
+/// agent already holds, in any organization: an agent row that is not retired,
+/// or an active, unexpired managed token. They were stored before the rule and
+/// keep working; `ua doctor` lists them. Empty when the tables do not exist.
+pub fn stored_reserved_labels(conn: &Connection, now: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let mut add = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(r) = rows.next()? {
+            if let Value::Text(s) = r.get::<_, Value>(0)?
+                && is_reserved_agent_label(&s)
+            {
+                out.insert(s);
+            }
+        }
+        Ok(())
+    };
+    if table_exists(conn, "agents")? {
+        if table_exists(conn, "agent_lifecycle")? {
+            add(
+                "SELECT a.label FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle l \
+                 WHERE l.org_id = a.org_id AND l.agent = a.label AND l.state = 'retired')",
+                &[],
+            )?;
+        } else {
+            add("SELECT label FROM agents", &[])?;
+        }
+    }
+    if table_exists(conn, "agent_tokens")? {
+        add(
+            "SELECT agent_label FROM agent_tokens WHERE status = 'active' \
+             AND (expires_at IS NULL OR expires_at > ?1)",
+            &[&now],
+        )?;
+    }
+    Ok(out)
 }
 
 /// Whether a stored name passes the rule for a new name of `kind`
@@ -1130,6 +1181,37 @@ mod tests {
         assert_eq!(recip.dangling.names, ["hub-approvals"]);
         let claimed = r.references.iter().find(|f| f.table == "tasks" && f.column == "claimed_by").unwrap();
         assert_eq!(claimed.dangling.names, ["hub-approvals", "pr-watch"]);
+    }
+
+    #[test]
+    fn labels_kept_for_the_hub_are_matched_whole_or_by_prefix_in_any_case() {
+        for kept in ["system", "System", "pr-watch", "PR-Watch", "hub-node", "HUB-anything", "hub-"] {
+            assert!(is_reserved_agent_label(kept), "{kept}");
+        }
+        for free in ["", "hub", "hubble-1", "my-hub-node", "systems", "pr-watcher", "Ré—Bot", "builder-1"]
+        {
+            assert!(!is_reserved_agent_label(free), "{free}");
+        }
+    }
+
+    #[test]
+    fn stored_reserved_labels_lists_live_agents_and_tokens_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(stored_reserved_labels(&conn, "2026-01-01").unwrap().is_empty(), "no tables yet");
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT, org_id TEXT NOT NULL);
+             CREATE TABLE agent_lifecycle (agent TEXT COLLATE NOCASE, org_id TEXT NOT NULL, state TEXT);
+             CREATE TABLE agent_tokens (agent_label TEXT, status TEXT, expires_at TEXT);
+             INSERT INTO agents VALUES ('hub-live', 'default'), ('Hub-Gone', 'default'), ('builder-1', 'default'),
+                 ('hub-paused', 'org-b');
+             INSERT INTO agent_lifecycle VALUES ('hub-gone', 'default', 'retired'), ('hub-live', 'org-b', 'retired'),
+                 ('hub-paused', 'org-b', 'paused');
+             INSERT INTO agent_tokens VALUES ('hub-token', 'active', NULL), ('hub-old', 'revoked', NULL),
+                 ('hub-past', 'active', '2020-01-01'), ('builder-2', 'active', NULL);",
+        )
+        .unwrap();
+        let got: Vec<_> = stored_reserved_labels(&conn, "2026-01-01").unwrap().into_iter().collect();
+        assert_eq!(got, ["hub-live", "hub-paused", "hub-token"]);
     }
 
     /// A store with `agents` and the ledger, for the forget-and-reuse and

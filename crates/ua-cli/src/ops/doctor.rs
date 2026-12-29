@@ -856,6 +856,30 @@ fn check_rehearsal(db_path: &Path) -> CheckResult {
     }
 }
 
+/// Agents holding a name the hub sends its own messages under. New ones are
+/// refused; these were stored before that rule and keep working, so the owner
+/// is told which mail could be mistaken for the hub's.
+fn check_reserved_labels(db_path: &Path) -> CheckResult {
+    let found = open_ro(db_path)
+        .and_then(|c| Ok(ua_store::identity::stored_reserved_labels(&c, &ua_core::time::now())?));
+    match found {
+        Ok(l) if l.is_empty() => {
+            check("reserved_labels", Status::Pass, "no agent holds a name kept for the hub's own messages")
+        }
+        Ok(l) => check(
+            "reserved_labels",
+            Status::Warn,
+            format!(
+                "agent label(s) {} look like the hub's own senders; they keep working, but rename or retire \
+                 them (coordination_manage agent_rename / agent_retire) so their messages are not mistaken \
+                 for the hub's",
+                l.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        ),
+        Err(e) => check("reserved_labels", Status::Warn, format!("could not read agent labels: {e}")),
+    }
+}
+
 fn check_schema(db_path: &Path) -> CheckResult {
     if !db_path.is_file() {
         return check("schema", Status::Warn, "database does not exist yet");
@@ -1075,6 +1099,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                     ));
                     checks.push(check_schema(&db_path));
                     checks.push(check_rehearsal(&db_path));
+                    checks.push(check_reserved_labels(&db_path));
                     checks.push(match h.ledger {
                         None => check("ledger", Status::Fail, "database is missing the event_log table"),
                         Some(l) if l.ok => check(

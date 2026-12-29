@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ua_core::names::{NameKind, clean_name};
 use ua_core::{UaError, UaResult};
-use ua_store::identity::{collect_agent_labels_folded, is_hub_reserved_sender, seed_import_agents};
+use ua_store::identity::{collect_agent_labels_folded, is_reserved_agent_label, seed_import_agents};
 use ua_store::ledger::{self, GENESIS_HASH, VerifyReport};
 use ua_store::{Db, Part, SchemaPart};
 use ua_tools::families::governance::{check_default_branch, normalize_repo};
@@ -126,7 +126,7 @@ fn check_valid_agent_target(field: &str, label: &str) -> anyhow::Result<()> {
     if clean != label {
         bail!("{field} target {label:?} must not have surrounding whitespace");
     }
-    if label.eq_ignore_ascii_case("system") || is_hub_reserved_sender(label) {
+    if is_reserved_agent_label(label) {
         bail!("{field} target {label:?} is a reserved hub sender and cannot be registered as an agent");
     }
     Ok(())
