@@ -166,6 +166,9 @@ jobs:
       - name: Retry crate downloads
         run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
+      # A new top-level tests/*.rs links its own binary in every shard; it
+      # belongs in the crate's tests/it (#3306).
+      - run: python3 scripts/merge-integration-tests.py --check
       - run: cargo clippy --workspace --all-targets
       # The build without the optional heavy deps (tree-sitter, dom_smoothie,
       # rmcp) must stay warning-free and green too, and the off-by-default
@@ -435,9 +438,11 @@ jobs:
   # The workspace test gate: green only when every shard and the coverage
   # check succeeded. A skipped or cancelled shard is not a pass. The landing
   # gate requires this check alongside `check`, `vocab` and `dispatch-macos`.
+  # When the whole run is cancelled, such as by a newer push, this job is
+  # cancelled with it instead of reporting a failure (#3463).
   check-shards:
     needs: [check-shard, check-shard-coverage]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
