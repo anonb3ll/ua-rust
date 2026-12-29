@@ -1,0 +1,203 @@
+# Proposed limits for organizations sharing a hub
+
+**Design only (task #3442).** Keep limits off by default, including on a
+self-hosted hub. No existing feature would require a plan, a license or an
+external service. Enabling admission controls needs a separate decision
+and review. No configuration in this document is available today.
+
+## Problem and success criterion
+
+At revision `9a906271`, one busy organization shared a synthetic hub with
+nine paced organizations. The paced callers completed nearly all their
+offered work, yet their read and write latency rose sharply. Peak write-ahead
+log (WAL) size was also well above the 64 MiB budget.
+
+| Scheduled-time p95 or peak | Quiet, 10 organizations | 8 busy clients | 16 busy clients |
+| --- | ---: | ---: | ---: |
+| Paced reads | 48.9 ms | 350.4 ms | 522.0 ms |
+| Paced writes | 10.1 ms | 177.3 ms | 154.8 ms |
+| Peak WAL | 15.9 MiB | 696.7 MiB | 1,999.7 MiB |
+
+The three runners had different CPUs and the load generator shared the
+hub's cores. A controlled rerun is needed. These results cannot establish
+a production capacity or safe default rate. The goal is to bound work
+**before** it queues for a reader, the single SQLite writer or a stream
+slot. Bounding WAL growth under overlapping readers remains separate work
+(#3441).
+
+## One admission path
+
+Use one hub-owned admission controller for a single serving process per
+database. Resolve the organization from the authenticated caller. Never
+key a budget by a requested organization, token, display label, session
+or remote address. Agents, people and all their credentials share it.
+A second process with independent counters would multiply capacity.
+Refuse to enable this mode for multiple serving processes until they can
+share reservations. Keep offline maintenance outside the serving path.
+
+1. Apply existing connection, authentication, body-size and route checks.
+   Unauthenticated work cannot allocate an organization bucket. Resolve
+   the canonical operation, including consolidated actions. Unknown or
+   malformed operations cannot claim an exemption.
+2. After authentication, before expensive work, reserve a request and
+   an in-flight slot together. Pass a private permit into the registry.
+   At `Registry::call`, acquire the same permit if absent, including for
+   local tool transports. Validate the permit against the caller and
+   operation. Never accept one from request data.
+3. Keep grants, profiles, policy denials, caller limits and approvals in
+   the existing [policy path](policy.md). A permit grants no authority.
+   Preserve all existing checks for both a wrapper and its routed tool.
+   A single routed action consumes one organization request. Each item
+   of a client batch is separate. A bounded server-side projection such
+   as the [board](../crates/ua-server/src/compat_api.rs) holds one permit
+   across its internal reads. Bound its pages and bytes separately and
+   retain per-call policy checks. Independent child actions need fresh
+   admission. Do not wait for child slots while holding a parent slot.
+4. Refuse immediately when a required budget is exhausted. Never park
+   an approval, spend an approval, enqueue work or start an external
+   effect on an admission refusal. Keep the permit until the underlying
+   work exits, including detached blocking work after client cancellation.
+   Release exactly once on success, error, timeout or panic. A queued
+   worker acquires its own permit when it executes.
+
+### Relation to existing rules
+
+[Policy evaluation](../crates/ua-tools/src/policy.rs) counts recent
+`tool_calls` by organization, caller and tool, including routed actions.
+[Registry admission](../crates/ua-tools/src/registry.rs) evaluates and
+reserves under the writer so concurrent calls see running reservations.
+Keep that accounting and the meaning of `rate_limit` unchanged.
+
+Add an optional organization scope to the same admission plan. The hub
+operator sets a ceiling. An organization can only tighten it. Compile
+matching ceilings to the tightest effective bounds for each dimension.
+Check the fast organization budget before any policy write transaction.
+A later policy denial still costs an admitted request, but releases its
+slot. Caller limits still apply independently. Never add a second HTTP
+counter or write a tool-call row just to count rejected traffic.
+
+### Budgets
+
+| Resource | Proposed accounting | Release or recovery |
+| --- | --- | --- |
+| Requests and writes | Monotonic token buckets for all requests and a narrower write budget. A write needs both. Check and debit atomically with the slot under a short lock. | Refill at the configured rates up to bounded bursts. No refund on an accepted retry or failure. |
+| Calls in flight | Count active calls per organization, with a smaller cap for writes. Include time waiting on storage. | Return permits on actual completion. Use try-acquire and no unbounded waiting list. |
+| Event streams | Charge the opening request, then hold a dedicated subscriber slot through replay and live delivery. Count all subscription routes together. | Drop the call slot after setup. Return the stream slot on disconnect, revocation, setup failure or slow-reader eviction. Reconnect pays again. |
+| Stored bytes | Charge persisted organization-owned payloads, attachments and retained outputs by deterministic encoded byte length. Track committed bytes plus outstanding reservations. | Release on committed shrink or deletion. Reconcile abandoned reservations before reusing space. Keep immutable evidence until its existing retention rules permit removal. |
+
+Use a bounded entry per provisioned organization. Never evict an active
+permit or reset a bucket to full on config reload. Clamp remaining tokens
+to new ceilings, drain excess calls and streams on completion, and start
+empty on process restart. Keep the last valid configuration on a bad
+reload. At startup with limits explicitly enabled and invalid settings,
+leave normal traffic unavailable and expose the fault to the operator.
+
+For storage, initialize a versioned usage inventory from a consistent
+snapshot and reconcile concurrent changes before enforcement. Reserve a
+conservative upper bound before starting work with persistent output.
+Reject an unbounded write until it has a declared bound. Check the final
+delta and update the counter in the same transaction as the mutation.
+Stage files against reserved space and reconcile unfinished transfers
+after a crash. Recheck idempotency so retries cannot allocate twice.
+On an accounting discrepancy, stop growth, reconcile and keep reads and
+space recovery available. Never silently delete data to meet a limit.
+
+Logical bytes do not cover SQLite page overhead, indexes, the WAL,
+backups or temporary space. Reserve physical disk headroom separately
+for those and for control actions. Monitor the free-space floor and
+refuse growth before consuming that reserve. Neither the storage counter
+nor a post-run checkpoint proves peak WAL stayed within budget.
+
+## Keep control actions reachable
+
+Exempt health and readiness probes, viewing and resolving pending
+approvals, credential and grant revocation, and authorized cancellation
+and recovery from organization budgets. Reserve separate execution and
+storage capacity for these paths. Preserve authentication, authorization,
+existing safety limits and mandatory audit events. An ordinary action
+that requests or uses an approval still needs normal capacity. Check the
+resolved operation, never a tool prefix or caller-supplied priority.
+Keep [stream authorization rechecks](../crates/ua-server/src/events.rs)
+independent of request tokens. An exhausted bucket cannot delay revocation.
+
+For a capacity refusal, return HTTP 429 with `Retry-After` in whole seconds
+and a structured tool error. Use the same fields in a tool transport's
+error result, preserving its protocol envelope. For example, a rate
+refusal might return the following body.
+
+```json
+{"error":"organization_limited","resource":"requests","retry_after_seconds":2}
+```
+
+Round refill time up to at least one second. For concurrency and streams
+give a bounded backoff hint with jitter on the client. For storage return
+`resource=storage` and `retryable=false`, with a recheck interval rather
+than an automatic write retry. Never expose another organization's use.
+After a stream opens, signal a refusal through a terminal event. Preserve
+existing policy refusal codes.
+
+Aggregate refusals in bounded counters by organization, resource and
+configuration revision. Append at most one scoped ledger summary per
+active bucket per minute with the interval and count. Exclude arguments
+and credentials. Suppress recursive accounting of the summary. Bound the
+flush queue and expose lost summaries on restart or overflow. These are
+operational counts, not an exact audit of every attempt. Record
+configuration changes and privileged actions through normal audited
+paths.
+
+## Demonstrate fairness before rollout
+
+First exercise a fake clock, simultaneous last-slot acquisitions, cancelled
+requests, multiple credentials, routed calls, retry storms, stream teardown,
+storage rollback and restart. With every budget exhausted, prove approval
+and revocation still work, and prove rejected writes have zero effects.
+Run the same tests with limits off to check existing self-hosted behavior.
+
+Then repeat the zero-cost [mixed workload](../crates/ua-server/examples/bench_mixed.rs)
+on one pinned release build with fixed seed `0x55414d4958454431`. Run the
+quiet control and both burst sizes on the same runner class. Record CPU,
+SQLite version, commit, settings, achieved rates and peak WAL since start.
+Use 1,000 tasks and 1,000 notes per organization, four paced clients per
+organization, 180 seconds of warmup and 300 seconds of measurement.
+Keep 30-second buckets and scheduled-time latency.
+
+- **A2** runs ten organizations at 120 calls per minute each with two
+  event streams each. Retain per-organization results for the nine peers.
+- **A3a and A3b** replace one paced organization with eight and sixteen
+  unpaced clients respectively, 80% writes and eight stream attempts.
+  Keep the other nine unchanged. Record accepted work and capacity
+  refusals separately from expected policy denials. Exercise actual
+  admission on registry and HTTP paths, including the board and streams.
+
+For a first experiment only, try four requests per second (burst eight),
+of which up to three per second may be writes (burst four), four calls in
+flight including two writes, and eight subscribers per organization. Set
+storage above the largest seeded corpus plus the expected run growth.
+Test storage exhaustion separately. Record the exact settings before
+measuring. First run with limits off, then repeat all three with
+identical limits on. Require the quiet workload to fit and the busy
+organization to complete writes in every measurement bucket. Never count
+a throttled request as successful or omit its requests from the
+denominator. Compare against the matching quiet control and publish both
+baselines to prevent a slower control hiding a regression.
+
+| Pass condition for both burst sizes | Required bound |
+| --- | --- |
+| Additional peer timeouts, 5xx, busy failures or capacity refusals | Zero. Internally retried burst-induced busy errors below 0.1%. |
+| Peer read p95 | At most twice the quiet value and at most 200 ms |
+| Peer write p95 | At most 2.5 times the quiet value and at most 500 ms |
+| Peer throughput | At least 85% of the corresponding steady rate, normalized per peer |
+| Peer stream delivery | p95 at most 1,000 ms and zero gaps |
+| Peak WAL and free space | At most 64 MiB peak WAL and no disk exhaustion |
+
+Fail on cross-organization disclosure, unhandled 5xx, panic, ledger
+verification failure or an unrecovered busy or reader-wait error in
+the quiet run. Report each peer and the aggregate. Hold rollout if either
+burst fails. A passing relative test does not authorize a paid benchmark
+or establish a maximum tenant count.
+
+Roll out separately after approval. Start in measurement mode, compare
+would-refuse counts with observed traffic, then enforce on one disposable
+hub. Roll back to the previous reviewed configuration if a control fails.
+Drain permits and reconcile storage before disabling accounting. Keep
+the existing policy rules, data and audit history intact.
