@@ -53,9 +53,9 @@ use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 use ua_core::{Caller, CallerProvenance, UaError};
 use ua_store::mcp_tasks::{
-    self, CancelWorkflowTaskOutcome, DEFAULT_DURABLE_TTL_MS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TTL_MS,
-    InsertTaskOutcome, MAX_TTL_MS, MIN_POLL_INTERVAL_MS, McpTaskBackingKind, McpTaskRow, McpTaskStatus,
-    NewMcpTask, TaskCapacityLimits,
+    self, BackedReconcileScope, CancelWorkflowTaskOutcome, DEFAULT_DURABLE_TTL_MS, DEFAULT_POLL_INTERVAL_MS,
+    DEFAULT_TTL_MS, DispatchRunSnapshot, InsertTaskOutcome, MAX_TTL_MS, MIN_POLL_INTERVAL_MS,
+    McpTaskBackingKind, McpTaskRow, McpTaskStatus, NewMcpTask, REAPER_BACKED_BATCH_LIMIT, TaskCapacityLimits,
 };
 use ua_tools::grant::{self, SessionGrant};
 use ua_tools::{Hub, Registry};
@@ -187,6 +187,8 @@ pub struct McpTaskBridge {
     in_process_ttl_ms: u64,
     durable_ttl_ms: u64,
     poll_interval_ms: u64,
+    reaper_cursor: Mutex<Option<String>>,
+    reaper_backed_batch_limit: usize,
     #[cfg(test)]
     after_cancel_reconcile_hook: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -209,6 +211,8 @@ impl McpTaskBridge {
             in_process_ttl_ms: DEFAULT_TTL_MS,
             durable_ttl_ms: DEFAULT_DURABLE_TTL_MS,
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS.max(MIN_POLL_INTERVAL_MS),
+            reaper_cursor: Mutex::new(None),
+            reaper_backed_batch_limit: REAPER_BACKED_BATCH_LIMIT,
             #[cfg(test)]
             after_cancel_reconcile_hook: Mutex::new(None),
         }
@@ -232,9 +236,17 @@ impl McpTaskBridge {
             in_process_ttl_ms: clamped,
             durable_ttl_ms: clamped,
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS.max(MIN_POLL_INTERVAL_MS),
+            reaper_cursor: Mutex::new(None),
+            reaper_backed_batch_limit: REAPER_BACKED_BATCH_LIMIT,
             #[cfg(test)]
             after_cancel_reconcile_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn with_reaper_backed_batch_limit(mut self, limit: usize) -> Self {
+        self.reaper_backed_batch_limit = limit;
+        self
     }
 
     /// Startup sweep: mark any `in_process` task left `working` across a hub
@@ -255,20 +267,95 @@ impl McpTaskBridge {
         }
     }
 
-    /// Reconcile every active backed task (`dispatch_run` / `workflow_run`
-    /// with a known `backing_id`, at most `MAX_ACTIVE_HUB` rows) against its
-    /// backing run so finished dispatches, directly resumed workflows,
-    /// unusable approvals, and overdue abandoned runs settle promptly.
+    /// Reconcile a bounded batch (`<= reaper_backed_batch_limit`, default
+    /// [`REAPER_BACKED_BATCH_LIMIT`]) of active backed tasks (`dispatch_run` /
+    /// `workflow_run` with a known `backing_id`) against their backing runs,
+    /// advancing a keyset cursor on `task_id` across consecutive ticks so work
+    /// per tick stays bounded without starving later rows in any organization.
     /// Returns `(expired_backed, settled_backed)`.
     async fn reconcile_reapable_backed_tasks(&self, now: &str) -> (u64, u64) {
-        let backed = match self.hub.db().read_async(mcp_tasks::list_active_backed_tasks).await {
+        let limit = self.reaper_backed_batch_limit;
+        if limit == 0 {
+            return (0, 0);
+        }
+        let cursor = self.reaper_cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cursor_for_read = cursor.clone();
+        let mut backed = match self
+            .hub
+            .db()
+            .read_async(move |c| mcp_tasks::list_active_backed_tasks(c, cursor_for_read.as_deref(), limit))
+            .await
+        {
             Ok(rows) => rows,
             Err(err) => {
                 tracing::warn!(error = %err, "could not list active backed MCP tasks during reap");
                 return (0, 0);
             }
         };
+        // If our cursor sat past the last remaining active row, wrap once in
+        // this tick so we don't waste a full reaper interval doing zero work.
+        if backed.is_empty() && cursor.is_some() {
+            backed = match self
+                .hub
+                .db()
+                .read_async(move |c| mcp_tasks::list_active_backed_tasks(c, None, limit))
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not wrap active backed MCP tasks during reap");
+                    return (0, 0);
+                }
+            };
+        }
+        {
+            let mut guard = self.reaper_cursor.lock().unwrap_or_else(|e| e.into_inner());
+            if backed.len() >= limit {
+                *guard = backed.last().map(|r| r.task_id.clone());
+            } else {
+                *guard = None;
+            }
+        }
 
+        self.reconcile_backed_rows(backed, now).await
+    }
+
+    /// Admission-time capacity retry pass: reconcile active backed tasks
+    /// strictly within the exhausted `scope` (`"owner"`, `"org"`, or `"hub"`),
+    /// without reading or mutating [`Self::reaper_cursor`].
+    async fn reconcile_backed_tasks_for_capacity(
+        &self,
+        scope: &str,
+        org_id: &str,
+        owner_key: &str,
+        now: &str,
+    ) -> (u64, u64) {
+        let scope_owned = scope.to_string();
+        let org_owned = org_id.to_string();
+        let owner_owned = owner_key.to_string();
+        let backed = match self
+            .hub
+            .db()
+            .read_async(move |c| {
+                let s = match scope_owned.as_str() {
+                    "owner" => BackedReconcileScope::Owner { org_id: &org_owned, owner_key: &owner_owned },
+                    "org" => BackedReconcileScope::Org { org_id: &org_owned },
+                    _ => BackedReconcileScope::Hub,
+                };
+                mcp_tasks::list_active_backed_tasks_for_scope(c, s)
+            })
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, scope, "could not list scoped backed MCP tasks for capacity retry");
+                return (0, 0);
+            }
+        };
+        self.reconcile_backed_rows(backed, now).await
+    }
+
+    async fn reconcile_backed_rows(&self, backed: Vec<McpTaskRow>, now: &str) -> (u64, u64) {
         let mut expired_backed = 0u64;
         let mut settled_backed = 0u64;
         for row in backed {
@@ -499,11 +586,18 @@ impl McpTaskBridge {
                 self.cancel_in_memory_tokens(&expired_ids);
                 // `expire_and_prune_tasks` skips tasks with `backing_id IS NOT NULL`
                 // so `ua-store` does not duplicate backing-state logic. Before
-                // refusing on capacity, reconcile any overdue or unusable-approval
-                // backed tasks once so abandoned/finished runs never falsely lock
-                // out a caller between reaper ticks.
-                let (expired_backed, settled_backed) =
-                    self.reconcile_reapable_backed_tasks(&commit_now).await;
+                // refusing on capacity, reconcile backed tasks within the
+                // exhausted scope (`owner`, `org`, or `hub`) without touching
+                // the background reaper cursor, so abandoned/finished runs
+                // never falsely lock out a caller between reaper ticks.
+                let (expired_backed, settled_backed) = self
+                    .reconcile_backed_tasks_for_capacity(
+                        scope,
+                        &req.identity.org_id,
+                        &req.owner.owner_key,
+                        &commit_now,
+                    )
+                    .await;
                 if expired_backed + settled_backed > 0 {
                     match try_insert().await {
                         Ok((InsertTaskOutcome::Inserted(row), retry_expired)) => {
@@ -1475,90 +1569,12 @@ impl McpTaskBridge {
                 let Some(snap) = snap else {
                     return Ok((row, false));
                 };
-                match snap.state.as_str() {
-                    "claimed" | "launched" | "running" => Ok((row, true)),
-                    "finished" => {
-                        let result_val = json!({
-                            "ok": true,
-                            "run_id": backing_id,
-                            "state": snap.state,
-                            "evidence_ref": snap.evidence_ref,
-                            "exit_code": snap.exit_code,
-                        });
-                        let result_json = serialize_call_tool_result(&CallToolResult::structured(result_val));
-                        let org_owned = row.org_id.clone();
-                        let tid_owned = row.task_id.clone();
-                        let now_owned = now.to_string();
-                        self.hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_completed(
-                                    tx,
-                                    &org_owned,
-                                    &tid_owned,
-                                    &result_json,
-                                    Some("dispatch run finished"),
-                                    &now_owned,
-                                )
-                            })
-                            .await
-                            .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
-                        Ok((self.reload_row(&row.org_id, &row.task_id).await?, false))
-                    }
-                    "cancelled" => {
-                        let msg = if snap.termination_outcome.as_deref() == Some("unknown") {
-                            mcp_tasks::UNCONFIRMED_NODE_STOP_MESSAGE
-                        } else {
-                            "dispatch run cancelled"
-                        };
-                        let org_owned = row.org_id.clone();
-                        let tid_owned = row.task_id.clone();
-                        let now_owned = now.to_string();
-                        self.hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_cancelled(
-                                    tx,
-                                    &org_owned,
-                                    &tid_owned,
-                                    Some(msg),
-                                    &now_owned,
-                                )
-                            })
-                            .await
-                            .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
-                        Ok((self.reload_row(&row.org_id, &row.task_id).await?, false))
-                    }
-                    other => {
-                        let msg = snap
-                            .failure_reason
-                            .clone()
-                            .unwrap_or_else(|| format!("dispatch run ended in state `{other}`"));
-                        let err_json = serde_json::to_string(&json!({
-                            "code": -32000,
-                            "message": msg,
-                            "data": { "run_id": backing_id, "state": other, "failure_reason": snap.failure_reason },
-                        }))
-                        .unwrap_or_else(|_| "{\"code\":-32000,\"message\":\"dispatch run failed\"}".to_string());
-                        let org_owned = row.org_id.clone();
-                        let tid_owned = row.task_id.clone();
-                        let now_owned = now.to_string();
-                        self.hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_failed(
-                                    tx,
-                                    &org_owned,
-                                    &tid_owned,
-                                    &err_json,
-                                    Some(&msg),
-                                    &now_owned,
-                                )
-                            })
-                            .await
-                            .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
-                        Ok((self.reload_row(&row.org_id, &row.task_id).await?, false))
-                    }
+                if apply_dispatch_run_snapshot(&self.hub, &row.org_id, &row.task_id, backing_id, &snap, now)
+                    .await?
+                {
+                    Ok((row, true))
+                } else {
+                    Ok((self.reload_row(&row.org_id, &row.task_id).await?, false))
                 }
             }
             McpTaskBackingKind::WorkflowRun => {
@@ -2100,6 +2116,99 @@ async fn persist_workflow_backing_on_cancel(hub: &Hub, org_id: &str, task_id: &s
     }
 }
 
+/// Apply the authoritative `dispatch_runs` snapshot to an `mcp_tasks` row.
+///
+/// Returns `Ok(true)` when the backing dispatch run is still live
+/// (`claimed`, `launched`, `running`) and the task stays `working`; otherwise
+/// transitions the task to its matching terminal state (`finished` ->
+/// `completed`, `cancelled` -> `cancelled`, any other state -> `failed`) and
+/// returns `Ok(false)`.
+async fn apply_dispatch_run_snapshot(
+    hub: &Hub,
+    org_id: &str,
+    task_id: &str,
+    backing_id: &str,
+    snap: &DispatchRunSnapshot,
+    now: &str,
+) -> Result<bool, ErrorData> {
+    match snap.state.as_str() {
+        "claimed" | "launched" | "running" => Ok(true),
+        "finished" => {
+            let result_val = json!({
+                "ok": true,
+                "run_id": backing_id,
+                "state": snap.state,
+                "evidence_ref": snap.evidence_ref,
+                "exit_code": snap.exit_code,
+            });
+            let result_json = serialize_call_tool_result(&CallToolResult::structured(result_val));
+            let org_owned = org_id.to_string();
+            let tid_owned = task_id.to_string();
+            let now_owned = now.to_string();
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_completed(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        &result_json,
+                        Some("dispatch run finished"),
+                        &now_owned,
+                    )
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
+            Ok(false)
+        }
+        "cancelled" => {
+            let msg = if snap.termination_outcome.as_deref() == Some("unknown") {
+                mcp_tasks::UNCONFIRMED_NODE_STOP_MESSAGE
+            } else {
+                "dispatch run cancelled"
+            };
+            let org_owned = org_id.to_string();
+            let tid_owned = task_id.to_string();
+            let now_owned = now.to_string();
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_cancelled(tx, &org_owned, &tid_owned, Some(msg), &now_owned)
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
+            Ok(false)
+        }
+        other => {
+            let msg = snap
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| format!("dispatch run ended in state `{other}`"));
+            let err_json = serde_json::to_string(&json!({
+                "code": -32000,
+                "message": msg,
+                "data": { "run_id": backing_id, "state": other, "failure_reason": snap.failure_reason },
+            }))
+            .unwrap_or_else(|_| "{\"code\":-32000,\"message\":\"dispatch run failed\"}".to_string());
+            let org_owned = org_id.to_string();
+            let tid_owned = task_id.to_string();
+            let now_owned = now.to_string();
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_failed(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        &err_json,
+                        Some(&msg),
+                        &now_owned,
+                    )
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
+            Ok(false)
+        }
+    }
+}
+
 async fn persist_ok_outcome(
     hub: &Hub,
     org_id: &str,
@@ -2132,10 +2241,43 @@ async fn persist_ok_outcome(
                 {
                     tracing::warn!(task_id = %task_id, error = %err, "could not persist dispatch backing_id");
                 }
-                let state = value.get("state").and_then(Value::as_str).unwrap_or("");
-                if matches!(state, "claimed" | "launched" | "running") {
-                    // Stay `working`; subsequent `tasks/get` polls `dispatch_runs`.
-                    return;
+                // Take the authoritative state strictly from the `dispatch_runs`
+                // row, never trusting `dispatch_task`'s returned `state` field:
+                // a live local run stays `working` until a poll or reaper
+                // observes a terminal `dispatch_runs` state, and any terminal
+                // row maps through the single authoritative transition helper.
+                let org_lookup = org_id.to_string();
+                let rid_lookup = run_id.to_string();
+                match hub
+                    .db()
+                    .read_async(move |c| mcp_tasks::lookup_dispatch_run_state(c, &org_lookup, &rid_lookup))
+                    .await
+                {
+                    Ok(Some(snap)) => {
+                        if let Err(err) =
+                            apply_dispatch_run_snapshot(hub, org_id, task_id, run_id, &snap, now).await
+                        {
+                            tracing::warn!(
+                                task_id = %task_id,
+                                error = %err.message,
+                                "could not apply dispatch_runs snapshot in persist_ok_outcome"
+                            );
+                        }
+                        return;
+                    }
+                    Ok(None) => {
+                        // Backing row not visible yet: stay `working` rather
+                        // than fabricating `completed`.
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            task_id = %task_id,
+                            error = %err,
+                            "could not read dispatch_runs state in persist_ok_outcome; leaving task working"
+                        );
+                        return;
+                    }
                 }
             }
             let result_json = serialize_call_tool_result(&CallToolResult::structured(value));
@@ -2875,5 +3017,337 @@ mod tests {
             "expired workflow status_message must include run_id: {:?}",
             after.task.task.status_message
         );
+    }
+
+    #[tokio::test]
+    async fn persist_ok_outcome_keeps_live_local_dispatch_working_until_dispatch_runs_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:00:00Z").unwrap();
+        let hub = Hub::open(cfg).unwrap();
+        let bridge =
+            McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
+
+        let id = agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"));
+        let owner = CallerOwner::from_identity(&id);
+
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                     VALUES ('default', 'local live dispatch', 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                    [],
+                )?;
+                let tid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                     VALUES ('run-local-live', ?1, 'builder-1', 'running', 'builder-1', 1, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', 'default')",
+                    [tid],
+                )?;
+                tx.execute(
+                    "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, failure_reason, actor, attempt, fence, created_at, updated_at, org_id) \
+                     VALUES ('run-local-failed', ?1, 'builder-1', 'failed', 'spawn_failed: not found', 'builder-1', 2, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', 'default')",
+                    [tid],
+                )?;
+                for task_id in ["task-local-live", "task-local-failed"] {
+                    mcp_tasks::insert_checked(
+                        tx,
+                        &NewMcpTask {
+                            task_id,
+                            org_id: DEFAULT_ORG,
+                            owner_key: &owner.owner_key,
+                            principal_digest: owner.principal_digest.as_deref(),
+                            tool_name: "dispatch_task",
+                            backing_kind: McpTaskBackingKind::DispatchRun,
+                            backing_id: None,
+                            status_message: None,
+                            now: "2026-12-27T10:00:00+00:00",
+                            ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                            expires_at: "2026-12-27T11:00:00+00:00",
+                        },
+                        TaskCapacityLimits::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Even if `dispatch_task` returns a payload whose `state` is not in
+        //    `claimed|launched|running` (or omitted), the live `dispatch_runs`
+        //    row keeps the MCP task `working` until a poll sees a terminal row.
+        persist_ok_outcome(
+            &hub,
+            DEFAULT_ORG,
+            "task-local-live",
+            "dispatch_task",
+            McpTaskBackingKind::DispatchRun,
+            json!({ "ok": true, "run_id": "run-local-live", "state": "finished" }),
+            "2026-12-27T10:00:01+00:00",
+        )
+        .await;
+        let row =
+            hub.db().read(|c| mcp_tasks::get_by_id(c, DEFAULT_ORG, "task-local-live")).unwrap().unwrap();
+        assert_eq!(row.backing_id.as_deref(), Some("run-local-live"));
+        assert_eq!(row.status, McpTaskStatus::Working, "live dispatch_runs row must keep task working");
+        let got = bridge.get_task(&id, &owner, "task-local-live").await.unwrap();
+        assert_eq!(got.task.status(), TaskStatus::Working);
+
+        // Once the backing `dispatch_runs` row actually finishes, the next
+        // `tasks/get` poll transitions the task to `completed`.
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE dispatch_runs SET state = 'finished', exit_code = 0 WHERE run_id = 'run-local-live'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let done = bridge.get_task(&id, &owner, "task-local-live").await.unwrap();
+        assert_eq!(done.task.status(), TaskStatus::Completed);
+
+        // 2. A dispatch run that already failed in `dispatch_runs` transitions
+        //    to `failed` (not `completed`), carrying the authoritative failure_reason.
+        persist_ok_outcome(
+            &hub,
+            DEFAULT_ORG,
+            "task-local-failed",
+            "dispatch_task",
+            McpTaskBackingKind::DispatchRun,
+            json!({ "ok": false, "run_id": "run-local-failed", "state": "failed" }),
+            "2026-12-27T10:00:01+00:00",
+        )
+        .await;
+        let failed = bridge.get_task(&id, &owner, "task-local-failed").await.unwrap();
+        assert_eq!(failed.task.status(), TaskStatus::Failed);
+        assert_eq!(failed.task.task.status_message.as_deref(), Some("spawn_failed: not found"),);
+    }
+
+    #[tokio::test]
+    async fn reaper_bounds_backed_reconciliation_per_tick_and_advances_cursor_across_orgs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+        let hub = Hub::open(cfg).unwrap();
+        let bridge =
+            McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new())
+                .with_reaper_backed_batch_limit(2);
+
+        let owner_a = CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1")));
+        let owner_b = CallerOwner::from_identity(&agent_identity("org-b", "builder-2", Some("ag-2")));
+
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', '2026-12-27T10:00:00+00:00')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                     VALUES ('default', 'org-a task', 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                    [],
+                )?;
+                let tid_a = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                     VALUES ('org-b', 'org-b task', 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                    [],
+                )?;
+                let tid_b = tx.last_insert_rowid();
+
+                // 5 active backed tasks across 2 orgs: first 2 stay live (`running`),
+                // last 3 are already `finished` in `dispatch_runs`.
+                let specs = [
+                    ("t-01", DEFAULT_ORG, &owner_a, tid_a, "run-01", "running"),
+                    ("t-02", "org-b", &owner_b, tid_b, "run-02", "running"),
+                    ("t-03", DEFAULT_ORG, &owner_a, tid_a, "run-03", "finished"),
+                    ("t-04", "org-b", &owner_b, tid_b, "run-04", "finished"),
+                    ("t-05", DEFAULT_ORG, &owner_a, tid_a, "run-05", "finished"),
+                ];
+                for (i, (task_id, org, owner, hub_tid, run_id, state)) in specs.into_iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                         VALUES (?1, ?2, 'builder-1', ?3, 'builder-1', ?4, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', ?5)",
+                        rusqlite::params![run_id, hub_tid, state, (i + 1) as i64, org],
+                    )?;
+                    mcp_tasks::insert_checked(
+                        tx,
+                        &NewMcpTask {
+                            task_id,
+                            org_id: org,
+                            owner_key: &owner.owner_key,
+                            principal_digest: owner.principal_digest.as_deref(),
+                            tool_name: "dispatch_task",
+                            backing_kind: McpTaskBackingKind::DispatchRun,
+                            backing_id: Some(run_id),
+                            status_message: None,
+                            now: "2026-12-27T10:00:00+00:00",
+                            ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                            expires_at: "2026-12-27T11:00:00+00:00",
+                        },
+                        TaskCapacityLimits::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let status_of = |org: &str, tid: &str| {
+            hub.db().read(|c| mcp_tasks::get_by_id(c, org, tid)).unwrap().unwrap().status
+        };
+
+        // Tick 1: bounded to 2 rows (`t-01`, `t-02`, both still live); `t-03..t-05` untouched!
+        let _ = bridge.reap_expired().await;
+        assert_eq!(status_of(DEFAULT_ORG, "t-01"), McpTaskStatus::Working);
+        assert_eq!(status_of("org-b", "t-02"), McpTaskStatus::Working);
+        assert_eq!(
+            status_of(DEFAULT_ORG, "t-03"),
+            McpTaskStatus::Working,
+            "tick 1 must stay bounded to 2 rows"
+        );
+        assert_eq!(status_of("org-b", "t-04"), McpTaskStatus::Working, "tick 1 must stay bounded to 2 rows");
+        assert_eq!(
+            status_of(DEFAULT_ORG, "t-05"),
+            McpTaskStatus::Working,
+            "tick 1 must stay bounded to 2 rows"
+        );
+
+        // Tick 2: cursor advances past `t-02`, settles `t-03` and `t-04` across both orgs;
+        // `t-05` remains untouched until Tick 3.
+        let _ = bridge.reap_expired().await;
+        assert_eq!(status_of(DEFAULT_ORG, "t-03"), McpTaskStatus::Completed);
+        assert_eq!(status_of("org-b", "t-04"), McpTaskStatus::Completed);
+        assert_eq!(
+            status_of(DEFAULT_ORG, "t-05"),
+            McpTaskStatus::Working,
+            "tick 2 must stay bounded to 2 rows"
+        );
+
+        // Tick 3: cursor advances past `t-04`, settles `t-05` and wraps cursor to None.
+        let _ = bridge.reap_expired().await;
+        assert_eq!(status_of(DEFAULT_ORG, "t-05"), McpTaskStatus::Completed);
+        assert_eq!(status_of(DEFAULT_ORG, "t-01"), McpTaskStatus::Working);
+        assert_eq!(status_of("org-b", "t-02"), McpTaskStatus::Working);
+    }
+
+    #[tokio::test]
+    async fn admission_capacity_retry_reconciles_exhausted_owner_past_reaper_page_without_moving_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+        let hub = Hub::open(cfg).unwrap();
+
+        let mut reg = ua_tools::Registry::default();
+        reg.add(
+            ua_tools::tool("run_cmd", "instant test command", |_ctx, _args: Value| async {
+                Ok(json!({ "ok": true }))
+            })
+            .task_eligible(),
+        );
+
+        let limits = TaskCapacityLimits { max_per_owner: 2, max_per_org: 64, max_hub: 512 };
+        let bridge = McpTaskBridge::with_limits(
+            hub.clone(),
+            Arc::new(reg),
+            TaskTracker::new(),
+            limits,
+            DEFAULT_DURABLE_TTL_MS,
+        )
+        .with_reaper_backed_batch_limit(2);
+
+        let other_id = agent_identity(DEFAULT_ORG, "other-agent", Some("ag-other"));
+        let other_owner = CallerOwner::from_identity(&other_id);
+        let target_id = agent_identity(DEFAULT_ORG, "target-agent", Some("ag-target"));
+        let target_owner = CallerOwner::from_identity(&target_id);
+
+        hub.db()
+            .write(|tx| {
+                // 3 unrelated live (`running`) backed rows with earlier task IDs
+                // (> 1 reaper page of size 2), plus 2 finished backed rows for
+                // `target_owner` (putting `target_owner` at its `max_per_owner = 2` cap).
+                let specs = [
+                    ("a-01", &other_owner, "run-a-01", "running"),
+                    ("a-02", &other_owner, "run-a-02", "running"),
+                    ("a-03", &other_owner, "run-a-03", "running"),
+                    ("z-01", &target_owner, "run-z-01", "finished"),
+                    ("z-02", &target_owner, "run-z-02", "finished"),
+                ];
+                for (task_id, owner, run_id, state) in specs {
+                    tx.execute(
+                        "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                         VALUES ('default', ?1, 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                        [task_id],
+                    )?;
+                    let hub_tid = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                         VALUES (?1, ?2, 'builder-1', ?3, 'builder-1', 1, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', 'default')",
+                        rusqlite::params![run_id, hub_tid, state],
+                    )?;
+                    mcp_tasks::insert_checked(
+                        tx,
+                        &NewMcpTask {
+                            task_id,
+                            org_id: DEFAULT_ORG,
+                            owner_key: &owner.owner_key,
+                            principal_digest: owner.principal_digest.as_deref(),
+                            tool_name: "dispatch_task",
+                            backing_kind: McpTaskBackingKind::DispatchRun,
+                            backing_id: Some(run_id),
+                            status_message: None,
+                            now: "2026-12-27T10:00:00+00:00",
+                            ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                            expires_at: "2026-12-27T11:00:00+00:00",
+                        },
+                        TaskCapacityLimits { max_per_owner: 16, max_per_org: 64, max_hub: 512 },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Seed a reaper cursor to prove admission retry neither relies on nor mutates it.
+        *bridge.reaper_cursor.lock().unwrap() = Some("a-01".to_string());
+
+        let target_caller = Caller {
+            label: "target-agent".into(),
+            kind: ActorKind::Agent,
+            profile: ua_core::Profile::Developer,
+            enforce_profile: false,
+            session_key: None,
+            transport: ua_core::identity::Transport::Http,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: Some(PrincipalKind::Agent),
+            principal_id: Some("ag-target".into()),
+        };
+
+        let outcome = bridge
+            .spawn_task(TaskSpawnRequest {
+                identity: target_id.clone(),
+                owner: target_owner.clone(),
+                caller: target_caller,
+                grant: None,
+                session_anchor: None,
+                provenance: None,
+                tool_name: "run_cmd".into(),
+                args: json!({}),
+            })
+            .await
+            .expect("admission retry must reconcile target_owner's finished runs past the reaper page");
+
+        assert!(matches!(outcome, TaskSpawnOutcome::Task(_)));
+        assert_eq!(
+            *bridge.reaper_cursor.lock().unwrap(),
+            Some("a-01".to_string()),
+            "admission capacity retry must not move the background reaper cursor"
+        );
+        let status_of =
+            |tid: &str| hub.db().read(|c| mcp_tasks::get_by_id(c, DEFAULT_ORG, tid)).unwrap().unwrap().status;
+        assert_eq!(status_of("z-01"), McpTaskStatus::Completed);
+        assert_eq!(status_of("z-02"), McpTaskStatus::Completed);
+        assert_eq!(status_of("a-01"), McpTaskStatus::Working);
+        assert_eq!(status_of("a-02"), McpTaskStatus::Working);
+        assert_eq!(status_of("a-03"), McpTaskStatus::Working);
     }
 }
