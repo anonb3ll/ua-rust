@@ -2485,3 +2485,187 @@ async fn real_session_profile_reachability_for_non_default_org_admins_and_hub_op
         "non-default org membership must never resolve to operator: {who_no_op}"
     );
 }
+
+// ---------------------------------------------------------------- numeric loopback passkey UX (#3462)
+
+/// On IPv4 and IPv6 numeric loopback binds without `public_url`, `/login` and
+/// `/login/passkeys` omit unusable passkey buttons and explain how to configure
+/// a domain origin (`http://localhost:<port>` or `https://`), `POST /login/link`
+/// opens a normal session and redirects to `/ui` instead of stranding the
+/// operator at passkey enrollment, and existing origin/CSRF/approval checks hold.
+#[tokio::test]
+async fn numeric_loopback_first_login_avoids_unusable_passkey_buttons() {
+    for (bind, host_header, expected_origin) in [
+        ("127.0.0.1:18765", "127.0.0.1:18765", "http://127.0.0.1:18765"),
+        ("[::1]:18765", "[::1]:18765", "http://[::1]:18765"),
+    ] {
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        cfg.bind = bind.parse().unwrap();
+        cfg.public_url = None;
+        cfg.webauthn_rp_id = None;
+        cfg.enforce_auth = true;
+        cfg.human_identities = vec!["operator".into()];
+        let hub = TestHub::new(cfg);
+
+        // GET /login: no unusable passkey button; clear origin guidance + login-link hint.
+        let mut login_req = get("/login", None, None);
+        login_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let login_resp = hub.send(login_req).await;
+        assert_eq!(login_resp.status(), 200, "{bind}");
+        assert_strict_csp(&login_resp);
+        let login_html = text_body(login_resp).await;
+        assert!(no_inline_script(&login_html), "{bind}: {login_html}");
+        assert!(!login_html.contains("<style"), "{bind}: {login_html}");
+        assert!(!login_html.contains("id=\"go\""), "{bind}: must omit passkey button: {login_html}");
+        assert!(login_html.contains(expected_origin), "{bind}: {login_html}");
+        assert!(login_html.contains("http://localhost:18765"), "{bind}: {login_html}");
+        assert!(login_html.contains("ua login-link"), "{bind}: {login_html}");
+
+        // POST /login/passkey/start answers uniformly 503 with guidance (no label enumeration).
+        let mut known_req = post_json("/login/passkey/start", &json!({ "label": "operator" }), &[]);
+        known_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let mut unknown_req = post_json("/login/passkey/start", &json!({ "label": "nobody" }), &[]);
+        unknown_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let known = hub.send(known_req).await;
+        let unknown = hub.send(unknown_req).await;
+        assert_eq!(known.status(), 503, "{bind}");
+        assert_eq!(unknown.status(), 503, "{bind}");
+        let known_json = json_body(known).await;
+        let unknown_json = json_body(unknown).await;
+        assert_eq!(known_json, unknown_json, "{bind}: must not distinguish existing vs unknown label");
+        assert_eq!(known_json["error"], "passkeys_unavailable");
+        assert!(known_json["message"].as_str().unwrap().contains("http://localhost:18765"));
+
+        // First login via `ua login-link`: GET previews without consuming, cross-site POST is
+        // still refused 403, and same-origin POST opens a session and redirects straight to `/ui`.
+        let url = ua_server::login::create_login_link(&hub.state.hub, "operator", "test").unwrap();
+        assert!(url.starts_with(&format!("{expected_origin}/login/link?token=ual_")), "{url}");
+        let token = query_param(&url, "token").unwrap();
+
+        let mut preview_req = get(&format!("/login/link?token={token}"), None, None);
+        preview_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let preview = hub.send(preview_req).await;
+        assert_eq!(preview.status(), 200, "{bind}");
+        let preview_html = text_body(preview).await;
+        assert!(preview_html.contains("<strong>operator</strong>"), "{bind}: {preview_html}");
+        assert!(preview_html.contains("Control Center directly"), "{bind}: {preview_html}");
+
+        // Cross-site POST is still refused and leaves the link usable.
+        let mut xsite = form("/login/link", &[("token", &token)], None);
+        xsite.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        xsite.headers_mut().insert("origin", "https://other.example.net".parse().unwrap());
+        assert_eq!(hub.send(xsite).await.status(), 403, "{bind}: cross-site POST must stay refused");
+
+        let mut consume = form("/login/link", &[("token", &token)], None);
+        consume.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        consume.headers_mut().insert("origin", expected_origin.parse().unwrap());
+        let consumed = hub.send(consume).await;
+        assert!(consumed.status().is_redirection(), "{bind}: {}", consumed.status());
+        assert_eq!(location(&consumed), "/ui", "{bind}: must route to Control Center, not enrollment");
+        let raw_cookie = set_cookie_header(&consumed).unwrap();
+        assert!(raw_cookie.contains("Secure") && raw_cookie.contains("HttpOnly"), "{raw_cookie}");
+        let cookie = session_cookie(&consumed).unwrap();
+
+        // Session is a verified hub owner session that can reach `/api/session`.
+        let mut sess_req = get("/api/session", Some(&cookie), None);
+        sess_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let sess = json_body(hub.send(sess_req).await).await;
+        assert_eq!(sess["auth"], "cookie");
+        assert_eq!(sess["identity"], "operator");
+        assert_eq!(sess["hub_owner"], true);
+        let csrf = sess["csrf_token"].as_str().unwrap().to_string();
+
+        // Visiting `/login/passkeys` directly never strands the operator: no register button,
+        // actionable origin guidance, and a prominent link to `/ui`.
+        let mut pk_req = get("/login/passkeys", Some(&cookie), None);
+        pk_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let pk_resp = hub.send(pk_req).await;
+        assert_eq!(pk_resp.status(), 200, "{bind}");
+        assert_strict_csp(&pk_resp);
+        let pk_html = text_body(pk_resp).await;
+        assert!(no_inline_script(&pk_html), "{bind}: {pk_html}");
+        assert!(!pk_html.contains("id=\"add\""), "{bind}: must omit register button: {pk_html}");
+        assert!(pk_html.contains("href=\"/ui\">Open the Control Center</a>"), "{bind}: {pk_html}");
+        assert!(pk_html.contains("http://localhost:18765"), "{bind}: {pk_html}");
+
+        // Register start still enforces auth (401) and CSRF (403) before returning 503 guidance.
+        let mut anon_reg = post_json("/login/passkeys/register/start", &json!({}), &[]);
+        anon_reg.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        assert_eq!(hub.send(anon_reg).await.status(), 401, "{bind}");
+
+        let mut no_csrf = post_json("/login/passkeys/register/start", &json!({}), &[("cookie", &cookie)]);
+        no_csrf.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        assert_eq!(hub.send(no_csrf).await.status(), 403, "{bind}");
+
+        let mut with_csrf = post_json(
+            "/login/passkeys/register/start",
+            &json!({}),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        );
+        with_csrf.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let reg_resp = hub.send(with_csrf).await;
+        assert_eq!(reg_resp.status(), 503, "{bind}");
+        let reg_json = json_body(reg_resp).await;
+        assert_eq!(reg_json["error"], "passkeys_unavailable");
+        assert!(reg_json["message"].as_str().unwrap().contains("http://localhost:18765"));
+    }
+}
+
+/// With `public_url` set to `http://localhost:<port>` or a configured `https://`
+/// origin, passkey sign-in and first-login enrollment stay active and report
+/// the matching relying-party id.
+#[tokio::test]
+async fn localhost_and_https_origins_preserve_passkey_enrollment_flow() {
+    for (public_url, host_header, expected_rp_id) in [
+        ("http://localhost:18765", "localhost:18765", "localhost"),
+        ("https://hub.example.com", "hub.example.com", "hub.example.com"),
+    ] {
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        cfg.bind = "127.0.0.1:18765".parse().unwrap();
+        cfg.public_url = Some(public_url.into());
+        cfg.enforce_auth = true;
+        cfg.human_identities = vec!["operator".into()];
+        let hub = TestHub::new(cfg);
+
+        // GET /login shows the enabled passkey sign-in button.
+        let mut login_req = get("/login", None, None);
+        login_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let login_resp = hub.send(login_req).await;
+        assert_eq!(login_resp.status(), 200, "{public_url}");
+        let login_html = text_body(login_resp).await;
+        assert!(login_html.contains("id=\"go\""), "{public_url}: {login_html}");
+        assert!(login_html.contains("/login/assets/login.js"), "{public_url}: {login_html}");
+
+        // First-login link redirects to /login/passkeys for enrollment.
+        let url = ua_server::login::create_login_link(&hub.state.hub, "operator", "test").unwrap();
+        let token = query_param(&url, "token").unwrap();
+        let mut consume = form("/login/link", &[("token", &token)], None);
+        consume.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        consume.headers_mut().insert("origin", public_url.parse().unwrap());
+        let consumed = hub.send(consume).await;
+        assert_eq!(location(&consumed), "/login/passkeys", "{public_url}");
+        let cookie = session_cookie(&consumed).unwrap();
+
+        // /login/passkeys offers registration and the Control Center link.
+        let mut pk_req = get("/login/passkeys", Some(&cookie), None);
+        pk_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let pk_html = text_body(hub.send(pk_req).await).await;
+        assert!(pk_html.contains("id=\"add\""), "{public_url}: {pk_html}");
+        assert!(pk_html.contains("href=\"/ui\">Open the Control Center</a>"), "{public_url}: {pk_html}");
+
+        // Registration ceremony starts with the expected rp_id.
+        let mut sess_req = get("/api/session", Some(&cookie), None);
+        sess_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let csrf = json_body(hub.send(sess_req).await).await["csrf_token"].as_str().unwrap().to_string();
+        let mut reg_req = post_json(
+            "/login/passkeys/register/start",
+            &json!({}),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        );
+        reg_req.headers_mut().insert(header::HOST, host_header.parse().unwrap());
+        let reg_resp = hub.send(reg_req).await;
+        assert_eq!(reg_resp.status(), 200, "{public_url}");
+        let v = json_body(reg_resp).await;
+        assert_eq!(v["options"]["publicKey"]["rp"]["id"], expected_rp_id, "{public_url}: {v}");
+    }
+}

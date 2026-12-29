@@ -699,16 +699,78 @@ pub fn insecure_origin_warning(cfg: &ua_core::Config) -> Option<String> {
     ))
 }
 
-fn webauthn(state: &AppState) -> Result<Webauthn, String> {
-    let cfg = state.hub.cfg();
-    let origin = Url::parse(&cfg.public_base_url()).map_err(|e| format!("public_url is not a URL: {e}"))?;
+fn localhost_suggestion(origin: &url::Url) -> String {
+    match origin.port() {
+        Some(port) => format!("http://localhost:{port}"),
+        None => "http://localhost".to_string(),
+    }
+}
+
+/// Build the WebAuthn relying-party verifier for `cfg`, or explain why
+/// passkeys are unavailable at this origin and how to configure one.
+fn build_webauthn(cfg: &ua_core::Config) -> Result<Webauthn, String> {
+    let base = cfg.public_base_url();
+    let origin = Url::parse(&base).map_err(|e| format!("public_url is not a URL: {e}"))?;
+    match origin.host() {
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => {
+            let suggested = localhost_suggestion(&origin);
+            return Err(format!(
+                "Passkeys require a domain name, not a numeric loopback address ({base}). \
+                 Set public_url = \"{suggested}\" (or an https:// domain) and open the hub at \
+                 that same origin to use passkeys; leave webauthn_rp_id unset or match that \
+                 domain. Until then, sign in with `ua login-link <label>`."
+            ));
+        }
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => {
+            let suggested = localhost_suggestion(&origin);
+            return Err(format!(
+                "Passkeys require a domain name, not a numeric loopback address ({base}). \
+                 Set public_url = \"{suggested}\" (or an https:// domain) and open the hub at \
+                 that same origin to use passkeys; leave webauthn_rp_id unset or match that \
+                 domain. Until then, sign in with `ua login-link <label>`."
+            ));
+        }
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {
+            return Err(format!(
+                "Passkeys require a domain name, not an IP address ({base}). \
+                 Set public_url to an https:// domain (and a matching webauthn_rp_id, if set) \
+                 and open the hub at that same origin."
+            ));
+        }
+        Some(url::Host::Domain(_)) => {
+            if origin.scheme() != "https" && !(origin.scheme() == "http" && is_loopback_origin(&origin)) {
+                return Err(format!(
+                    "Passkeys require a secure context (https://<domain> or http://localhost:<port>), \
+                     not {base}. Serve the hub over HTTPS, set public_url to that https:// origin, \
+                     and open the hub at that same address."
+                ));
+            }
+        }
+        None => return Err("public_url has no host".to_string()),
+    }
     let rp_id = match &cfg.webauthn_rp_id {
-        Some(id) => id.clone(),
-        None => origin.host_str().ok_or("public_url has no host")?.to_string(),
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => origin.host_str().ok_or("public_url has no host")?.to_string(),
     };
-    WebauthnBuilder::new(&rp_id, &origin)
-        .and_then(|b| b.rp_name("ua-rust hub").build())
-        .map_err(|e| format!("passkeys are unavailable: {e}"))
+    WebauthnBuilder::new(&rp_id, &origin).and_then(|b| b.rp_name("ua-rust hub").build()).map_err(|e| {
+        format!(
+            "Passkeys are unavailable for origin {base} (webauthn_rp_id={rp_id}): {e}. \
+             Set public_url to https://<domain> or http://localhost:<port>, ensure \
+             webauthn_rp_id matches that domain (or leave it unset), and open the hub at that \
+             same origin."
+        )
+    })
+}
+
+/// Actionable explanation when passkeys cannot be used at the hub's effective
+/// origin (for example a numeric loopback address such as `http://127.0.0.1:8765`,
+/// where WebAuthn requires a domain name). `None` when passkeys are ready.
+pub fn passkey_origin_warning(cfg: &ua_core::Config) -> Option<String> {
+    build_webauthn(cfg).err()
+}
+
+fn webauthn(state: &AppState) -> Result<Webauthn, String> {
+    build_webauthn(state.hub.cfg())
 }
 
 fn user_uuid(label: &str) -> Uuid {
@@ -932,6 +994,10 @@ struct LoginStart {
 /// membership, or missing passkeys all return the same generic error so this
 /// route never reveals whether an organization or membership exists.
 async fn passkey_login_start(State(state): State<AppState>, Json(body): Json<LoginStart>) -> Response {
+    let wa = match webauthn(&state) {
+        Ok(w) => w,
+        Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
+    };
     let label = body.label.trim().to_string();
     let target_org = body
         .org
@@ -949,10 +1015,6 @@ async fn passkey_login_start(State(state): State<AppState>, Json(body): Json<Log
             Ok(None) => return generic(),
             Err(e) => return server_error(e),
         };
-    let wa = match webauthn(&state) {
-        Ok(w) => w,
-        Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
-    };
     let keys = match load_passkeys(&state.hub, &member.user_id).await {
         Ok(k) if !k.is_empty() => k,
         Ok(_) => return generic(),
@@ -1247,11 +1309,19 @@ async fn link_page(State(state): State<AppState>, Query(q): Query<LinkQuery>) ->
         Ok(None) => return dead_link_page(),
         Err(e) => return server_error(e),
     };
+    let notice = match passkey_origin_warning(state.hub.cfg()) {
+        Some(reason) => format!(
+            "<div class=\"notice\"><p><strong>Passkeys are unavailable at this origin.</strong> \
+             Continue opens the Control Center directly.</p><p class=\"hint\">{}</p></div>",
+            html_escape(&reason)
+        ),
+        None => String::new(),
+    };
     let body = format!(
         "<h1>Sign in to the hub</h1><p>This one-time link signs this browser in to the Control Center as \
 <strong>{}</strong>. Continue only if that is your account.</p>\
 <form method=\"post\" action=\"/login/link\"><input type=\"hidden\" name=\"token\" value=\"{}\">\
-<button type=\"submit\">Continue</button></form>",
+<button type=\"submit\">Continue</button></form>{notice}",
         html_escape(&member.name),
         html_escape(&token)
     );
@@ -1331,7 +1401,12 @@ async fn link_consume(
         .await;
     match consumed {
         Ok(Fenced::Issued((raw, _))) => {
-            with_session(&state, raw, Redirect::to("/login/passkeys").into_response()).await
+            let dest = if passkey_origin_warning(state.hub.cfg()).is_none() {
+                "/login/passkeys"
+            } else {
+                DEFAULT_NEXT
+            };
+            with_session(&state, raw, Redirect::to(dest).into_response()).await
         }
         Ok(Fenced::SourceGone) => dead_link_page(),
         Err(e) => server_error(e),
@@ -1567,15 +1642,24 @@ async fn login_page(
     if session_from_headers(&state, &headers).await.is_some() {
         return Redirect::to(&next).into_response();
     }
-    let body = format!(
-        "<h1>Sign in</h1><label for=\"label\">Identity</label><input id=\"label\" autocomplete=\"username webauthn\" \
+    let body = match passkey_origin_warning(state.hub.cfg()) {
+        None => format!(
+            "<h1>Sign in</h1><label for=\"label\">Identity</label><input id=\"label\" autocomplete=\"username webauthn\" \
 value=\"{first}\"><button id=\"go\" type=\"button\" data-next=\"{next}\">Sign in with a passkey</button>\
 <p id=\"msg\" class=\"hint\"></p>\
 <p class=\"hint\">First sign-in on a new hub: run <code>ua login-link &lt;label&gt;</code> on the hub host and open \
 the link it prints, then register a passkey.</p><script src=\"{LOGIN_JS_PATH}\" defer></script>",
-        first = html_escape(state.hub.cfg().human_identities.first().map(String::as_str).unwrap_or("")),
-        next = html_escape(&next),
-    );
+            first = html_escape(state.hub.cfg().human_identities.first().map(String::as_str).unwrap_or("")),
+            next = html_escape(&next),
+        ),
+        Some(reason) => format!(
+            "<h1>Sign in</h1><div class=\"notice\"><p><strong>Passkeys are unavailable at this origin.</strong></p>\
+<p>{reason}</p></div>\
+<p class=\"hint\">Sign in now with a one-time link: run <code>ua login-link &lt;label&gt;</code> on the hub host and \
+open the link it prints.</p>",
+            reason = html_escape(&reason),
+        ),
+    };
     html_page(StatusCode::OK, "Sign in", &body)
 }
 
@@ -1590,30 +1674,50 @@ async fn passkeys_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         .read_async(move |c| ua_store::people::passkeys_of(c, &user_id))
         .await
         .unwrap_or_default();
+    let warning = passkey_origin_warning(state.hub.cfg());
     let list: String = if keys.is_empty() {
-        "<p class=\"hint\">No passkey yet. Register one so you can sign in without a login link.</p>".into()
+        if warning.is_none() {
+            "<p class=\"hint\">No passkey yet. Register one so you can sign in without a login link.</p>"
+                .into()
+        } else {
+            String::new()
+        }
     } else {
-        keys.iter()
-            .map(|k| {
-                format!(
-                    "<li>{} <span class=\"hint\">added {}, last used {}</span></li>",
-                    html_escape(k.name.as_deref().unwrap_or("passkey")),
-                    html_escape(&k.created_at),
-                    html_escape(k.last_used_at.as_deref().unwrap_or("never"))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("")
+        format!(
+            "<ul>{}</ul>",
+            keys.iter()
+                .map(|k| {
+                    format!(
+                        "<li>{} <span class=\"hint\">added {}, last used {}</span></li>",
+                        html_escape(k.name.as_deref().unwrap_or("passkey")),
+                        html_escape(&k.created_at),
+                        html_escape(k.last_used_at.as_deref().unwrap_or("never"))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        )
     };
-    let body = format!(
-        "<h1>Passkeys for {label}</h1><ul>{list}</ul><label for=\"name\">Name for a new passkey</label>\
+    let body = match warning {
+        None => format!(
+            "<h1>Passkeys for {label}</h1>{list}<label for=\"name\">Name for a new passkey</label>\
 <input id=\"name\" placeholder=\"laptop\"><button id=\"add\" type=\"button\" data-csrf=\"{csrf}\">Register a passkey</button>\
 <p id=\"msg\" class=\"hint\"></p><p><a href=\"/ui\">Open the Control Center</a></p>\
 <form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
 <button class=\"secondary\" type=\"submit\">Sign out</button></form><script src=\"{LOGIN_JS_PATH}\" defer></script>",
-        label = html_escape(&sess.label),
-        csrf = html_escape(&sess.csrf_token),
-    );
+            label = html_escape(&sess.label),
+            csrf = html_escape(&sess.csrf_token),
+        ),
+        Some(reason) => format!(
+            "<h1>Passkeys for {label}</h1><div class=\"notice\"><p><strong>Passkeys are unavailable at this origin.</strong></p>\
+<p>{reason}</p></div><p><a class=\"button\" href=\"/ui\">Open the Control Center</a></p>{list}\
+<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+<button class=\"secondary\" type=\"submit\">Sign out</button></form>",
+            label = html_escape(&sess.label),
+            reason = html_escape(&reason),
+            csrf = html_escape(&sess.csrf_token),
+        ),
+    };
     // The sign-out form must still work once the session has expired.
     with_form_origin(html_page(StatusCode::OK, "Passkeys", &body))
 }
@@ -1688,5 +1792,52 @@ mod tests {
         cfg.ui_cookie_secure = false;
         cfg.human_identities.clear();
         assert!(insecure_origin_warning(&cfg).is_none());
+    }
+
+    #[test]
+    fn passkey_origin_warning_covers_loopback_localhost_and_https() {
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+
+        // IPv4 loopback derived from bind (default 127.0.0.1:8765 and custom port).
+        cfg.bind = "127.0.0.1:18765".parse().unwrap();
+        let w = passkey_origin_warning(&cfg).expect("IPv4 loopback warns");
+        assert!(w.contains("http://127.0.0.1:18765"), "{w}");
+        assert!(w.contains("public_url = \"http://localhost:18765\""), "{w}");
+        assert!(w.contains("https://"), "{w}");
+        assert!(w.contains("ua login-link"), "{w}");
+
+        // IPv6 loopback derived from bind.
+        cfg.bind = "[::1]:18765".parse().unwrap();
+        let w = passkey_origin_warning(&cfg).expect("IPv6 loopback warns");
+        assert!(w.contains("http://[::1]:18765"), "{w}");
+        assert!(w.contains("public_url = \"http://localhost:18765\""), "{w}");
+
+        // Explicit localhost origin works for WebAuthn.
+        cfg.bind = "127.0.0.1:18765".parse().unwrap();
+        cfg.public_url = Some("http://localhost:18765".into());
+        assert!(passkey_origin_warning(&cfg).is_none(), "localhost origin supports passkeys");
+
+        // Configured HTTPS origin works with default or suffix webauthn_rp_id.
+        cfg.public_url = Some("https://hub.example.com".into());
+        assert!(passkey_origin_warning(&cfg).is_none());
+        cfg.webauthn_rp_id = Some("example.com".into());
+        assert!(passkey_origin_warning(&cfg).is_none());
+
+        // Mismatched webauthn_rp_id produces actionable guidance.
+        cfg.webauthn_rp_id = Some("other.example.net".into());
+        let w = passkey_origin_warning(&cfg).expect("mismatched rp_id warns");
+        assert!(w.contains("webauthn_rp_id=other.example.net"), "{w}");
+        assert!(w.contains("public_url"), "{w}");
+        cfg.webauthn_rp_id = None;
+
+        // Non-loopback IP and plain HTTP remote domain both produce guidance.
+        cfg.public_url = Some("https://192.0.2.1:8765".into());
+        let w = passkey_origin_warning(&cfg).expect("non-loopback IP warns");
+        assert!(w.contains("IP address"), "{w}");
+        assert!(w.contains("https://"), "{w}");
+
+        cfg.public_url = Some("http://hub.example.com".into());
+        let w = passkey_origin_warning(&cfg).expect("plain HTTP domain warns");
+        assert!(w.contains("https://<domain>"), "{w}");
     }
 }

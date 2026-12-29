@@ -906,6 +906,10 @@ async fn run_cmd(
                             }
                             if let Some(w) = ua_server::login::insecure_origin_warning(&cfg) {
                                 tracing::warn!("{w}");
+                            } else if !cfg.human_identities.is_empty()
+                                && let Some(w) = ua_server::login::passkey_origin_warning(&cfg)
+                            {
+                                tracing::warn!("{w}");
                             }
                             match ua_server::oauth::register::prune_unused_clients(&hub).await {
                                 Ok(0) => {}
