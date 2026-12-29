@@ -1,6 +1,7 @@
 {
  "VALID_PROFILES": [
   "acp-session",
+  "approver",
   "coordinator",
   "developer",
   "lead",
@@ -54,6 +55,9 @@
   "injection_triage",
   "mcp_health_telemetry",
   "state_sync_verify"
+ ],
+ "APPROVER_EXTRA_TOOLS": [
+  "approval_resolve"
  ],
  "REVIEWER_DENIED_TOOLS": [
   "approval_resolve",

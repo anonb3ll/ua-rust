@@ -189,23 +189,43 @@ async fn the_other_roles_are_refused_until_the_organization_names_them() {
     assert_eq!((status, &v["status"]), (200, &json!("approved")), "{v}");
 }
 
-/// The profile bounds the role. An organization created with the default
-/// `allowed_profiles` gives its owner `lead`, which leaves out
-/// `approval_resolve`: the known gap of task #3448, pinned here until an
-/// owner's default profile can decide.
+/// The profile bounds the role, so an organization's default profiles must let
+/// its owner decide (task #3448), and nobody else.
 #[tokio::test]
-async fn an_owner_under_the_default_allowed_profiles_is_still_refused() {
+async fn an_owner_decides_under_a_new_organizations_default_profiles() {
     let e = Env::new().await;
     let id = e.park(ORG_B).await;
+    let defaults = serde_json::to_string(ua_store::org::NEW_ORG_PROFILES).unwrap();
+    exec(&e.hub, format!("UPDATE orgs SET allowed_profiles = '{defaults}' WHERE id = '{ORG_B}'"));
+    for role in ["org_admin", "team_lead", "member", "auditor"] {
+        e.role(role);
+        assert_eq!(e.page(&e.person, id).await.1["may_approve"], "no", "{role}");
+        assert_eq!(e.decide(&e.person, id, "approve").await.0, 403, "{role}");
+    }
+    e.role("org_owner");
+    assert_eq!(e.page(&e.person, id).await.1["may_approve"], "yes");
+    let (status, v) = e.decide(&e.person, id, "approve").await;
+    assert_eq!((status, &v["status"]), (200, &json!("approved")), "{v}");
+}
+
+/// Naming a second approver role does not widen that role's profile: outside
+/// `coordinator` only the owner gets one that decides.
+#[tokio::test]
+async fn an_added_approver_role_is_still_refused_by_its_profile() {
+    let e = Env::new().await;
+    let id = e.park(ORG_B).await;
+    let defaults = serde_json::to_string(ua_store::org::NEW_ORG_PROFILES).unwrap();
     exec(
         &e.hub,
         format!(
-            "INSERT INTO orgs (id, slug, display_name, created_at) VALUES ('org-defaults', 'd', 'D', '{AT}'); \
-             UPDATE orgs SET allowed_profiles = \
-             (SELECT allowed_profiles FROM orgs WHERE id = 'org-defaults') WHERE id = '{ORG_B}'"
+            "UPDATE orgs SET allowed_profiles = '{defaults}', \
+             approval_roles = '[\"org_owner\",\"org_admin\",\"team_lead\",\"member\"]' WHERE id = '{ORG_B}'"
         ),
     );
-    e.refused(id, "profile_denied").await;
+    for role in ["org_admin", "team_lead", "member"] {
+        e.role(role);
+        e.refused(id, "profile_denied").await;
+    }
 }
 
 #[tokio::test]
