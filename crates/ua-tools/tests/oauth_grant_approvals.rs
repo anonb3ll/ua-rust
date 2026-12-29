@@ -413,10 +413,10 @@ async fn legacy_old_store_null_grant_rows_fail_closed_for_oauth_and_stay_usable_
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("ua.db");
 
-    // 1. Open an old store containing every schema part EXCEPT `approvals.v10.oauth_grant_binding`.
+    // 1. Open an old store containing the exact registration prefix right before `approvals.v10.oauth_grant_binding`.
     let old_parts: Vec<_> = ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| p.name != ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name)
+        .take_while(|p| p.name != ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name)
         .collect();
     let old_db = Db::open(&db_path, &old_parts).unwrap();
     let now = ua_core::time::now();
