@@ -2475,10 +2475,21 @@ An `org_owner` whose membership names no profile gets `approver` when the list
 allows it (`coordinator` comes first), so an owner can decide approvals from the
 start. `approver` is a ceiling on tools, not a right to approve:
 `approval_resolve` checks the person, the active membership, the organization
-and `approval_roles` on every call. Under the default list it is the owner's
-alone: another role added to `approval_roles` is still refused, because its
-profile does not allow the tool. A hub owner in the default organization keeps
-the profile the hub configuration names.
+and `approval_roles` on every call. When an organization adds a non-owner role
+(`org_admin`, `team_lead`, or `member`) to `approval_roles` without enabling
+`coordinator`, verified Control Center browser sessions holding that role (with
+no explicit `org_memberships.profile`, a base role profile of at least
+`developer`, and a deciding profile admitted in `orgs.allowed_profiles`) receive
+ephemeral access to `approval_resolve` only (task #3457): `org_admin` derives
+`approver` when `lead` is admitted, while `team_lead`, `member`, and a
+`lead`-less `org_admin` keep their base profile plus `approval_resolve` alone —
+never any `lead` or `coordinator` tools, never persisted, never inherited by
+spawned calls, and never granted to non-browser credentials (`/mcp`, session
+credentials, OAuth, or bearer tokens). An explicit `org_memberships.profile`
+(such as `reviewer`) is honoured verbatim and never widened, and omitting
+`developer` from `orgs.allowed_profiles` keeps non-owner roles below the
+`developer` floor. A hub owner in the default organization keeps the profile
+the hub configuration names.
 
 `org_create` writes the default above; the column's own `DEFAULT` in the schema
 is the list from before `approver` and stays as it was released.

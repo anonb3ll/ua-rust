@@ -267,27 +267,37 @@ async fn org_b_approver_roles_default_to_owner_and_only_the_owner_configures_the
     );
 }
 
-/// Task #3456: settings under which nobody could decide an approval are
-/// refused, whichever of the two lists would cause it.
+/// Tasks #3456, #3457, #3458: settings under which no active member could
+/// decide an approval are refused, whichever of the two lists would cause it.
 #[tokio::test]
 async fn settings_that_leave_nobody_to_approve_are_refused() {
     let h = H::new(true);
     let b_owner = person(ORG_B, "b-owner", "u-b-owner");
     let b_owner2 = person(ORG_B, "b-owner2", "u-b-owner2");
-    // `org-b` allows `coordinator` and `developer`.
+    // `org-b` allows `coordinator` and `developer` and has active members in
+    // every role.
     for bad in [
+        // No profile in `allowed_profiles` allows `approval_resolve`.
         json!({ "allowed_profiles": ["developer"] }),
         json!({ "allowed_profiles": ["developer", "lead"] }),
-        json!({ "approval_roles": ["member"] }),
-        json!({ "approval_roles": ["team_lead", "member"] }),
-        // `approver` is the owner's alone; an admin gets `lead`.
-        json!({ "allowed_profiles": ["approver", "lead"], "approval_roles": ["org_admin"] }),
+        // `#3457` Developer floor: omitting `developer` leaves non-owner roles
+        // at `reviewer`, which never receives ephemeral `approval_resolve`.
+        json!({ "allowed_profiles": ["approver", "reviewer"], "approval_roles": ["member"] }),
+        json!({ "allowed_profiles": ["approver", "reviewer"], "approval_roles": ["team_lead", "member"] }),
+        json!({ "allowed_profiles": ["approver", "reviewer"], "approval_roles": ["org_admin"] }),
     ] {
         let e = h.settings_update(&b_owner, &b_owner2, bad.clone()).await.unwrap_err();
         assert_eq!(reason(&e), "no_approver", "{bad}: {e:?}");
     }
+    // `#3457`: non-owner roles with active holders and >= Developer base
+    // profile CAN now decide under a deciding ceiling (`coordinator` or
+    // `approver`).
     for good in [
         json!({ "approval_roles": ["org_admin"] }),
+        json!({ "approval_roles": ["member"] }),
+        json!({ "approval_roles": ["team_lead", "member"] }),
+        json!({ "allowed_profiles": ["approver", "lead"], "approval_roles": ["org_admin"] }),
+        json!({ "allowed_profiles": ["approver", "developer"], "approval_roles": ["org_admin"] }),
         json!({ "allowed_profiles": ["approver", "lead"], "approval_roles": ["org_owner"] }),
     ] {
         let v = h.settings_update(&b_owner, &b_owner2, good.clone()).await;
@@ -295,11 +305,27 @@ async fn settings_that_leave_nobody_to_approve_are_refused() {
         h.hub
             .db()
             .write(|tx| {
-                tx.execute("UPDATE orgs SET approval_roles = '[\"org_owner\"]' WHERE id = ?1", [ORG_B])?;
+                tx.execute(
+                    "UPDATE orgs SET allowed_profiles = '[\"coordinator\",\"developer\"]', \
+                     approval_roles = '[\"org_owner\"]' WHERE id = ?1",
+                    [ORG_B],
+                )?;
                 Ok(())
             })
             .unwrap();
     }
+    // Active-holder check (`#3457` + `#3458`): removing the only `member`
+    // makes `approval_roles: ["member"]` fail closed with `no_approver`.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("DELETE FROM org_memberships WHERE org_id = ?1 AND user_id = 'u-b-member'", [ORG_B])?;
+            Ok(())
+        })
+        .unwrap();
+    let e =
+        h.settings_update(&b_owner, &b_owner2, json!({ "approval_roles": ["member"] })).await.unwrap_err();
+    assert_eq!(reason(&e), "no_approver", "empty member role must refuse: {e:?}");
 }
 
 /// Owner decision 2026-12-16: an `org_owner` may resolve its own request in

@@ -13,9 +13,10 @@ pub use ua_org::authz::{
     caller_membership, human, membership_gate, person, require_single_org_for_anonymous,
 };
 pub use ua_org::people::{
-    BootstrapReport, Membership, SIGN_IN_ROLES, SUSPENDED_SIGN_IN_ROLES, hub_owner_label, hub_owner_member,
-    is_hub_owner, is_person_label, login_member, membership_generation, named_member,
-    person_keeps_configured_profile, reserved_agent_subject, resolve_person_profile, session_actor_kind,
+    BootstrapReport, Membership, PersonAccess, SIGN_IN_ROLES, SUSPENDED_SIGN_IN_ROLES, hub_owner_label,
+    hub_owner_member, is_hub_owner, is_person_label, login_member, membership_generation, named_member,
+    person_keeps_configured_profile, reserved_agent_subject, resolve_person_access,
+    resolve_person_access_for_member, resolve_person_profile, role_profile_for_org, session_actor_kind,
     session_member, sign_in_memberships,
 };
 
@@ -72,6 +73,10 @@ pub struct UiSessionFence {
     pub generation: i64,
     pub user_id: String,
     pub org_id: String,
+    /// Ephemeral `#3457` non-owner `approval_resolve`-only capability computed
+    /// live in `login::live_session` for this verified browser session (zero
+    /// extra per-call DB queries; stripped when capturing spawned call scopes).
+    pub narrow_approval_resolve: bool,
 }
 
 tokio::task_local! {
