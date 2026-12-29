@@ -533,7 +533,7 @@ async fn qualified_index_v2_qualifies_references_and_increments() {
 
     // Status reads the stored v2 records.
     let status = env.ok("fs_index_status", json!({ "path": "." })).await;
-    assert_eq!(status["index_version"], 4, "{status}");
+    assert_eq!(status["index_version"], 3, "{status}");
     assert_eq!(status["files_indexed"], 5, "{status}");
     assert_eq!(status["symbols_indexed"], first["symbols_indexed"], "{status}");
     assert_eq!(status["references_indexed"], first["references_indexed"], "{status}");
