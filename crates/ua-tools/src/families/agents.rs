@@ -548,7 +548,7 @@ fn is_open(status: &str) -> bool {
     OPEN_STATUSES.contains(&status)
 }
 
-fn is_live(status: &str, heartbeat: Option<&str>, now: i64) -> bool {
+pub(super) fn is_live(status: &str, heartbeat: Option<&str>, now: i64) -> bool {
     is_open(status) && age_s(heartbeat, now).is_some_and(|a| a <= SESSION_LIVE_MINUTES * 60)
 }
 
