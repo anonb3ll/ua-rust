@@ -96,6 +96,10 @@ pub struct ReviseArgs {
     pub summary: Option<String>,
     /// Acting identity for an unverified caller; a verified caller acts as itself.
     pub actor: Option<String>,
+    /// Optional dispatch run id producing this revision (verified live for this
+    /// task, or operator-cited for an ended run; superseded by a run-bound
+    /// session credential when present).
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -204,6 +208,8 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
     let commit = ua_deliverables::commit_identity(&a.commit)?;
     let summary = ua_deliverables::summary(a.summary.as_deref())?;
     let who = acting_identity(&ctx.caller, a.actor.as_deref())?;
+    let run_id = a.run_id.clone();
+    let active_grant = crate::grant::current();
     let ctx2 = ctx.clone();
     let (out, task_id, moved) = ctx
         .hub
@@ -216,6 +222,14 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
             let task = caller_task(tx, &ctx2, d.task_id)?;
             require_writer(tx, &ctx2, &task, &who, d.task_id)?;
             let repo = bound_repo(tx, org, &task, d.task_id)?;
+            let attempt = crate::attempt_binding::resolve_for_write(
+                tx,
+                ctx2.hub.cfg(),
+                &ctx2.caller,
+                active_grant.as_deref(),
+                d.task_id,
+                run_id.as_deref(),
+            )?;
             let (d, rev, recorded) = ua_deliverables::record_revision(
                 tx,
                 NewRevision {
@@ -225,6 +239,7 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
                     repo: &repo,
                     summary: summary.as_deref(),
                     producer: &who,
+                    attempt,
                 },
             )?;
             // The capsule head moves to the revision through the workflow

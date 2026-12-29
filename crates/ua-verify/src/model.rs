@@ -589,6 +589,14 @@ pub struct ArtifactEntry {
     pub recorded_policy_authorization_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_approval_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_fence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_binding_origin: Option<String>,
 }
 
 impl ArtifactEntry {
@@ -598,6 +606,10 @@ impl ArtifactEntry {
             || self.recorded_policy_binding_mode.is_some()
             || self.recorded_policy_authorization_id.is_some()
             || self.recorded_approval_id.is_some()
+            || self.recorded_run_id.is_some()
+            || self.recorded_attempt.is_some()
+            || self.recorded_fence.is_some()
+            || self.recorded_binding_origin.is_some()
     }
 }
 

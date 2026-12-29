@@ -359,6 +359,8 @@ pub struct NewRevision<'a> {
     /// Already validated with [`summary`].
     pub summary: Option<&'a str>,
     pub producer: &'a str,
+    /// Optional verified run-attempt provenance (`#3397` S2).
+    pub attempt: Option<ua_store::attempt_binding::AttemptBinding>,
 }
 
 /// Record a revision, or return the latest one when it is the same commit
@@ -425,28 +427,44 @@ pub fn record_revision(tx: &mut WriteTx<'_>, r: NewRevision<'_>) -> UaResult<(De
                 ),
             ));
         }
+        if let Some(ref incoming) = r.attempt {
+            let existing = ua_store::attempt_binding::revision_attempt_by_id(tx, org, seen.id)?;
+            if existing.as_ref().is_none_or(|e| !e.same_attempt(incoming)) {
+                return Err(UaError::denied(
+                    "run_attempt_mismatch",
+                    format!(
+                        "commit {} is already revision {} of deliverable {} with a different attempt binding",
+                        short(&identity),
+                        seen.rev_no,
+                        d.id
+                    ),
+                ));
+            }
+        }
         return Ok((d, seen, false));
     }
     let rev_no = latest.as_ref().map_or(1, |l| l.rev_no + 1);
     let now = ua_core::time::now();
-    tx.execute(
-        "INSERT INTO deliverable_revisions (org_id, deliverable_id, rev_no, identity, repo, summary, producer, \
-         recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![org, d.id, rev_no, identity, want, r.summary, r.producer, now],
-    )?;
+    if let Some(ref att) = r.attempt {
+        ua_store::attempt_binding::insert_deliverable_revision_with_attempt(
+            tx, org, d.id, rev_no, &identity, want, r.summary, r.producer, &now, att,
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO deliverable_revisions (org_id, deliverable_id, rev_no, identity, repo, summary, \
+             producer, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![org, d.id, rev_no, identity, want, r.summary, r.producer, now],
+        )?;
+    }
     let id = tx.last_insert_rowid();
-    ledger::append(
-        tx,
-        EventInput::new(
-            org,
-            REVISED,
-            json!({
-                "org_id": org, "deliverable_id": d.id, "task_id": d.task_id, "revision_id": id, "rev_no": rev_no,
-                "kind": d.kind, "identity": identity, "repo": want,
-            }),
-        )
-        .by(r.producer.to_string()),
-    )?;
+    let mut ev = json!({
+        "org_id": org, "deliverable_id": d.id, "task_id": d.task_id, "revision_id": id, "rev_no": rev_no,
+        "kind": d.kind, "identity": identity, "repo": want,
+    });
+    if let Some(ref att) = r.attempt {
+        ua_store::attempt_binding::put_event_fields(&mut ev, att);
+    }
+    ledger::append(tx, EventInput::new(org, REVISED, ev).by(r.producer.to_string()))?;
     let rev = tx.query_row(
         &format!("SELECT {REVISION_COLUMNS} FROM deliverable_revisions WHERE id = ?1"),
         [id],

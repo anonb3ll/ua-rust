@@ -189,8 +189,14 @@ To ground every governed call and merge release in the exact policy evaluated:
      `binding_changed` naming the new approval ID so the caller can recover
      without a manual revoke.
    - Keep `policy_ref` strictly as a human-readable label. A free-text
-     `policy_ref` without `policy_document_sha256` classifies as
-     `missing-legacy`.
+     `policy_ref` without `policy_document_sha256` (and any legacy approval
+     row created before `policy_binding.v1` with `policy_digest = NULL`)
+     classifies as `missing-legacy`, never `proven-match`.
+   - At admission-to-gate handoff (`registry.rs` -> `approvals::gate`), the
+     gate compares the live policy digest against the admission snapshot's
+     digest inside the write transaction and fails closed with
+     `binding_changed` (`detail: "policy_changed_during_admission"`) if the
+     policy file changed in between.
    - Post-merge edits (`config_revision_manage commit` or `rollback` creating
      revision 2 after a merge authorized under revision 1) leave revision 1's
      immutable row, digest, and ledger chain intact.

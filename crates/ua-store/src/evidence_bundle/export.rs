@@ -805,15 +805,18 @@ fn assemble_bundle_files(
 
     // 3. Collect window-scoped artifacts, approval receipts, and evidence rows.
     let mut recorded_merge_policies: HashMap<(i64, String), RecordedMergePolicy> = HashMap::new();
+    let mut recorded_merge_attempts: HashMap<(i64, String), RecordedMergeAttempt> = HashMap::new();
     if export_format == BundleExportFormat::V5 {
         for ev in &ledger_data.events {
-            if ev.redacted || ev.channel != "agent.git.merged" {
+            if ev.redacted {
                 continue;
             }
-            if let Ok(p) = parse_strict_json(&ev.payload)
+            if ev.channel == "agent.git.merged"
+                && let Ok(p) = parse_strict_json(&ev.payload)
                 && let (Some(tid), Some(head)) =
                     (p.get("task_id").and_then(Value::as_i64), p.get("head").and_then(Value::as_str))
             {
+                let key = (tid, head.to_ascii_lowercase());
                 let binding = RecordedMergePolicy {
                     policy_revision: p.get("policy_revision").and_then(Value::as_i64),
                     policy_document_sha256: p
@@ -827,7 +830,36 @@ fn assemble_bundle_files(
                     policy_authorization_id: p.get("policy_authorization_id").and_then(Value::as_i64),
                     approval_id: p.get("approval_id").and_then(Value::as_i64),
                 };
-                recorded_merge_policies.insert((tid, head.to_ascii_lowercase()), binding);
+                recorded_merge_policies.insert(key.clone(), binding);
+                if let Some(rid) = p.get("run_id").and_then(Value::as_str) {
+                    recorded_merge_attempts.insert(
+                        key,
+                        RecordedMergeAttempt {
+                            run_id: Some(rid.to_string()),
+                            attempt: p.get("attempt").and_then(Value::as_i64),
+                            fence: p.get("fence").and_then(Value::as_i64),
+                            binding_origin: p
+                                .get("binding_origin")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        },
+                    );
+                }
+            } else if ev.channel == "agent.github.pr_merged"
+                && let Ok(p) = parse_strict_json(&ev.payload)
+                && let (Some(tid), Some(head), Some(rid)) = (
+                    p.get("task_id").and_then(Value::as_i64),
+                    p.get("head").and_then(Value::as_str),
+                    p.get("run_id").and_then(Value::as_str),
+                )
+            {
+                let key = (tid, head.to_ascii_lowercase());
+                recorded_merge_attempts.entry(key).or_insert(RecordedMergeAttempt {
+                    run_id: Some(rid.to_string()),
+                    attempt: p.get("attempt").and_then(Value::as_i64),
+                    fence: p.get("fence").and_then(Value::as_i64),
+                    binding_origin: p.get("binding_origin").and_then(Value::as_str).map(str::to_string),
+                });
             }
         }
     }
@@ -850,6 +882,7 @@ fn assemble_bundle_files(
             id_mapper: &id_mapper,
             snapshot,
             recorded_merge_policies: &recorded_merge_policies,
+            recorded_merge_attempts: &recorded_merge_attempts,
         },
         &mut filter,
     )?;
@@ -1216,6 +1249,14 @@ struct RecordedMergePolicy {
     approval_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RecordedMergeAttempt {
+    run_id: Option<String>,
+    attempt: Option<i64>,
+    fence: Option<i64>,
+    binding_origin: Option<String>,
+}
+
 struct ArtifactInputs<'a> {
     class: CheckpointClass,
     org_id: Option<&'a str>,
@@ -1238,6 +1279,7 @@ struct ArtifactInputs<'a> {
     id_mapper: &'a IdMapper<'a>,
     snapshot: &'a ExportSnapshot,
     recorded_merge_policies: &'a HashMap<(i64, String), RecordedMergePolicy>,
+    recorded_merge_attempts: &'a HashMap<(i64, String), RecordedMergeAttempt>,
 }
 
 /// Maps hub-wide autoincrement ids to dense per-organization ordinals
@@ -2197,6 +2239,7 @@ fn collect_artifacts(
         let artifact_id = format!("deliverable:{mapped_deliv_id}");
 
         let rec_policy = inp.recorded_merge_policies.get(&(raw_task_id, identity.to_ascii_lowercase()));
+        let rec_attempt = inp.recorded_merge_attempts.get(&(raw_task_id, identity.to_ascii_lowercase()));
         let include_raw_auth_ids = inp.class == CheckpointClass::Hub;
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),
@@ -2229,6 +2272,10 @@ fn collect_artifacts(
             } else {
                 None
             },
+            recorded_run_id: rec_attempt.and_then(|a| a.run_id.clone()),
+            recorded_attempt: rec_attempt.and_then(|a| a.attempt),
+            recorded_fence: rec_attempt.and_then(|a| a.fence),
+            recorded_binding_origin: rec_attempt.and_then(|a| a.binding_origin.clone()),
         };
         let val = serde_json::to_value(&entry).map_err(|e| UaError::internal(e.to_string()))?;
         if find_forbidden_in_value(&val).is_some() {

@@ -12,6 +12,7 @@
 
 pub mod agent_sessions;
 pub mod approvals;
+pub mod attempt_binding;
 pub mod attribution;
 pub mod backup;
 pub mod board;

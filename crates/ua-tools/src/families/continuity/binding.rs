@@ -186,6 +186,9 @@ pub(super) fn bind_in_tx(
         released_at: None,
     };
     store::insert_binding(tx, org, &binding, &ua_core::time::now())?;
+    if let Some(att) = ua_store::attempt_binding::revision_attempt_by_id(tx, org, link.revision_id)? {
+        ua_store::attempt_binding::stamp_handoff_binding_attempt(tx, org, &binding.binding_id, &att)?;
+    }
     record(tx, org, agent, "handoff_binding", "bound", &binding.binding_id)?;
     Ok(binding.binding_id)
 }

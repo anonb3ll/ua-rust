@@ -50,7 +50,7 @@ impl TraceResult {
         }
     }
 
-    fn severity_rank(self) -> u8 {
+    pub(crate) fn severity_rank(self) -> u8 {
         match self {
             Self::ProvenMatch => 0,
             Self::HubAssertion => 1,

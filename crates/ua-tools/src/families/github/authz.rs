@@ -76,6 +76,9 @@ pub struct RecordArgs {
     /// be `done`.
     #[serde(default)]
     pub allow_in_flight: bool,
+    /// Optional dispatch run id producing `head_sha` (verified under R5 and
+    /// cross-checked against any deliverable revision attempt binding).
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -230,7 +233,8 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
     if !(1..=MAX_HOURS).contains(&hours) {
         return Err(UaError::invalid(format!("expires_in_hours must be 1-{MAX_HOURS}")));
     }
-    let (id, pr, in_flight) = (a.task_id, a.pr, a.allow_in_flight);
+    let (id, pr, in_flight, explicit_run_id) = (a.task_id, a.pr, a.allow_in_flight, a.run_id);
+    let active_grant = crate::grant::current();
     let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
@@ -279,6 +283,16 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
             let snap = crate::policy_binding::resolve_live_fresh(tx, &cfg)?;
             crate::policy_binding::require_captured_if_configured(&cfg, &snap)?;
             crate::policy_binding::observe_in_tx(tx, &snap)?;
+            let rev_attempt = ua_store::attempt_binding::commit_revision_attempt(tx, &org, id, &head)?;
+            let caller_attempt = crate::attempt_binding::resolve_for_write(
+                tx,
+                &cfg,
+                &caller,
+                active_grant.as_deref(),
+                id,
+                explicit_run_id.as_deref(),
+            )?;
+            let bound_attempt = crate::attempt_binding::reconcile_bindings(caller_attempt, &[rev_attempt])?;
             tx.execute(
                 "INSERT INTO policy_authorizations (org_id, repo, pr, head_sha, task_id, policy_ref, authorized_by, \
                  task_claimant, status, created_at, expires_at, allow_in_flight, \
@@ -302,6 +316,9 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
                 ],
             )?;
             let auth_id = tx.last_insert_rowid();
+            if let Some(ref att) = bound_attempt {
+                ua_store::attempt_binding::stamp_policy_authorization_attempt(tx, &org, auth_id, att)?;
+            }
             let sha = binding_sha256(&binding(id, Some(&repo), &head));
             let mut rec_event = json!({
                 "authorization_id": auth_id, "repo": repo, "pr": pr, "head_sha": head,
@@ -310,6 +327,9 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
                 "payload_sha256": sha,
             });
             crate::policy_binding::put_event_fields(&mut rec_event, &snap);
+            if let Some(ref att) = bound_attempt {
+                ua_store::attempt_binding::put_event_fields(&mut rec_event, att);
+            }
             ledger::append(
                 tx,
                 EventInput::new(&org, "agent.github.policy_authorization.recorded", rec_event)
@@ -587,9 +607,14 @@ pub(crate) fn consume(
     task_id: i64,
     head: &str,
     caller: &str,
-) -> UaResult<(String, Option<crate::policy_binding::PolicySnapshot>)> {
+) -> UaResult<(
+    String,
+    Option<crate::policy_binding::PolicySnapshot>,
+    Option<ua_store::attempt_binding::AttemptBinding>,
+)> {
     let now = crate::families::continuity::now_micros();
     let recorded_sha = str_field(auth, "policy_document_sha256").map(str::to_string);
+    let auth_attempt = ua_store::attempt_binding::policy_authorization_attempt(tx, org, auth_id)?;
     let n = tx.execute(
         "UPDATE policy_authorizations SET status = 'consumed', consumed_at = ?2, consumed_by = ?3, \
          consumed_policy_document_sha256 = ?7, consumed_policy_revision = ?8, \
@@ -622,11 +647,14 @@ pub(crate) fn consume(
         ev["policy_binding_mode"] = json!(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly.as_str());
         None
     };
+    if let Some(ref att) = auth_attempt {
+        ua_store::attempt_binding::put_event_fields(&mut ev, att);
+    }
     ledger::append(
         tx,
         EventInput::new(org, "agent.github.policy_authorization.consumed", ev).by(caller.to_string()),
     )?;
-    Ok((now, spent_snap))
+    Ok((now, spent_snap, auth_attempt))
 }
 
 /// Put an authorization this merge consumed back to active after the merge
@@ -758,7 +786,7 @@ mod consume_snapshot_tests {
                 std::fs::write(&policy_path, policy_b).unwrap();
                 crate::policy::invalidate(&policy_path);
 
-                let (_, spent_snap) =
+                let (_, spent_snap, _) =
                     consume(tx, "default", &auth_row, &checked_snap, auth_id, task_id, head, "reviewer-1")?;
                 Ok(spent_snap)
             })
