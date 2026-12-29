@@ -222,7 +222,7 @@ fn future(ts: Option<&str>) -> bool {
 
 /// Provider accounts are hub-level configuration and billing state serving
 /// the default organization only; callers of another organization are refused.
-fn require_hub_org(caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
+fn require_hub_org(_: &ua_core::Config, caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
     if caller.org_id == ua_core::DEFAULT_ORG {
         return Ok(());
     }
@@ -798,7 +798,7 @@ async fn disable_account(ctx: ToolCtx, a: DisableArgs) -> UaResult<Value> {
 }
 
 async fn list_accounts(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
-    require_hub_org(&ctx.caller, &Value::Null)?;
+    require_hub_org(ctx.hub.cfg(), &ctx.caller, &Value::Null)?;
     let include_disabled = a.include_disabled.unwrap_or(true);
     ctx.hub
         .db()
@@ -864,7 +864,7 @@ fn recent_runs(c: &Connection, label: &str, limit: i64) -> UaResult<Value> {
 }
 
 async fn quota_status(ctx: ToolCtx, a: QuotaArgs) -> UaResult<Value> {
-    require_hub_org(&ctx.caller, &Value::Null)?;
+    require_hub_org(ctx.hub.cfg(), &ctx.caller, &Value::Null)?;
     let limit = a.recent.unwrap_or(DEFAULT_RECENT);
     if !(1..=MAX_RECENT).contains(&limit) {
         return Err(UaError::invalid(format!("recent must be 1-{MAX_RECENT}")));

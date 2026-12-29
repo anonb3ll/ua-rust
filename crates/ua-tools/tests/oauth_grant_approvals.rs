@@ -976,3 +976,48 @@ async fn oauth_caller_without_valid_grant_digest_fails_closed_at_gate_and_regist
     // Legacy NULL pass remains completely untouched (`approved`).
     assert_eq!(hub.db().read(|c| approvals::get(c, DEFAULT_ORG, legacy_id)).unwrap().status, "approved");
 }
+
+/// A call by a caller without OAuth, made inside another caller's OAuth scope,
+/// writes its events without that grant.
+#[tokio::test]
+async fn a_non_oauth_call_nested_in_an_oauth_scope_gets_no_grant_attribution() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(Config::for_home(dir.path())).unwrap();
+    let agent_id = register_agent(&hub);
+    let reg = builtin_registry();
+    let grant = OAuthCallContext::new(DEFAULT_ORG, AGENT, "fam-dcr-1", DCR_CLIENT_ID).unwrap();
+    let events_of = |title: &str| -> Vec<Value> {
+        let like = format!("%{title}%");
+        hub.db()
+            .read(|c| {
+                let mut stmt = c.prepare("SELECT payload FROM event_log WHERE payload LIKE ?1")?;
+                Ok(stmt.query_map([like], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect()
+    };
+
+    for (caller, title, stamped) in [
+        (agent_caller(&agent_id), "nested-without-grant", false),
+        (oauth_agent_caller(&agent_id, "fam-cimd-2", CIMD_CLIENT_ID), "nested-own-grant", true),
+    ] {
+        scope_grant_attribution(
+            Some(grant.clone()),
+            reg.call(&hub, &caller, TOOL, json!({ "title": title })),
+        )
+        .await
+        .unwrap();
+        let events = events_of(title);
+        assert!(!events.is_empty(), "{title}: the call must write an event");
+        for e in events {
+            if stamped {
+                assert_eq!(e["oauth_grant_id"], "fam-cimd-2", "{e}");
+                assert_eq!(e["oauth_client_id"], CIMD_CLIENT_ID, "{e}");
+            } else {
+                assert!(e.get("oauth_grant_id").is_none() && e.get("oauth_client_id").is_none(), "{e}");
+            }
+        }
+    }
+}

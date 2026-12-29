@@ -3046,6 +3046,7 @@ pub fn register(r: &mut Registry) {
             },
         )
         .family("observability")
+        .pre_gate(super::events::org_filter_pre_gate)
         .read_only(),
     );
     r.add(
