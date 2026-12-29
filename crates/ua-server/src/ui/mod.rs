@@ -54,9 +54,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/approvals/{id}", get(redirect_approval_detail))
         .route("/ui/work", get(redirect_work))
         .route("/ui/tasks/{id}", get(redirect_task_detail))
-        .route("/ui/plans", get(coord::plans))
-        .route("/ui/plans/{id}", get(coord::plan))
-        .route("/ui/delegations/{id}", get(coord::delegation))
+        .route("/ui/plans", get(redirect_plans))
+        .route("/ui/plans/{id}", get(redirect_plan_detail))
+        .route("/ui/delegations/{id}", get(redirect_delegation_detail))
         .route("/ui/agents", get(coord::agents))
         .route("/ui/messages", get(coord::messages))
         .route("/ui/runs", get(runs::runs))
@@ -112,6 +112,43 @@ async fn redirect_task_detail(Path(id): Path<i64>, uri: Uri) -> Response {
         format!("/ui/app/work?task={id}")
     } else {
         format!("/ui/app/work?task={id}&{}", extra.join("&"))
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn redirect_plans(uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/plans?{q}"),
+        _ => "/ui/app/plans".to_string(),
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+async fn redirect_plan_detail(Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/plans/{seg}?{q}"),
+        _ => format!("/ui/app/plans/{seg}"),
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+async fn redirect_delegation_detail(Path(id): Path<i64>, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/delegations/{id}?{q}"),
+        _ => format!("/ui/app/delegations/{id}"),
     };
     (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
 }

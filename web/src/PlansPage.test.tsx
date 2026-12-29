@@ -241,7 +241,7 @@ it("loads PlansPage with plan_list and delegate_list, normalizes unknown enums, 
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
   expect(screen.getByText("overdue")).toBeTruthy();
   expect(screen.getByText("Implement coordination views cleanly")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/plans");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   const currentSearch = router.state.matches.at(-1)?.search as PlansSearch;
   expect(currentSearch).toEqual({ status: "active", delegations: "all" });
@@ -333,9 +333,7 @@ it("renders PlanDetailPage with steps, goal, checkpoints, and distinguishes 403 
   expect(screen.getByText("Build helpers")).toBeTruthy();
   expect(screen.getByText("Build pages")).toBeTruthy();
   expect(screen.getByRole("link", { name: "← Plans" }).getAttribute("href")).toBe("/ui/app/plans");
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe(
-    "/ui/plans/plan-alpha",
-  );
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(calls[0]).toEqual({
     url: "/api/tools/plan_get",
     method: "POST",
@@ -368,9 +366,7 @@ it("renders DelegationDetailPage with redacted alphabetical fields, task link, e
   expect(screen.getByRole("link", { name: "← Plans and delegations" }).getAttribute("href")).toBe(
     "/ui/app/plans",
   );
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe(
-    "/ui/delegations/17",
-  );
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
 
   expect(calls[0]).toEqual({
