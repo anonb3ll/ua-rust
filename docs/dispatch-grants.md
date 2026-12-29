@@ -358,6 +358,11 @@ and adds to the others. It passes only when:
   live run is using it (`workdir_in_use`). Two workers never share a checkout.
 - `max_runs`, `max_concurrent` and the spend limit have room.
 
+**Policy still applies to every call.** A grant replaces only the approval
+that `dispatch_task` asks for itself. Each call still passes the policy file
+and `approval_tools`, and a `require_approval` rule that matches it still
+parks it for a human. A grant never satisfies or skips such a rule.
+
 The contract check moves from the child task to the goal, and
 `dispatch-ready` is not required of the child. Every one of these is checked
 again [at start](#the-check-at-start-the-fence).
@@ -411,7 +416,8 @@ its own timeout, so the last work ends at most `max_run_s` after expiry.
   failure class, in the same transaction. This covers a worker that died and
   never reported. The message counts as a trigger for
   [idle-session wakes](nodes.md#idle-session-wakes); their consent rules and
-  budget do not change.
+  budget do not change. This is a new way to wake a session, so it is red tier
+  when built, and it reaches only sessions a human has already granted wakes.
 - **Questions and corrections.** A worker's run credential gains two calls,
   both confined to its own run: send a message to its lead, and read messages
   from its lead. It can reach nobody else.
@@ -478,13 +484,14 @@ Lead grants follow slice 2, each step inert until slice 4:
 
 - **L1. Fields and issue rules.** `kind`, the fields above and every refusal
   at issue. No new way to start a run.
-- **L2. Spending.** The lead's `dispatch_task`, the hub-built prompt, the
-  spend and count limits at both checks, and `workdir_in_use`. The negative
-  tests assert no launch: another agent, a run credential, an unnamed worker,
-  a worker on another entry's target, a task outside the goal, a delegation
-  the lead did not write, a closed or changed goal, two workers in one
-  checkout, two starts racing for the last slot, and the same ids presented
-  from a second organization.
+- **L2. Spending.** The lead's `dispatch_task`, still behind the policy file
+  and every `require_approval` rule, the hub-built prompt, the spend and count
+  limits at both checks, and `workdir_in_use`. The negative tests assert no
+  launch: another agent, a run credential, an unnamed worker, a call a policy
+  rule holds for approval, a worker on another entry's target, a task outside
+  the goal, a delegation the lead did not write, a closed or changed goal, two
+  workers in one checkout, two starts racing for the last slot, and the same
+  ids presented from a second organization.
 - **L3. Outcomes and stopping.** The message on every closed run, the lead's
   `dispatch_cancel`, and `stop_runs`.
 - **L4. Questions.** The two confined calls on the run credential.
