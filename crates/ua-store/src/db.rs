@@ -2029,14 +2029,13 @@ mod tests {
         // Readiness probe sanity: /readyz waits 500 ms, which must exceed even
         // the escalated hard-tier drain + RESTART busy-timeout budget so
         // /readyz does not flap.
-        assert!(
-            WAL_RESTART_HARD_DRAIN_TIMEOUT + WAL_RESTART_BUSY_TIMEOUT < Duration::from_millis(500),
-            "hard drain + restart timeout must stay well below /readyz 500 ms timeout"
-        );
-        assert!(WAL_RESTART_DRAIN_TIMEOUT < WAL_RESTART_HARD_DRAIN_TIMEOUT);
-        assert!(WAL_RESTART_TRIGGER_BYTES < WAL_RESTART_HARD_TRIGGER_BYTES);
-        assert_eq!(WAL_RESTART_BACKOFF_MIN, Duration::from_millis(500));
-        assert!(WAL_RESTART_HARD_BACKOFF_MAX >= Duration::from_secs(10));
+        const {
+            assert!(WAL_RESTART_TRIGGER_BYTES < WAL_RESTART_HARD_TRIGGER_BYTES);
+            assert!(WAL_RESTART_HARD_DRAIN_TIMEOUT.as_millis() + WAL_RESTART_BUSY_TIMEOUT.as_millis() < 500);
+            assert!(WAL_RESTART_DRAIN_TIMEOUT.as_millis() < WAL_RESTART_HARD_DRAIN_TIMEOUT.as_millis());
+            assert!(WAL_RESTART_BACKOFF_MIN.as_millis() == 500);
+            assert!(WAL_RESTART_HARD_BACKOFF_MAX.as_secs() >= 10);
+        }
 
         let (_dir, db) = file_db();
         let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
