@@ -28,8 +28,8 @@ use crate::canonical::{
     same_instant, sha256_hex,
 };
 use crate::dsse::{
-    DEFAULT_UA_V4_PREDICATE_TYPE, DsseAuthorship, V4AuthorshipFile, is_strict_lower_sha256_hex,
-    parse_and_verify_in_toto_statement, v4_authorship_file, verify_dsse_envelope,
+    DsseAuthorship, V4AuthorshipFile, default_predicate_type_for_format, is_jcs_bundle_format,
+    is_strict_lower_sha256_hex, parse_and_verify_in_toto_statement, v4_authorship_file, verify_dsse_envelope,
     verify_predicate_matches_bundle, verify_statement_binds_manifest,
 };
 use crate::extended::{
@@ -41,6 +41,7 @@ use crate::extended::{
 use crate::jcs::{BundleJcsFailure, verify_v4_bundle_file_jcs};
 use crate::merkle::{MerkleError, verify_merkle_file_against_leaf_bytes};
 use crate::model::*;
+use crate::policy_trace::{PolicyTraceReport, TraceResult, evaluate_policy_trace};
 
 /// Largest single file read.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -140,6 +141,9 @@ pub struct VerifyOptions<'a> {
     pub egress_policy: Option<&'a dyn EgressPolicy>,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
+    /// When `true` (`--require-proven-match`), require `policy_trace.result == proven-match`;
+    /// `hub-assertion` and `missing-legacy` (including `v1`–`v4` bundles) fail with exit `2`.
+    pub require_proven_match: bool,
 }
 
 impl Default for VerifyOptions<'_> {
@@ -156,6 +160,7 @@ impl<'a> VerifyOptions<'a> {
             egress_policy: None,
             max_file_bytes: MAX_FILE_BYTES,
             max_total_bytes: MAX_TOTAL_BYTES,
+            require_proven_match: false,
         }
     }
 
@@ -166,6 +171,7 @@ impl<'a> VerifyOptions<'a> {
             egress_policy,
             max_file_bytes: MAX_FILE_BYTES,
             max_total_bytes: MAX_TOTAL_BYTES,
+            require_proven_match: false,
         }
     }
 
@@ -173,6 +179,12 @@ impl<'a> VerifyOptions<'a> {
     pub fn with_limits(mut self, max_file_bytes: u64, max_total_bytes: u64) -> Self {
         self.max_file_bytes = max_file_bytes;
         self.max_total_bytes = max_total_bytes;
+        self
+    }
+
+    /// Require `policy_trace == proven-match` (`--require-proven-match`).
+    pub fn with_require_proven_match(mut self, require: bool) -> Self {
+        self.require_proven_match = require;
         self
     }
 }
@@ -412,7 +424,7 @@ pub fn compute_not_checked_for_format(
     } else {
         out.extend(NOT_CHECKED.iter().map(|s| (*s).to_string()));
     }
-    if format == Some(BUNDLE_FORMAT_V4) {
+    if format.is_some_and(is_jcs_bundle_format) {
         out.extend(V4_OPTIONAL_NOT_CHECKED.iter().map(|s| (*s).to_string()));
     } else if !trust.pinned_merkle_heads.is_empty() {
         out.push("merkle_consistency".into());
@@ -455,6 +467,8 @@ pub struct Verdict {
     pub computations: Option<Claim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computations_detail: Option<ComputationsReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_trace: Option<PolicyTraceReport>,
     pub unhashed_legacy_prefix: u64,
     pub redacted_events: u64,
     #[serde(skip)]
@@ -510,6 +524,7 @@ impl Verdict {
             anchor_detail: None,
             computations: extended.then(Claim::unchecked),
             computations_detail: None,
+            policy_trace: None,
             unhashed_legacy_prefix: 0,
             redacted_events: 0,
             unhashed_legacy_prefix_detail: LegacyPrefixReport::default(),
@@ -660,6 +675,7 @@ pub(crate) fn checked_bundle_with_options(
         egress: opts.egress_policy,
         max_file: opts.max_file_bytes,
         max_total: opts.max_total_bytes,
+        require_proven_match: opts.require_proven_match,
         total: 0,
         v: Verdict::base(opts.profile, opts.egress_policy.is_some(), trust),
         deferred: None,
@@ -691,6 +707,7 @@ struct Run<'a> {
     egress: Option<&'a dyn EgressPolicy>,
     max_file: u64,
     max_total: u64,
+    require_proven_match: bool,
     total: u64,
     v: Verdict,
     /// The first "cannot verify" finding, reported only when nothing refuses.
@@ -854,7 +871,7 @@ impl Run<'_> {
         // Step 3: a format or content mode this verifier does not know.
         let known_format = matches!(
             manifest.format.as_str(),
-            BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4
+            BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5
         );
         if !known_format || manifest.artifact_content != ARTIFACT_CONTENT_HASH_ONLY {
             self.format_independent_gate(&manifest, &manifest_bytes, &disk)?;
@@ -873,15 +890,15 @@ impl Run<'_> {
             });
         }
 
-        // Enforce v4 vs v1–v3 manifest fields.
-        let is_v4 = manifest.format == BUNDLE_FORMAT_V4;
+        // Enforce v4/v5 vs v1–v3 manifest fields.
+        let is_v4 = is_jcs_bundle_format(&manifest.format);
         if is_v4 {
             if manifest.canonicalization.as_deref() != Some(CANONICALIZATION_RFC8785_JCS) {
                 return Err(integrity(
                     "invalid_manifest",
                     format!(
-                        "v4 manifest must set canonicalization to {CANONICALIZATION_RFC8785_JCS:?}, got {:?}",
-                        manifest.canonicalization
+                        "{} manifest must set canonicalization to {CANONICALIZATION_RFC8785_JCS:?}, got {:?}",
+                        manifest.format, manifest.canonicalization
                     ),
                     Some(json!({ "file": "manifest.json", "field": "canonicalization" })),
                 ));
@@ -890,14 +907,16 @@ impl Run<'_> {
             if manifest.canonicalization.is_some() {
                 return Err(integrity(
                     "invalid_manifest",
-                    format!("manifest.canonicalization is only valid in {BUNDLE_FORMAT_V4}"),
+                    format!(
+                        "manifest.canonicalization is only valid in {BUNDLE_FORMAT_V4} or {BUNDLE_FORMAT_V5}"
+                    ),
                     Some(json!({ "file": "manifest.json", "field": "canonicalization" })),
                 ));
             }
             if manifest.merkle.is_some() {
                 return Err(integrity(
                     "invalid_manifest",
-                    format!("manifest.merkle is only valid in {BUNDLE_FORMAT_V4}"),
+                    format!("manifest.merkle is only valid in {BUNDLE_FORMAT_V4} or {BUNDLE_FORMAT_V5}"),
                     Some(json!({ "file": "manifest.json", "field": "merkle" })),
                 ));
             }
@@ -971,7 +990,8 @@ impl Run<'_> {
             if is_v4 {
                 if rel == LEGACY_MANIFEST_SIG_FILE {
                     self.v.warnings.push(format!(
-                        "legacy {LEGACY_MANIFEST_SIG_FILE:?} is ignored in {BUNDLE_FORMAT_V4}; authorship is established solely by {ATTESTATION_DSSE_FILE}"
+                        "legacy {LEGACY_MANIFEST_SIG_FILE:?} is ignored in {}; authorship is established solely by {ATTESTATION_DSSE_FILE}",
+                        manifest.format
                     ));
                     continue;
                 }
@@ -1079,6 +1099,18 @@ impl Run<'_> {
             )
         })?;
         count("artifacts", manifest.counts.artifacts, artifacts.len())?;
+        if manifest.format != BUNDLE_FORMAT_V5
+            && let Some(bad) = artifacts.iter().find(|a| a.has_v5_recorded_fields())
+        {
+            return Err(integrity(
+                "invalid_artifacts_index",
+                format!(
+                    "artifacts/index.json entry {:?} carries v5-only recorded policy fields in {}",
+                    bad.id, manifest.format
+                ),
+                file("artifacts/index.json"),
+            ));
+        }
         let rows: Vec<EvidenceRow> = parse_jsonl_strict(&files["evidence/rows.jsonl"]).map_err(|e| {
             integrity(
                 "invalid_evidence_rows",
@@ -1091,7 +1123,7 @@ impl Run<'_> {
         // Core profile checks v3/v4 computations/definitions.json shape and
         // count here; Extended profile runs full Check 10b (`verify_computations`).
         if !self.is_extended() {
-            if matches!(manifest.format.as_str(), BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4) {
+            if matches!(manifest.format.as_str(), BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5) {
                 let expected = manifest.counts.computation_definitions.ok_or_else(|| {
                     integrity(
                         "count_mismatch",
@@ -1337,6 +1369,39 @@ impl Run<'_> {
                 }
             }
         }
+        // Evaluate offline `policy_trace` (emitted by default on `v5`, and on
+        // `v1`–`v4` when `--require-proven-match` is requested; `v1`–`v3` output
+        // is untouched otherwise).
+        if manifest.format == BUNDLE_FORMAT_V5 || self.require_proven_match {
+            let mut pt = evaluate_policy_trace(&manifest, &events, &revisions, &artifacts);
+            if pt.result == TraceResult::ProvenMatch && self.v.authorship.status != Status::Verified {
+                pt.result = TraceResult::HubAssertion;
+                pt.reason = "bundle_authorship_unverified".to_string();
+                pt.independently_verified = false;
+            }
+            let result = pt.result;
+            let reason = pt.reason.clone();
+            self.v.policy_trace = Some(pt);
+            if result == TraceResult::Mismatch {
+                let policy_trace_reason = reason.as_str();
+                return Err(integrity(
+                    policy_trace_reason,
+                    format!("policy_trace mismatch ({reason})"),
+                    Some(json!({ "policy_trace": reason })),
+                ));
+            }
+            if self.require_proven_match && result != TraceResult::ProvenMatch {
+                self.defer(cannot(
+                    "proven_match_required",
+                    format!(
+                        "--require-proven-match requires policy_trace=proven-match, got {} ({reason})",
+                        result.as_str()
+                    ),
+                    Some(json!({ "policy_trace": result.as_str(), "reason": reason })),
+                ));
+            }
+        }
+
         if let Some(stop) = anchor_unknown {
             self.deferred = Some(stop);
         }
@@ -1373,7 +1438,7 @@ impl Run<'_> {
             {
                 continue;
             }
-            let has_merkle = manifest.format == BUNDLE_FORMAT_V4 && manifest.merkle.is_some();
+            let has_merkle = is_jcs_bundle_format(&manifest.format) && manifest.merkle.is_some();
             if has_unknown_anchor && !is_bundle_file(rel, &manifest.format, has_merkle) {
                 if let Ok(text) = std::str::from_utf8(bytes)
                     && let Err(r) = egress.scan_text(rel, text)
@@ -1446,12 +1511,12 @@ impl Run<'_> {
         disk: &BTreeSet<String>,
     ) -> Step<()> {
         let manifest_digest = check_manifest_digest(manifest)?;
-        if manifest.format == BUNDLE_FORMAT_V4 {
+        if is_jcs_bundle_format(&manifest.format) {
             verify_v4_bundle_file_jcs("manifest.json", manifest_bytes).map_err(bundle_jcs_stop)?;
         }
         check_paths(manifest)?;
         let files = self.read_listed(manifest)?;
-        if manifest.format == BUNDLE_FORMAT_V4 {
+        if is_jcs_bundle_format(&manifest.format) {
             check_v4_listed_files_jcs(&files, manifest.merkle.is_some(), false)?;
         }
         let Some(cp_bytes) = files.get("ledger/checkpoint.json") else {
@@ -1471,7 +1536,7 @@ impl Run<'_> {
                 .and_then(|c| c.get("key_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if manifest.format == BUNDLE_FORMAT_V4 {
+            if is_jcs_bundle_format(&manifest.format) {
                 self.signatures_v4(key_id, None, manifest, manifest_bytes, disk)?;
             } else {
                 self.signatures(key_id, None, &manifest_digest)?;
@@ -1480,7 +1545,7 @@ impl Run<'_> {
         }
         let cp_file: CheckpointFile = parse_strict(cp_bytes).map_err(invalid_checkpoint)?;
         let cp_digest = check_checkpoint(&cp_file, manifest)?;
-        if manifest.format == BUNDLE_FORMAT_V4 {
+        if is_jcs_bundle_format(&manifest.format) {
             self.signatures_v4(
                 &cp_file.checkpoint.key_id,
                 Some((&cp_file, &cp_digest)),
@@ -1512,7 +1577,7 @@ impl Run<'_> {
                 }
             };
             let actual = sha256_hex(&bytes);
-            let matched = if manifest.format == BUNDLE_FORMAT_V4 {
+            let matched = if is_jcs_bundle_format(&manifest.format) {
                 if !is_strict_lower_sha256_hex(expected) {
                     return Err(integrity(
                         "invalid_file_digest",
@@ -1750,7 +1815,8 @@ impl Run<'_> {
         self.v.warnings.extend(verified.warnings);
 
         let mut stmt_held_back: Option<Stop> = None;
-        match parse_and_verify_in_toto_statement(&verified.payload_bytes, DEFAULT_UA_V4_PREDICATE_TYPE) {
+        let expected_predicate = default_predicate_type_for_format(&manifest.format);
+        match parse_and_verify_in_toto_statement(&verified.payload_bytes, expected_predicate) {
             Ok(stmt) => {
                 verify_statement_binds_manifest(&stmt, manifest_bytes, &manifest.files)
                     .map_err(|f| refuse(On::Authorship, f.reason, f.detail, dsse_file()))?;
@@ -2412,7 +2478,10 @@ impl Run<'_> {
         withheld: &Withheld,
     ) -> Step<()> {
         let class = manifest.class;
-        let v2 = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4);
+        let v2 = matches!(
+            manifest.format.as_str(),
+            BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5
+        );
         let mut payloads: HashMap<usize, Value> = HashMap::new();
         let mut resolved: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
         let mut requested: BTreeMap<i64, usize> = BTreeMap::new();
@@ -3043,7 +3112,7 @@ fn check_paths(m: &Manifest) -> Step<()> {
 fn is_bundle_file(rel: &str, format: &str, has_merkle: bool) -> bool {
     required_files(format).contains(&rel)
         || receipt_file_id(rel).is_some()
-        || (format == BUNDLE_FORMAT_V4 && has_merkle && rel == MERKLE_FILE)
+        || (is_jcs_bundle_format(format) && has_merkle && rel == MERKLE_FILE)
 }
 
 fn receipt_file_id(rel: &str) -> Option<i64> {

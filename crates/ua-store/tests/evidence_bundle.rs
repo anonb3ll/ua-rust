@@ -5520,6 +5520,11 @@ fn verification_is_linear_on_large_unsigned_bundles() {
             approval_id: None,
             release_status: "unreleased".into(),
             recorded_at: "2026-11-20T00:00:00Z".into(),
+            recorded_policy_revision: None,
+            recorded_policy_document_sha256: None,
+            recorded_policy_binding_mode: None,
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
         });
     }
     let dir = tempdir().unwrap();
@@ -6298,6 +6303,11 @@ fn shared_identity_artifact_bindings_are_constant_time() {
             approval_id: None,
             release_status: "unreleased".into(),
             recorded_at: "2026-11-20T00:00:00Z".into(),
+            recorded_policy_revision: None,
+            recorded_policy_document_sha256: None,
+            recorded_policy_binding_mode: None,
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
         })
         .collect();
     let dir = tempdir().unwrap();
@@ -10321,7 +10331,7 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
 /// it belongs before the marker with a parity row.
 const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("count_mismatch", 2),
-    ("invalid_artifacts_index", 1),
+    ("invalid_artifacts_index", 2),
     ("invalid_computation_definitions", 2),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
@@ -10329,6 +10339,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("invalid_withheld", 1),
     ("manifest_window_mismatch", 1),
     ("policy_revision_unbound", 1),
+    ("var policy_trace_reason", 1),
     ("withheld_count_mismatch", 1),
 ];
 

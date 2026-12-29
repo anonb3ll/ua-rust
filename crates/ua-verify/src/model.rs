@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::canonical::{PyField, py_object, sha256_hex, to_canonical_bytes};
 pub use crate::dsse::{
-    ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS, LEGACY_MANIFEST_SIG_FILE,
-    UaV4MerkleRef,
+    ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, BUNDLE_FORMAT_V5, CANONICALIZATION_RFC8785_JCS,
+    DEFAULT_UA_V4_PREDICATE_TYPE, DEFAULT_UA_V5_PREDICATE_TYPE, LEGACY_MANIFEST_SIG_FILE, UaV4MerkleRef,
+    default_predicate_type_for_format, is_jcs_bundle_format,
 };
 pub use crate::merkle::{
     MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
@@ -106,7 +107,7 @@ pub const REQUIRED_FILES_V3: &[&str] = &[
 /// Required hashed files for `format`.
 pub fn required_files(format: &str) -> &'static [&'static str] {
     match format {
-        BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 => REQUIRED_FILES_V3,
+        BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5 => REQUIRED_FILES_V3,
         _ => REQUIRED_FILES,
     }
 }
@@ -208,7 +209,7 @@ impl Manifest {
         if self.merkle.is_none() {
             obj.remove("merkle");
         }
-        if self.format == BUNDLE_FORMAT_V4 {
+        if is_jcs_bundle_format(&self.format) {
             let bytes = crate::jcs::to_jcs_value_bytes(&v).map_err(|e| (e.code(), e.to_string()))?;
             Ok(sha256_hex(&bytes))
         } else {
@@ -498,7 +499,7 @@ impl Receipt {
     pub fn compute_receipt_id_for_format(&self, format: &str) -> Result<String, String> {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
         v.as_object_mut().ok_or("receipt is not an object")?.remove("receipt_id");
-        if format == BUNDLE_FORMAT_V4 {
+        if is_jcs_bundle_format(format) {
             let bytes = crate::jcs::to_jcs_value_bytes(&v).map_err(|e| e.to_string())?;
             Ok(sha256_hex(&bytes))
         } else {
@@ -578,6 +579,26 @@ pub struct ArtifactEntry {
     pub approval_id: Option<i64>,
     pub release_status: String,
     pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_document_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_binding_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_authorization_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_approval_id: Option<i64>,
+}
+
+impl ArtifactEntry {
+    pub fn has_v5_recorded_fields(&self) -> bool {
+        self.recorded_policy_revision.is_some()
+            || self.recorded_policy_document_sha256.is_some()
+            || self.recorded_policy_binding_mode.is_some()
+            || self.recorded_policy_authorization_id.is_some()
+            || self.recorded_approval_id.is_some()
+    }
 }
 
 /// One `computations/definitions.json` entry (`ua.evidence.bundle.v3`, parsed for shape).

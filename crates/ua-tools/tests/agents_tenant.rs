@@ -1692,6 +1692,11 @@ async fn configuration_reserved_labels_belong_to_the_default_organization() {
         assert!(reserved.contains(l) && reserved.contains(&l.to_uppercase()), "{l}");
     }
     assert!(!reserved.contains("developer"), "a `profile:` role names a profile, not a label");
+    // This hub configures an uncaptured policy file (`unregistered_drift`), so
+    // the very first governed call records the one-time `agent.policy.observed`
+    // event (and initial ledger marker). Prime it with a harmless read before
+    // snapshotting so every refused call below must write nothing at all.
+    h.ok(&agent("warmup-bot", DEFAULT_ORG), "task_list", json!({})).await;
     let before = h.snapshot();
     for l in labels {
         for label in [l.to_string(), l.to_uppercase()] {

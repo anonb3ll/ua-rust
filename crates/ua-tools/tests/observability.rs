@@ -963,3 +963,65 @@ async fn doctor_search_provider_matches_web_search_resolution() {
     let row = run(cfg_unknown).await;
     assert_eq!(row["status"], "MISCONFIGURED", "{row}");
 }
+
+#[tokio::test]
+async fn doctor_reports_policy_capture_and_drift_without_leaking_to_other_organizations() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    let v1 = "rules:\n  - name: allow-all\n    type: tool\n    tool: '*'\n    action: allow\n";
+    let v2 = "rules:\n  - name: allow-all-v2\n    type: tool\n    tool: '*'\n    action: allow\n";
+    std::fs::write(&policy, v1).unwrap();
+    let v1_prefix: String =
+        ua_tools::policy_binding::policy_text_sha256(v1).unwrap().chars().take(12).collect();
+    let v2_prefix: String =
+        ua_tools::policy_binding::policy_text_sha256(v2).unwrap().chars().take(12).collect();
+
+    let mut cfg = Config::for_home(dir.path().join("home"));
+    cfg.policy_file = Some(policy.clone());
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::open(cfg).unwrap();
+    add_org_b(&hub);
+    let reg = builtin_registry();
+    let default_caller = agent("lead-1", Profile::Lead);
+    let other = org_b_lead();
+    let mut op = Caller::local("operator", Transport::Cli);
+    op.kind = ActorKind::Human;
+    op.profile = Profile::Coordinator;
+
+    // 1. Never captured with require_captured_policy=false -> LIVE with capture note.
+    let own_uncaptured = call(&reg, &hub, &default_caller, "system_doctor", json!({})).await;
+    let row_uncaptured = check(&own_uncaptured, "policy_file");
+    assert_eq!(row_uncaptured["status"], "LIVE", "{row_uncaptured}");
+    assert!(
+        row_uncaptured["detail"].as_str().unwrap_or("").contains("has not been captured yet"),
+        "{row_uncaptured}"
+    );
+    let b_uncaptured = call(&reg, &hub, &other, "system_doctor", json!({ "refresh": true })).await;
+    let b_uncaptured_text = b_uncaptured.to_string();
+    for hidden in ["drift", "captured", v1_prefix.as_str()] {
+        assert!(!b_uncaptured_text.contains(hidden), "{hidden} in {b_uncaptured_text}");
+    }
+
+    // 2. Capture revision 1 -> LIVE with clean detail.
+    call(&reg, &hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" })).await;
+    let own_captured = call(&reg, &hub, &default_caller, "system_doctor", json!({})).await;
+    assert_eq!(check(&own_captured, "policy_file")["status"], "LIVE", "{own_captured}");
+
+    // 3. Edit policy file on disk without capturing -> DEGRADED for default org;
+    //    other organization sees neither drift nor either digest prefix.
+    std::fs::write(&policy, v2).unwrap();
+    ua_tools::policy::invalidate(&policy);
+    let own_drifted = call(&reg, &hub, &default_caller, "system_doctor", json!({})).await;
+    let row_drifted = check(&own_drifted, "policy_file");
+    assert_eq!(row_drifted["status"], "DEGRADED", "{row_drifted}");
+    assert!(
+        row_drifted["detail"].as_str().unwrap_or("").contains("uncaptured policy drift"),
+        "{row_drifted}"
+    );
+    let b_drifted = call(&reg, &hub, &other, "system_doctor", json!({ "refresh": true })).await;
+    let b_drifted_text = b_drifted.to_string();
+    assert_eq!(check(&b_drifted, "policy_file")["status"], "DORMANT", "{b_drifted}");
+    for hidden in ["drift", "captured", v1_prefix.as_str(), v2_prefix.as_str()] {
+        assert!(!b_drifted_text.contains(hidden), "{hidden} in {b_drifted_text}");
+    }
+}

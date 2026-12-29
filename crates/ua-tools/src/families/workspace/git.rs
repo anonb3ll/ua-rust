@@ -414,15 +414,62 @@ fn merge_approval_payload(
 /// project was rebound) does not cover it: the call is refused
 /// (`approval_binding_changed`), the refusal is ledgered, and a new request
 /// for the current values is parked.
-async fn one_time_approval(ctx: &ToolCtx, task_id: i64, head: &str, payload: Value) -> UaResult<()> {
+async fn one_time_approval(
+    ctx: &ToolCtx,
+    task_id: i64,
+    head: &str,
+    payload: Value,
+) -> UaResult<(i64, Option<crate::policy_binding::PolicySnapshot>)> {
     let (hub, caller, head) = (ctx.hub.clone(), ctx.caller.clone(), head.to_string());
     ctx.hub
         .db()
         .write_async(move |tx| {
             continuity::require_review_at_head(tx, &caller.org_id, task_id, &head)?;
             let cfg = hub.cfg();
-            match approvals::gate(tx, cfg, &caller, MERGE_TOOL, &payload)? {
-                GateOutcome::Pass { .. } => Ok(Ok(())),
+            let (outcome, policy_changed) = approvals::gate_via_with_policy_detail(
+                tx,
+                cfg,
+                &caller,
+                MERGE_TOOL,
+                &payload,
+                None,
+                false,
+                None,
+                None,
+            )?;
+            if let Some(pc) = policy_changed {
+                return Ok(Err(pc.into_error()));
+            }
+            match outcome {
+                GateOutcome::Pass { approval_id } => {
+                    let (req_dig, req_rev, req_mode) =
+                        crate::policy_binding::approval_policy_fields(tx, &caller.org_id, approval_id)?;
+                    let snap = if req_dig.is_some() {
+                        let (con_dig, con_rev, con_mode) =
+                            crate::policy_binding::approval_consumed_policy_fields(
+                                tx,
+                                &caller.org_id,
+                                approval_id,
+                            )?;
+                        let (dig, rev, mode) = if con_dig.is_some() {
+                            (con_dig, con_rev, con_mode)
+                        } else {
+                            (req_dig, req_rev, req_mode)
+                        };
+                        dig.map(|digest| crate::policy_binding::PolicySnapshot {
+                            digest,
+                            revision: rev,
+                            mode: mode
+                                .as_deref()
+                                .and_then(crate::policy_binding::PolicyBindingMode::parse)
+                                .unwrap_or(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly),
+                            latest_captured_revision: rev,
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(Ok((approval_id, snap)))
+                }
                 GateOutcome::Denied { approval_id, reason } => Ok(Err(UaError::denied(
                     "approval_denied",
                     format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
@@ -586,9 +633,13 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
     // bound to what it will do, resolved now: the head, the branch, the
     // target branch and the bound repository. A commit added after the human
     // approved, or a project rebound to another repository, no longer matches.
+    let mut merge_approval_id: Option<i64> = None;
+    let mut merge_policy_snap: Option<crate::policy_binding::PolicySnapshot> = None;
     if a.policy_authorization_id.is_none() {
         let payload = merge_approval_payload(&a, &branch, &head, target, row.repo.as_deref());
-        one_time_approval(&ctx, id, &head, payload).await?;
+        let (aid, snap) = one_time_approval(&ctx, id, &head, payload).await?;
+        merge_approval_id = Some(aid);
+        merge_policy_snap = snap;
     }
     // A policy authorization stands in for the one-time approval. It is
     // reserved (consumed, fenced on the head) right before the merge and put
@@ -599,11 +650,12 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
             (row.repo.clone(), head.clone(), ctx.caller.label.clone(), ctx.hub.cfg().clone());
         let (dry, in_flight, status) = (a.dry_run, a.allow_in_flight, row.status.clone());
         let org3 = org.clone();
-        let stamp = ctx
+        let consumed_res = ctx
             .hub
             .db()
             .write_async(move |tx| {
-                let auth = authz::covering(tx, &cfg, &org3, auth_id, id, repo.as_deref(), &h, &who)?;
+                let (auth, checked_policy) =
+                    authz::covering(tx, &cfg, &org3, auth_id, id, repo.as_deref(), &h, &who)?;
                 if in_flight && status != "done" && !authz::allows_in_flight(&auth) {
                     let err = UaError::denied(
                         "policy_authorization_mismatch",
@@ -615,10 +667,17 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
                     return Err(authz::refuse_mode(tx, &org3, &who, auth_id, id, Some(&auth), "in_flight", err));
                 }
                 continuity::require_review_at_head(tx, &org3, id, &h)?;
-                if dry { Ok(None) } else { authz::consume(tx, &org3, &auth, auth_id, id, &h, &who).map(Some) }
+                if dry {
+                    Ok(None)
+                } else {
+                    authz::consume(tx, &org3, &auth, &checked_policy, auth_id, id, &h, &who).map(Some)
+                }
             })
             .await?;
-        spent = stamp.map(|s| (auth_id, s));
+        if let Some((stamp, snap)) = consumed_res {
+            spent = Some((auth_id, stamp));
+            merge_policy_snap = snap;
+        }
         report["policy_authorization_id"] = json!(auth_id);
     }
     if a.dry_run {
@@ -684,7 +743,7 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
         }
     }
 
-    let merged = json!({
+    let mut merged = json!({
         "task_id": id,
         "branch": branch,
         "head": head,
@@ -693,6 +752,18 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
         "cleanup_skipped": cleanup_skipped,
         "branch_retained": branch_retained,
     });
+    if let Some(auth_id) = a.policy_authorization_id {
+        merged["policy_authorization_id"] = json!(auth_id);
+    }
+    if let Some(aid) = merge_approval_id {
+        merged["approval_id"] = json!(aid);
+    }
+    if let Some(ref snap) = merge_policy_snap {
+        crate::policy_binding::put_event_fields(&mut merged, snap);
+    } else if a.policy_authorization_id.is_some() {
+        merged["policy_binding_mode"] =
+            json!(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly.as_str());
+    }
     let repo = row.repo.clone();
     let linked = record_with(&ctx, "agent.git.merged", merged, move |tx, org| {
         Ok(continuity::freeze_in_tx(tx, org, id, &head, repo.as_deref(), &commit_hash))
