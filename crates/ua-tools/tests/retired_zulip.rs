@@ -82,6 +82,7 @@ async fn doctor(hub: &Hub) -> Vec<Value> {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let report =
         builtin_registry().call(hub, &who, "system_doctor", json!({ "refresh": true })).await.unwrap();

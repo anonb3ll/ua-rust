@@ -482,6 +482,7 @@ fn caller(label: &str, kind: ActorKind, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1034,6 +1035,7 @@ async fn harness_config_events_carry_own_node_names_and_isolate_across_orgs_and_
         org_id: ORG_B.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let org_c_op = Caller { label: "ops-c".into(), org_id: ORG_C.into(), ..org_b_op.clone() };
     let default_coord = Caller {
@@ -1046,6 +1048,7 @@ async fn harness_config_events_carry_own_node_names_and_isolate_across_orgs_and_
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // 1. `event_log_query`: ORG_B's own operator and device read ORG_B's

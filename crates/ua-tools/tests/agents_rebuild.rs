@@ -462,6 +462,7 @@ async fn two_organizations_register_the_same_label() {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     for org in [DEFAULT_ORG, ORG_B] {
         for (tool, args) in [
@@ -508,6 +509,7 @@ async fn a_stale_row_elsewhere_never_blocks_a_reserved_label() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let manage =
         |action: &str| json!({ "action": action, "params": { "agent": "agent-1", "reason": "stale" } });

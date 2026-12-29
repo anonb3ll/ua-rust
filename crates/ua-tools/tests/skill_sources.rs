@@ -98,6 +98,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

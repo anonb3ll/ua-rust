@@ -519,6 +519,7 @@ mod tests {
             org_id: org.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         reg.call(&hub, &human, "profile_activate", json!({ "profile": "research" })).await.unwrap();
         assert_eq!(resolve_profile_for(&hub, org, "operator", None, Some("s-human")), Profile::Research);
@@ -557,6 +558,7 @@ mod tests {
             org_id: org.into(),
             principal_kind: Some(PrincipalKind::Agent),
             principal_id: Some(agent_id.clone()),
+            oauth: None,
         };
         reg.call(&hub, &agent, "profile_activate", json!({ "profile": "research" })).await.unwrap();
         assert_eq!(

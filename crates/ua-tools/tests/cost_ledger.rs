@@ -40,6 +40,7 @@ fn agent(label: &str, org: &str, id: Option<&str>) -> Caller {
         org_id: org.into(),
         principal_kind: id.map(|_| PrincipalKind::Agent),
         principal_id: id.map(str::to_string),
+        oauth: None,
     }
 }
 
@@ -1232,6 +1233,7 @@ budgets:
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some("user-member-1".into()),
+        oauth: None,
     };
     let coord_agent = Caller {
         label: "coord-bot".into(),
@@ -1243,6 +1245,7 @@ budgets:
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // Exhaust the $10.00 cap.

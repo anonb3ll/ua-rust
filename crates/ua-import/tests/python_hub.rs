@@ -518,6 +518,7 @@ fn operator() -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1557,6 +1558,7 @@ async fn imported_legacy_prefix_and_hashed_chain_export_manifest_chain_ok() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let reg = builtin_registry();
     let exported = reg.call(&hub, &caller, "export_migration_manifest", json!({})).await.unwrap();
@@ -1640,6 +1642,7 @@ async fn an_out_of_order_ulid_keeps_manifest_chain_ok() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let reg = builtin_registry();
     let verified = reg.call(&hub, &operator(), "event_log_verify", json!({})).await.unwrap();
@@ -1718,6 +1721,7 @@ async fn imported_vectors_and_chunks_do_not_score_until_backfill_reembeds() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let reg = builtin_registry();
 

@@ -98,6 +98,7 @@ fn operator_caller(hub: &Hub) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user_id),
+        oauth: None,
     }
 }
 
@@ -770,6 +771,7 @@ async fn hub_bundle_withholds_non_default_org_custom_definition_while_org_bundle
         org_id: org_b.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user_b.into()),
+        oauth: None,
     };
 
     let draft = reg

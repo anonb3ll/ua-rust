@@ -501,6 +501,7 @@ fn owner_caller(hub: &Hub, owner: &str, as_human: bool) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1401,6 +1402,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let secret = ["ghp_", "9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i"].concat();

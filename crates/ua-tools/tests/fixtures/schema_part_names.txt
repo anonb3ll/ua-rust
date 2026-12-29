@@ -273,3 +273,4 @@ organization.v1.tools.mcp_tasks
 policy_binding.v1
 attempt_binding.v1
 organization.v2.approver_profile
+approvals.v10.oauth_grant_binding
