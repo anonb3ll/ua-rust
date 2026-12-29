@@ -1442,3 +1442,59 @@ fn unbound_or_absent_revision_ordering_does_not_misreport_fence_mismatch() {
     assert_eq!(b3_at.result, TraceResult::HubAssertion);
     assert_eq!(b3_at.reason, "uncorroborated_revision_attempt");
 }
+
+#[test]
+fn unbound_head_revision_still_refuses_cross_head_bound_revision_as_artifact_mismatch() {
+    let sk = SigningKey::from_bytes(&[0x59; 32]);
+    let key_id = "k-cross-head-unbound";
+    let trust = fixture_trust(key_id, &sk);
+    let doc_sha = "a".repeat(64);
+    let head_other = "1111111111111111111111111111111111111111";
+    let head_merged = "2222222222222222222222222222222222222222";
+    let commit = "3333333333333333333333333333333333333333";
+
+    let chain = |specs: Vec<(&str, Value, &str)>| -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut prev = ua_verify::canonical::GENESIS.to_string();
+        for (i, (ch, p, orig)) in specs.into_iter().enumerate() {
+            let e = make_event((i + 1) as i64, ch, p, orig, &prev);
+            prev = e.entry_hash.clone().unwrap();
+            out.push(e);
+        }
+        out
+    };
+
+    // Another head of the same task already carries a pre-merge revision bound to (run-x, 1, 1),
+    // while `head_merged` has an *unbound* pre-merge revision and then merges citing (run-x, 1, 1, live_run).
+    // Even though `head_merged` has an unbound revision row, the cross-head contradiction MUST fail closed
+    // with `artifact_mismatch` (exit 1).
+    let evs = chain(vec![
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-x","task_id":77,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.deliverable.revised",
+            json!({"task_id":77,"deliverable_id":1,"revision_id":1,"kind":"git_commit","identity":head_other,"run_id":"run-x","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "agent.deliverable.revised",
+            json!({"task_id":77,"deliverable_id":1,"revision_id":2,"kind":"git_commit","identity":head_merged}),
+            "builder-1",
+        ),
+        (
+            "agent.git.merged",
+            json!({"task_id":77,"branch":"feat/x","head":head_merged,"target":"main","commit_hash":commit,"policy_authorization_id":99,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-x","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(dir.path(), &sk, key_id, Class::Hub, None, &evs, &[], &[]);
+    let out = verify_bundle(dir.path(), &trust);
+    assert!(!out.ok && out.exit_code == 1, "cross-head contradiction must exit 1: {out:?}");
+    let at = out.attempt_trace.expect("attempt_trace");
+    assert_eq!(at.result, TraceResult::Mismatch);
+    assert_eq!(at.reason, "artifact_mismatch");
+}
