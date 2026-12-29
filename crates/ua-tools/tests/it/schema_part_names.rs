@@ -75,24 +75,28 @@ const KEEPS_IDENTITY_PARTS: &[&str] = &[
 /// A `take_while` keeps a prefix of the registration order, which never
 /// reaches the identity parts (registered last), so it is not counted.
 fn part_filters() -> Vec<(String, bool)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dirs = [tests_dir.clone(), tests_dir.join("it")];
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_str().unwrap().to_string();
-        if name == "schema_part_names.rs" {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        for (at, _) in text.match_indices("schema_parts()") {
-            let window: String = text[at..].chars().take(400).collect();
-            let window = &window[..window.find(';').unwrap_or(window.len())];
-            if [".filter(", ".retain("].iter().any(|f| window.contains(f)) && !window.contains(".take_while(")
-            {
-                out.push((name.clone(), window.contains("identity")));
+    for dir in &dirs {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if name == "schema_part_names.rs" || name == "main.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("schema_parts()") {
+                let window: String = text[at..].chars().take(400).collect();
+                let window = &window[..window.find(';').unwrap_or(window.len())];
+                if [".filter(", ".retain("].iter().any(|f| window.contains(f))
+                    && !window.contains(".take_while(")
+                {
+                    out.push((name.clone(), window.contains("identity")));
+                }
             }
         }
     }
@@ -103,6 +107,10 @@ fn part_filters() -> Vec<(String, bool)> {
 fn old_store_part_filters_leave_the_identity_parts_out() {
     let filters = part_filters();
     assert!(filters.len() > 10, "the scan finds the tests' part filters: {filters:?}");
+    assert!(
+        filters.iter().any(|(_, identity)| *identity),
+        "the scan sees identity-excluding part filters as well as KEEPS_IDENTITY_PARTS: {filters:?}"
+    );
     let mut offenders: Vec<&str> = filters
         .iter()
         .filter(|(file, identity)| !identity && !KEEPS_IDENTITY_PARTS.contains(&file.as_str()))
