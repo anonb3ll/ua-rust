@@ -10331,7 +10331,7 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
 /// it belongs before the marker with a parity row.
 const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("count_mismatch", 2),
-    ("invalid_artifacts_index", 1),
+    ("invalid_artifacts_index", 2),
     ("invalid_computation_definitions", 2),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
@@ -10339,6 +10339,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("invalid_withheld", 1),
     ("manifest_window_mismatch", 1),
     ("policy_revision_unbound", 1),
+    ("var policy_trace_reason", 1),
     ("withheld_count_mismatch", 1),
 ];
 

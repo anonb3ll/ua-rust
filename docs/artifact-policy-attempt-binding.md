@@ -159,8 +159,16 @@ To ground every governed call and merge release in the exact policy evaluated:
    policy_binding_mode)` (`config_revision` / `unregistered_drift` /
    `unregistered_builtin`), and record `(policy_digest, policy_revision,
    policy_binding_mode, matched_rule)` on `tool_calls` and any newly parked
-   `approvals` row. Append one `agent.policy.observed` ledger event whenever a
-   new live digest is observed, and report uncaptured drift in `ua doctor`.
+   `approvals` row. Append one `agent.policy.observed` ledger event per newly
+   observed `unregistered_drift` policy-file digest (not for
+   `unregistered_builtin`, whose digest is a build constant already on
+   `tool_calls`; a hub configured with an uncaptured policy file writes that
+   one event on its first call, so catch-up imports must finish before that).
+   In `ua doctor` and `system_doctor`, a never-captured policy with
+   `require_captured_policy = false` stays `Pass`/`LIVE` with a capture hint,
+   a live file differing from a previously captured revision reports
+   `Warn`/`DEGRADED`, and either state with `require_captured_policy = true`
+   reports `Fail`/`MISCONFIGURED`.
 2. **Authorization and merge binding:**
    - Add additive nullable columns to `policy_authorizations` (and `approvals`
      for the one-time merge approval path):
@@ -192,7 +200,7 @@ To ground every governed call and merge release in the exact policy evaluated:
 | Condition | Result | `independently_verified` | Reason / Detail |
 | --- | --- | --- | --- |
 | **`v5` hub bundle:** hash-verified `agent.git.merged` (hub-observed merge) names `policy_authorization_id` (or `approval_id`), `policy_document_sha256`, and `policy_binding_mode = "config_revision"`; matching hash-verified `recorded` + `consumed` (or `requested` + `resolved` + `consumed`) events carry the exact same canonical `policy_document_sha256` (the canonical digest is the identity, so revision numbers may differ across decision and spend when a comment-only capture or rollback produces the identical canonical document); `PolicyTimeline` confirms a captured revision with that exact canonical digest was in force at both decision and spend with an unbroken `agent.config.revision` chain; and the clear `document` in `policy/revisions.json` independently recomputes to `policy_document_sha256` | `proven-match` | `true` | `verified` |
-| All recorded digests match, **but** any of: (a) bundle is an **`org` bundle** (raw `document` intentionally withheld per R2), (b) any lifecycle step ran under `unregistered_drift` or `unregistered_builtin` (including an approval requested under `unregistered_drift` before the identical file was captured), (c) merge is forge-reported (`agent.github.pr_merged`), (d) a corroborating lifecycle or `agent.config.revision` event sits before an incremental/windowed bundle's starting sequence (`outside_bundle_window`), or (e) a redacted hash-only stub precedes the merge (`redacted_corroborating_event`) | `hub-assertion` | `false` | `org_bundle_policy_withheld` / `unregistered_drift` / `unregistered_builtin` / `forge_merge_assertion` / `outside_bundle_window` / `redacted_corroborating_event` |
+| All recorded digests match, **but** any of: (a) bundle is an **`org` bundle** (raw `document` intentionally withheld per R2), (b) any lifecycle step ran under `unregistered_drift` or `unregistered_builtin` (including an approval requested under `unregistered_drift` before the identical file was captured), (c) merge is forge-reported (`agent.github.pr_merged`), (d) a corroborating lifecycle or `agent.config.revision` event sits before an incremental/windowed bundle's starting sequence (`outside_bundle_window`), (e) a redacted hash-only stub precedes the merge (`redacted_corroborating_event`), or (f) bundle authorship is not verified (`bundle_authorship_unverified`) | `hub-assertion` | `false` | `org_bundle_policy_withheld` / `unregistered_drift` / `unregistered_builtin` / `forge_merge_assertion` / `outside_bundle_window` / `redacted_corroborating_event` / `bundle_authorship_unverified` |
 | Any disagreement: recomputed `sha256(document) != policy_document_sha256`; recorded vs. consumed vs. merge digests differ; an `artifacts/index.json` entry carrying `recorded_policy_*` has no matching clear `agent.git.merged` row or disagrees with it (`artifact_policy_binding_mismatch`); a required corroborating event is missing inside a full-range unredacted bundle; a revision with a different digest was in force at decision/spend; authorization belongs to another task/head/org; or digest is malformed | `mismatch` | `false` | `exit_code = 1` (`policy_digest_mismatch` / `artifact_policy_binding_mismatch` / `policy_revision_not_in_force` / `policy_authorization_binding_mismatch`) |
 | Historical release without `policy_document_sha256` (only free-text `policy_ref` / `legacy_label_only`), or any `v1`–`v4` bundle carrying time-inferred fields | `missing-legacy` | `false` | `legacy_label_only` / `missing_policy_binding` / `inferred_pre_v5_bundle` (`exit_code = 2` under `--require-proven-match`) |
 

@@ -696,3 +696,77 @@ fn eval_hub_merge(
 
     PolicyTraceReport::new(TraceResult::ProvenMatch, "verified", Some(spend_r), merge_sha, merge_mode)
 }
+
+/// Closed set of `reason` strings `evaluate_policy_trace` can return with
+/// [`TraceResult::Mismatch`]. Any new mismatch reason must be explicitly added
+/// here (and documented in `spec/evidence/SPEC.md` §15).
+pub const POLICY_TRACE_MISMATCH_REASONS: &[&str] = &[
+    "artifact_policy_binding_mismatch",
+    "invalid_policy_digest",
+    "missing_approval_event",
+    "missing_authorization_event",
+    "missing_authorization_reference",
+    "policy_authorization_binding_mismatch",
+    "policy_digest_mismatch",
+    "policy_revision_missing",
+    "policy_revision_not_in_force",
+    "policy_revision_unbound",
+];
+
+#[cfg(test)]
+mod mismatch_reason_tests {
+    use std::collections::BTreeSet;
+
+    use super::POLICY_TRACE_MISMATCH_REASONS;
+
+    #[test]
+    fn mismatch_reason_vocabulary_is_closed_and_pinned() {
+        let src = include_str!("policy_trace.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut found: BTreeSet<String> = BTreeSet::new();
+
+        // Collect every literal reason passed to `TraceResult::Mismatch`,
+        // `cannot_prove_or_mismatch`, or `Err("...")` inside `verify_revision_against_digest`.
+        let lines: Vec<&str> = prod.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("TraceResult::Mismatch") {
+                let window = lines[i..(i + 3).min(lines.len())].join(" ");
+                if let Some(after) = window.split("TraceResult::Mismatch,").nth(1) {
+                    let arg = after.trim();
+                    if let Some(rest) = arg.strip_prefix('"')
+                        && let Some(end) = rest.find('"')
+                    {
+                        found.insert(rest[..end].to_string());
+                    }
+                }
+            }
+            if trimmed.contains("cannot_prove_or_mismatch(") {
+                let window = lines[i..(i + 6).min(lines.len())].join(" ");
+                if let Some(after) = window.split("cannot_prove_or_mismatch(").nth(1) {
+                    for part in after.split('"').skip(1).step_by(2) {
+                        if part.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !part.is_empty() {
+                            found.insert(part.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(after) = trimmed.strip_prefix("return Err(\"")
+                && let Some(end) = after.find('"')
+            {
+                found.insert(after[..end].to_string());
+            }
+        }
+
+        let pinned: BTreeSet<String> =
+            POLICY_TRACE_MISMATCH_REASONS.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            found, pinned,
+            "policy_trace.rs mismatch reasons changed; update POLICY_TRACE_MISMATCH_REASONS and SPEC.md §15"
+        );
+    }
+}

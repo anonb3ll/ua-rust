@@ -1404,3 +1404,137 @@ fn v5_unmatched_artifact_in_windowed_and_redacted_bundles_refuses_and_cannot_mas
     );
     assert_eq!(red_v.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::Mismatch));
 }
+
+/// Finding #6: when bundle authorship is not verified (missing DSSE attestation or
+/// untrusted/unpinned key), `policy_trace` MUST NOT claim `proven-match` or
+/// `independently_verified: true`; it caps at `hub-assertion`
+/// (`bundle_authorship_unverified`, `independently_verified: false`), while a real
+/// `mismatch` remains `mismatch` (exit `1`).
+#[test]
+fn v5_unverified_authorship_caps_policy_trace_at_hub_assertion_but_keeps_mismatch() {
+    let sk = SigningKey::from_bytes(&[0x95; 32]);
+    let key_id = "k-v5-auth";
+    let doc_v1 = json!({
+        "version": 1,
+        "enabled": true,
+        "rules": [{ "name": "allow_all", "type": "tool", "tool": "*", "action": "allow" }]
+    });
+    let doc_v1_str = to_hub_canonical_string(&doc_v1);
+    let doc_v1_sha = sha256_hex(doc_v1_str.as_bytes());
+    let head = "a".repeat(40);
+    let commit = "b".repeat(40);
+    let payload_sha = "c".repeat(64);
+
+    let ev1 = make_event(
+        1,
+        "agent.config.revision",
+        json!({
+            "schema": 1, "kind": "policy", "revision": 1, "action": "capture", "actor": "operator",
+            "document_sha256": doc_v1_sha, "raw_sha256": doc_v1_sha,
+        }),
+        "operator",
+        ua_verify::canonical::GENESIS,
+    );
+    let ev2 = make_event(
+        2,
+        "agent.github.policy_authorization.recorded",
+        json!({
+            "authorization_id": 55, "repo": "acme/widget", "head_sha": head, "task_id": 5,
+            "policy_ref": "release-policy-1", "expires_at": "2026-12-29T00:00:00Z",
+            "allow_in_flight": false, "payload_sha256": payload_sha,
+            "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+        }),
+        "operator",
+        ev1.entry_hash.as_deref().unwrap(),
+    );
+    let ev3 = make_event(
+        3,
+        "agent.github.policy_authorization.consumed",
+        json!({
+            "authorization_id": 55, "task_id": 5, "head_sha": head, "tool": "git_merge_task",
+            "payload_sha256": payload_sha,
+            "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+        }),
+        "builder-1",
+        ev2.entry_hash.as_deref().unwrap(),
+    );
+    let ev4 = make_event(
+        4,
+        "agent.git.merged",
+        json!({
+            "task_id": 5, "branch": "feat/auth", "head": head, "target": "main", "commit_hash": commit,
+            "policy_authorization_id": 55,
+            "policy_revision": 1, "policy_document_sha256": doc_v1_sha, "policy_binding_mode": "config_revision",
+        }),
+        "builder-1",
+        ev3.entry_hash.as_deref().unwrap(),
+    );
+    let rev1 = PolicyRevision {
+        id: Some(1),
+        kind: "policy".into(),
+        revision: 1,
+        action: "capture".into(),
+        actor: "operator".into(),
+        document: Some(doc_v1_str),
+        document_sha256: doc_v1_sha,
+        raw_sha256: sha256_hex(b""),
+        sod_tools: Vec::new(),
+        approval_id: None,
+        event_ulid: Some(ev1.ulid.clone()),
+        created_at: ev1.created_at.clone(),
+    };
+
+    // 1. Valid bundle verified with NO trust key -> exit 2, policy_trace capped at hub-assertion.
+    let dir_untrusted = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(
+        dir_untrusted.path(),
+        &sk,
+        key_id,
+        Class::Hub,
+        &[ev1.clone(), ev2.clone(), ev3.clone(), ev4.clone()],
+        std::slice::from_ref(&rev1),
+        &[],
+    );
+    let v_untrusted = verify_bundle(dir_untrusted.path(), &Trust::default());
+    assert!(!v_untrusted.ok && v_untrusted.exit_code == 2, "{v_untrusted:?}");
+    let pt_untrusted = v_untrusted.policy_trace.expect("policy_trace populated");
+    assert_eq!(
+        pt_untrusted.result,
+        TraceResult::HubAssertion,
+        "untrusted bundle must not claim proven-match: {pt_untrusted:?}"
+    );
+    assert_eq!(pt_untrusted.reason, "bundle_authorship_unverified");
+    assert!(!pt_untrusted.independently_verified);
+
+    // 2. Missing attestation.dsse.json (even with a trust key) -> exit 2, capped at hub-assertion.
+    let dir_unsigned = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(
+        dir_unsigned.path(),
+        &sk,
+        key_id,
+        Class::Hub,
+        &[ev1.clone(), ev2.clone(), ev3.clone(), ev4.clone()],
+        std::slice::from_ref(&rev1),
+        &[],
+    );
+    std::fs::remove_file(dir_unsigned.path().join(ATTESTATION_DSSE_FILE)).unwrap();
+    let v_unsigned = verify_bundle(dir_unsigned.path(), &fixture_trust(key_id, &sk));
+    assert!(!v_unsigned.ok && v_unsigned.exit_code == 2, "{v_unsigned:?}");
+    let pt_unsigned = v_unsigned.policy_trace.expect("policy_trace populated");
+    assert_eq!(
+        pt_unsigned.result,
+        TraceResult::HubAssertion,
+        "unsigned bundle must not claim proven-match: {pt_unsigned:?}"
+    );
+    assert_eq!(pt_unsigned.reason, "bundle_authorship_unverified");
+    assert!(!pt_unsigned.independently_verified);
+
+    // 3. Real mismatch with no trust key STILL exits 1 (`mismatch`).
+    let dir_bad = tempfile::tempdir().unwrap();
+    let mut bad_rev = rev1;
+    bad_rev.document = Some(to_hub_canonical_string(&json!({ "version": 1, "rules": [] })));
+    write_signed_v5_bundle(dir_bad.path(), &sk, key_id, Class::Hub, &[ev1, ev2, ev3, ev4], &[bad_rev], &[]);
+    let v_bad = verify_bundle(dir_bad.path(), &Trust::default());
+    assert!(!v_bad.ok && v_bad.exit_code == 1, "real mismatch must still exit 1: {v_bad:?}");
+    assert_eq!(v_bad.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::Mismatch));
+}

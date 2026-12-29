@@ -585,8 +585,6 @@ pub(crate) fn consume(
     let now = crate::families::continuity::now_micros();
     let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
     let recorded_sha = str_field(auth, "policy_document_sha256").map(str::to_string);
-    let recorded_rev = auth.get("policy_revision").and_then(Value::as_i64);
-    let recorded_mode = str_field(auth, "policy_binding_mode").map(str::to_string);
     let n = tx.execute(
         "UPDATE policy_authorizations SET status = 'consumed', consumed_at = ?2, consumed_by = ?3, \
          consumed_policy_document_sha256 = ?7, consumed_policy_revision = ?8, \
@@ -611,27 +609,9 @@ pub(crate) fn consume(
         "authorization_id": auth_id, "task_id": task_id, "head_sha": head, "tool": MERGE_TOOL,
         "payload_sha256": binding_sha256(&row_binding(auth)),
     });
-    let spent_snap = if let Some(sha) = recorded_sha {
-        let (eff_rev, eff_mode) = if live_policy.digest.eq_ignore_ascii_case(&sha)
-            && live_policy.mode == crate::policy_binding::PolicyBindingMode::ConfigRevision
-        {
-            (live_policy.revision.or(recorded_rev), live_policy.mode)
-        } else {
-            (
-                recorded_rev,
-                recorded_mode
-                    .as_deref()
-                    .and_then(crate::policy_binding::PolicyBindingMode::parse)
-                    .unwrap_or(live_policy.mode),
-            )
-        };
-        crate::policy_binding::put_stored_event_fields(&mut ev, Some(&sha), eff_rev, Some(eff_mode.as_str()));
-        Some(crate::policy_binding::PolicySnapshot {
-            digest: sha,
-            revision: eff_rev,
-            mode: eff_mode,
-            latest_captured_revision: live_policy.latest_captured_revision,
-        })
+    let spent_snap = if recorded_sha.is_some() {
+        crate::policy_binding::put_event_fields(&mut ev, &live_policy);
+        Some(live_policy)
     } else {
         // Historical row recorded before policy_binding.v1 (only free-text policy_ref).
         ev["policy_binding_mode"] = json!(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly.as_str());

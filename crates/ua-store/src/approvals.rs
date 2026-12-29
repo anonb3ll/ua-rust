@@ -587,8 +587,11 @@ pub fn expire_pass(tx: &mut WriteTx<'_>, org_id: &str, pass_id: i64, now: &str) 
 }
 
 /// Spend one use of `pass`, updating `use_count` (and marking `expired` once
-/// `use_count >= max_uses`) and appending one `agent.approval.consumed` event
-/// carrying `pass_id`, `pass_scope`, and this call's `payload_sha256`.
+/// `use_count >= max_uses`), stamping the consume-time evaluated policy onto
+/// the source approval row in the same transaction, and appending one
+/// `agent.approval.consumed` event carrying `pass_id`, `pass_scope`, this
+/// call's `payload_sha256`, and the consume-time policy binding fields.
+#[allow(clippy::too_many_arguments)]
 pub fn consume_pass(
     tx: &mut WriteTx<'_>,
     pass: &ApprovalPassRow,
@@ -596,6 +599,9 @@ pub fn consume_pass(
     via: Option<&str>,
     caller_label: &str,
     now: &str,
+    policy_digest: &str,
+    policy_revision: Option<i64>,
+    policy_binding_mode: &str,
 ) -> UaResult<i64> {
     let next_uses = pass.use_count + 1;
     let next_status = if next_uses >= pass.max_uses { "expired" } else { "active" };
@@ -608,9 +614,17 @@ pub fn consume_pass(
         return Err(UaError::conflict(format!("approval pass {} is no longer active", pass.id)));
     }
     tx.execute(
-        "UPDATE approvals SET status = 'consumed', consumed_at = ?3, updated_at = ?3 \
-         WHERE org_id = ?1 AND id = ?2 AND status = 'approved'",
-        params![pass.org_id, pass.source_approval_id, now],
+        "UPDATE approvals SET status = 'consumed', consumed_at = ?3, updated_at = ?3, \
+         consumed_policy_digest = ?4, consumed_policy_revision = ?5, consumed_policy_binding_mode = ?6 \
+         WHERE org_id = ?1 AND id = ?2 AND status IN ('approved', 'consumed')",
+        params![
+            pass.org_id,
+            pass.source_approval_id,
+            now,
+            policy_digest,
+            policy_revision,
+            policy_binding_mode,
+        ],
     )?;
     let mut event = json!({
         "approval_id": pass.source_approval_id,
@@ -618,7 +632,12 @@ pub fn consume_pass(
         "pass_scope": pass.scope_kind,
         "tool": pass.tool,
         "payload_sha256": payload_sha256,
+        "policy_document_sha256": policy_digest,
+        "policy_binding_mode": policy_binding_mode,
     });
+    if let Some(rev) = policy_revision {
+        event["policy_revision"] = json!(rev);
+    }
     if let Some(v) = via {
         event["via"] = json!(v);
     }
@@ -1030,6 +1049,25 @@ pub fn approval_policy_fields(
         .unwrap_or((None, None, None)))
 }
 
+/// Read the consume-time
+/// `(consumed_policy_digest, consumed_policy_revision, consumed_policy_binding_mode)`
+/// recorded on an approval row.
+pub fn approval_consumed_policy_fields(
+    conn: &Connection,
+    org: &str,
+    approval_id: i64,
+) -> UaResult<(Option<String>, Option<i64>, Option<String>)> {
+    Ok(conn
+        .query_row(
+            "SELECT consumed_policy_digest, consumed_policy_revision, consumed_policy_binding_mode \
+             FROM approvals WHERE org_id = ?1 AND id = ?2",
+            params![org, approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None)))
+}
+
 /// Retire a one-shot approved pass whose bound `policy_digest` no longer
 /// matches the live policy so subsequent retries can park and consume a fresh
 /// approval under the live policy.
@@ -1047,32 +1085,20 @@ pub fn expire_approval_for_policy_change(
     Ok(())
 }
 
-/// Retire any matching `pending` approval rows bound to a different
-/// `policy_digest` when parking a new request under `live_digest` so stale
-/// pending cards cannot remain open or be approved after a policy edit.
-#[allow(clippy::too_many_arguments)]
-pub fn expire_stale_pending_for_policy_change(
+/// Retire a single `pending` approval row by `(org_id, id)` when its bound
+/// `policy_digest` no longer matches the live policy.
+pub fn expire_pending_approval_by_id(
     tx: &mut WriteTx<'_>,
     org: &str,
-    tool: &str,
-    canon: &str,
-    requester: &str,
-    requester_kind: Option<&str>,
-    requester_id: Option<&str>,
-    live_digest: &str,
+    approval_id: i64,
     now: &str,
-) -> UaResult<usize> {
-    let n = tx.execute(
-        "UPDATE approvals SET status = 'expired', updated_at = ?8 \
-         WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-         AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
-         OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 \
-             AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) \
-             AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
-         AND status = 'pending' AND policy_digest IS NOT NULL AND policy_digest != ?7",
-        params![tool, canon, requester, org, requester_id, requester_kind, live_digest, now],
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET status = 'expired', updated_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'pending'",
+        params![org, approval_id, now],
     )?;
-    Ok(n)
+    Ok(())
 }
 
 #[cfg(test)]

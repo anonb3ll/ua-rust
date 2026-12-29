@@ -1013,9 +1013,11 @@ optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
     captured), (c) the merge is forge-reported (`forge_merge_assertion`),
     (d) a corroborating lifecycle or `agent.config.revision` event sits
     outside an incremental/windowed bundle's range starting after genesis
-    (`outside_bundle_window`), or (e) a redacted hash-only stub precedes the
+    (`outside_bundle_window`), (e) a redacted hash-only stub precedes the
     merge so the verifier cannot distinguish a redacted corroborating event
-    from an omitted one (`redacted_corroborating_event`).
+    from an omitted one (`redacted_corroborating_event`), or (f) bundle
+    authorship is not verified (unsigned or untrusted key,
+    `bundle_authorship_unverified`; mismatches still refuse with exit `1`).
   - `mismatch` (`independently_verified: false`, always exits `1`): digest
     recomputation fails, recorded/consumed/merge digests disagree, an
     `artifacts/index.json` entry carrying `recorded_policy_*` fields has no

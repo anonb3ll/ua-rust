@@ -133,6 +133,10 @@ approval_tools = ["git_merge_task"]
 # approval_reusable_pass_default_max_uses = 10
 # YAML policy rules file (docs/policy.md).
 # policy_file = "~/.ua-rust/policy.yaml"
+# Refuse governed tool calls with `uncaptured_policy_drift` while the live policy
+# differs from the latest captured policy revision; recover with
+# `config_revision_manage(action="capture", kind="policy")`.
+# require_captured_policy = false
 # Agents revoked from every always-gated (prod) action.
 # revoked_agents = []
 

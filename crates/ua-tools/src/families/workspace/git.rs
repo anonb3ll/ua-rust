@@ -442,17 +442,32 @@ async fn one_time_approval(
             }
             match outcome {
                 GateOutcome::Pass { approval_id } => {
-                    let (dig, rev, mode) =
+                    let (req_dig, req_rev, req_mode) =
                         crate::policy_binding::approval_policy_fields(tx, &caller.org_id, approval_id)?;
-                    let snap = dig.map(|digest| crate::policy_binding::PolicySnapshot {
-                        digest,
-                        revision: rev,
-                        mode: mode
-                            .as_deref()
-                            .and_then(crate::policy_binding::PolicyBindingMode::parse)
-                            .unwrap_or(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly),
-                        latest_captured_revision: rev,
-                    });
+                    let snap = if req_dig.is_some() {
+                        let (con_dig, con_rev, con_mode) =
+                            crate::policy_binding::approval_consumed_policy_fields(
+                                tx,
+                                &caller.org_id,
+                                approval_id,
+                            )?;
+                        let (dig, rev, mode) = if con_dig.is_some() {
+                            (con_dig, con_rev, con_mode)
+                        } else {
+                            (req_dig, req_rev, req_mode)
+                        };
+                        dig.map(|digest| crate::policy_binding::PolicySnapshot {
+                            digest,
+                            revision: rev,
+                            mode: mode
+                                .as_deref()
+                                .and_then(crate::policy_binding::PolicyBindingMode::parse)
+                                .unwrap_or(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly),
+                            latest_captured_revision: rev,
+                        })
+                    } else {
+                        None
+                    };
                     Ok(Ok((approval_id, snap)))
                 }
                 GateOutcome::Denied { approval_id, reason } => Ok(Err(UaError::denied(

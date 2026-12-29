@@ -164,7 +164,9 @@ async fn gateway_policy_identity_records_builtin_drift_captured_and_enforces_opt
     let op = operator_caller();
     let dev = agent_caller("builder-1");
 
-    // 1. Builtin default (no policy_file): records unregistered_builtin + 1 observed event.
+    // 1. Builtin default (no policy_file): records unregistered_builtin on tool_calls
+    //    and appends ZERO agent.policy.observed ledger events (preserving read-only /
+    //    catch-up import purity).
     let hub_builtin = make_hub(&tmp.path().join("h1"), &ws, None, false);
     reg.call(&hub_builtin, &dev, "task_list", json!({})).await.unwrap();
     reg.call(&hub_builtin, &dev, "task_list", json!({})).await.unwrap();
@@ -188,7 +190,7 @@ async fn gateway_policy_identity_records_builtin_drift_captured_and_enforces_opt
     assert_eq!(dig.as_deref(), Some(builtin_default_sha256().as_str()));
     assert_eq!(rev, None);
     assert_eq!(mode.as_deref(), Some("unregistered_builtin"));
-    assert_eq!(obs_count, 1, "one deduped agent.policy.observed per distinct digest");
+    assert_eq!(obs_count, 0, "unregistered_builtin must not append agent.policy.observed");
 
     // 2. Opt-in require_captured_policy = true refuses builtin default.
     let hub_strict_builtin = make_hub(&tmp.path().join("h2"), &ws, None, true);
@@ -899,13 +901,42 @@ async fn policy_change_retires_old_pass_parks_new_request_and_handles_reusable_p
     )
     .await
     .unwrap();
-    // Works under v3.
+    // Works under v3, and records consume-time policy on both the source
+    // approval row and the `agent.approval.consumed` ledger event (Devin #5).
     ua_tools::approvals::with_verified_session_anchor(
         Some(anchor.to_string()),
         reg.call(&hub, &rdev, "task_add", json!({ "title": "reusable-1" })),
     )
     .await
     .unwrap();
+    let v3_sha = ua_tools::policy_binding::policy_text_sha256(v3_text).unwrap();
+    let (reusable_consumed_dig, reusable_consumed_mode): (Option<String>, Option<String>) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT consumed_policy_digest, consumed_policy_binding_mode FROM approvals WHERE id = ?1",
+                [ra1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reusable_consumed_dig.as_deref(), Some(v3_sha.as_str()));
+    assert_eq!(reusable_consumed_mode.as_deref(), Some("unregistered_drift"));
+    let reusable_consumed_ev: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT payload FROM event_log WHERE channel = 'agent.approval.consumed' \
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let reusable_ev_json: Value = serde_json::from_str(&reusable_consumed_ev).unwrap();
+    assert_eq!(reusable_ev_json["approval_id"].as_i64(), Some(ra1));
+    assert_eq!(reusable_ev_json["policy_document_sha256"].as_str(), Some(v3_sha.as_str()));
+    assert_eq!(reusable_ev_json["policy_binding_mode"].as_str(), Some("unregistered_drift"));
 
     // Change policy to v4 -> reusable pass is retired, binding_changed returned naming new approval id,
     // and approving the new session pass lets subsequent calls succeed.
@@ -961,9 +992,19 @@ async fn require_captured_policy_exempts_capture_and_recovers_from_drift() {
     let op = operator_caller();
     let dev = agent_caller("builder-1");
 
-    // 1. Uncaptured drift refuses ordinary tool calls.
+    // 1. Uncaptured drift refuses ordinary tool calls, while `system_doctor`
+    //    stays accessible so operators can see the MISCONFIGURED status.
     let err = reg.call(&hub, &dev, "task_add", json!({ "title": "blocked-by-drift" })).await.unwrap_err();
     assert_eq!(err.reason_code(), Some("uncaptured_policy_drift"), "{err:?}");
+    let doc = reg.call(&hub, &op, "system_doctor", json!({})).await.unwrap();
+    let doc_policy = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["capability"] == "policy_file")
+        .cloned()
+        .expect("policy_file check");
+    assert_eq!(doc_policy["status"], "MISCONFIGURED", "{doc_policy}");
 
     // 2. Capture action is exempted from the drift block so operator can capture rev 1.
     reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
@@ -983,6 +1024,96 @@ async fn require_captured_policy_exempts_capture_and_recovers_from_drift() {
         .await
         .unwrap();
     reg.call(&hub, &dev, "task_add", json!({ "title": "works-after-capture-2" })).await.unwrap();
+
+    // 5. Capture itself gated by a policy rule under `require_captured_policy = true`
+    //    (Devin #2 & #4):
+    //    - `approval_pending`, `approval_resolve`, and `system_doctor` remain usable during drift;
+    //    - an approved non-capture call is STILL refused with `uncaptured_policy_drift`;
+    //    - approving the capture card lets `config_revision_manage(action="capture")` succeed.
+    let gated_policy = tmp.path().join("policy-gated-capture.yaml");
+    std::fs::write(
+        &gated_policy,
+        "rules:\n  - {name: gate_capture, type: tool, tool: \"config_revision_manage:capture\", action: require_approval}\n  - {name: gate_delete, type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
+    let mut cfg2 = Config::for_home(tmp.path().join("h-f2-gated"));
+    cfg2.workspace = Some(ws.clone());
+    cfg2.enforce_auth = true;
+    cfg2.human_identities = vec!["operator".into(), "operator-2".into()];
+    cfg2.policy_file = Some(gated_policy.clone());
+    cfg2.require_captured_policy = true;
+    let hub2 = Hub::in_memory(cfg2).unwrap();
+    let mut op2 = operator_caller();
+    op2.label = "operator-2".into();
+
+    // Seed a task and a pre-approved non-capture approval under the current (drifted) policy
+    // to prove that even an approved non-capture call is still refused during strict drift.
+    let tid_nc: i64 = hub2
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO tasks (org_id, title, status, priority, project, created_at, updated_at) \
+                 VALUES ('default', 'non-capture', 'open', 'med', 'default', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            let tid = tx.last_insert_rowid();
+            let payload = serde_json::to_string(&json!({ "id": tid })).unwrap();
+            let live_sha = ua_tools::policy_binding::policy_text_sha256(
+                &std::fs::read_to_string(&gated_policy).unwrap(),
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_at, created_at, updated_at, policy_digest, policy_binding_mode) \
+                 VALUES ('default', 'task_delete', ?1, 'builder-1', 'approved', 'operator', ?2, ?2, ?2, ?3, 'unregistered_drift')",
+                rusqlite::params![payload, now, live_sha],
+            )?;
+            Ok(tid)
+        })
+        .unwrap();
+
+    // Approved non-capture call MUST still be refused during strict drift (both at admission and in gate).
+    let nc_err = reg.call(&hub2, &dev, "task_delete", json!({ "id": tid_nc })).await.unwrap_err();
+    assert_eq!(nc_err.reason_code(), Some("uncaptured_policy_drift"), "{nc_err:?}");
+    let nc_gate_err = hub2
+        .db()
+        .write(|tx| ua_tools::approvals::gate(tx, hub2.cfg(), &dev, "task_delete", &json!({ "id": tid_nc })))
+        .unwrap_err();
+    assert_eq!(nc_gate_err.reason_code(), Some("uncaptured_policy_drift"), "{nc_gate_err:?}");
+
+    // `system_doctor` is still readable and reports MISCONFIGURED.
+    let doc2 = reg.call(&hub2, &op, "system_doctor", json!({})).await.unwrap();
+    let doc2_policy = doc2["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["capability"] == "policy_file")
+        .cloned()
+        .expect("policy_file check");
+    assert_eq!(doc2_policy["status"], "MISCONFIGURED", "{doc2_policy}");
+
+    // Capture parks an approval card because of `gate_capture`.
+    let cap_err = reg
+        .call(&hub2, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: cap_aid, .. } = cap_err else {
+        panic!("expected ApprovalRequired for gated capture, got {cap_err:?}");
+    };
+    // `approval_pending` and `approval_resolve` work during strict drift.
+    let pending = reg.call(&hub2, &op2, "approval_pending", json!({})).await.unwrap();
+    assert!(
+        pending["pending"].as_array().unwrap().iter().any(|r| r["id"].as_i64() == Some(cap_aid)),
+        "capture approval {cap_aid} must appear in approval_pending during drift: {pending}"
+    );
+    reg.call(&hub2, &op2, "approval_resolve", json!({ "id": cap_aid, "decision": "approve" })).await.unwrap();
+    // Retry capture -> consumes approval via `config_revision_manage:capture` and captures rev 1.
+    reg.call(&hub2, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    // Normal calls now work!
+    reg.call(&hub2, &dev, "task_add", json!({ "title": "works-after-gated-capture" })).await.unwrap();
 }
 
 /// Finding #3 (3a, 3b) + one-time approval E2E v5 trace (hub & org).
@@ -1231,4 +1362,271 @@ async fn v5_end_to_end_one_time_approval_and_same_digest_revisions_3a_3b() {
     let pt3b = v3b_strict.policy_trace.expect("policy_trace");
     assert_eq!(pt3b.result, TraceResult::ProvenMatch);
     assert_eq!(pt3b.policy_document_sha256.as_deref(), Some(v1_sha.as_str()));
+}
+
+/// Devin findings #1 & #7 (red-before-green):
+/// - Finding #1: record/approve under captured A (rev 1), capture B (rev 2), restore A on disk
+///   WITHOUT capturing, then merge -> live spend is `unregistered_drift`, so exported hub v5
+///   bundle MUST verify as `hub-assertion` (`unregistered_drift`, exit 0 normal / exit 2 strict),
+///   NEVER `mismatch` (exit 1) — for BOTH standing policy authorizations and one-time approvals.
+/// - Finding #7: a rule name containing spaces (`"Release review"`) is kept on the `approvals`
+///   row, omitted from the `agent.approval.requested` ledger payload, and exports in clear
+///   (NOT redacted as `unlisted_payload`).
+#[tokio::test]
+async fn restore_policy_a_without_capture_verifies_as_drift_and_spaced_rule_exports_in_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    init_repo(&ws);
+    let policy_path = tmp.path().join("policy.yaml");
+    let policy_a = "rules:\n  - {name: \"Release review\", type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n";
+    let policy_b = "rules:\n  - {name: \"Release review v2\", type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n";
+
+    let reg = builtin_registry();
+    let op = operator_caller();
+    let dev = agent_caller("builder-1");
+    let rev = agent_caller("reviewer-1");
+    let sk = SigningKey::from_bytes(&[0x56; 32]);
+    let key_id = "k-s1-devin17";
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor {
+        key_id: key_id.into(),
+        public_key: hex::encode(sk.verifying_key().to_bytes()),
+    });
+
+    let make_branch = |branch: &str, file: &str| {
+        git(&ws, &["checkout", "-b", branch]);
+        std::fs::write(ws.join(file), format!("{branch}\n")).unwrap();
+        git(&ws, &["add", file]);
+        git(&ws, &["commit", "-m", &format!("feat: {branch}")]);
+        let head = git(&ws, &["rev-parse", "HEAD"]);
+        git(&ws, &["checkout", "main"]);
+        head
+    };
+
+    // --- 1a. Standing policy_authorization: capture A -> record -> capture B -> restore A (uncaptured) -> merge ---
+    std::fs::write(&policy_path, policy_a).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    let hub_auth = make_hub(&tmp.path().join("h-d1a"), &ws, Some(policy_path.clone()), false);
+    reg.call(&hub_auth, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub_auth,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+    let ha = make_branch("feat/d1-auth", "d1a.txt");
+    let ta = reg
+        .call(&hub_auth, &dev, "task_add", json!({ "title": "d1-auth", "project": "default" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub_auth, &dev, "task_claim", json!({ "id": ta, "branch": "feat/d1-auth" })).await.unwrap();
+    let auth_id = reg
+        .call(
+            &hub_auth,
+            &op,
+            "policy_authorization_record",
+            json!({ "repo": "acme/widget", "head_sha": ha, "task_id": ta, "policy_ref": "release-policy-a" }),
+        )
+        .await
+        .unwrap()["authorization"]["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub_auth, &dev, "task_update", json!({ "id": ta, "status": "done" })).await.unwrap();
+    // Capture B (rev 2), then restore A on disk without capturing.
+    std::fs::write(&policy_path, policy_b).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    reg.call(&hub_auth, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    std::fs::write(&policy_path, policy_a).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    reg.call(&hub_auth, &rev, "git_merge_task", json!({ "task_id": ta, "policy_authorization_id": auth_id }))
+        .await
+        .unwrap();
+
+    let cp_a = write_signed_hub_checkpoint(&hub_auth, &sk, key_id, "cp-d1a");
+    let dir_a = tempfile::tempdir().unwrap();
+    hub_auth
+        .db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir_a.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp_a,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(dir_a.path(), &sk, key_id);
+    let va = verify_bundle_dir(dir_a.path(), &trust).unwrap();
+    assert!(va.ok && va.exit_code == 0, "restored-A authz merge must verify as drift, not mismatch: {va:?}");
+    let pta = va.policy_trace.expect("policy_trace");
+    assert_eq!(pta.result, TraceResult::HubAssertion);
+    assert_eq!(pta.reason, "unregistered_drift");
+
+    // --- 1b. One-time approval: capture A -> request+approve -> capture B -> restore A -> merge ---
+    std::fs::write(&policy_path, policy_a).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    let hub_appr = make_hub(&tmp.path().join("h-d1b"), &ws, Some(policy_path.clone()), false);
+    reg.call(&hub_appr, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub_appr,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+    let _hb = make_branch("feat/d1-appr", "d1b.txt");
+    let tb = reg
+        .call(&hub_appr, &dev, "task_add", json!({ "title": "d1-appr", "project": "default" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub_appr, &dev, "task_claim", json!({ "id": tb, "branch": "feat/d1-appr" })).await.unwrap();
+    reg.call(&hub_appr, &dev, "task_update", json!({ "id": tb, "status": "done" })).await.unwrap();
+    let err_b = reg.call(&hub_appr, &rev, "git_merge_task", json!({ "task_id": tb })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: aid_b, .. } = err_b else {
+        panic!("expected pending merge approval: {err_b:?}");
+    };
+    reg.call(&hub_appr, &op, "approval_resolve", json!({ "id": aid_b, "decision": "approve" }))
+        .await
+        .unwrap();
+    std::fs::write(&policy_path, policy_b).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    reg.call(&hub_appr, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    std::fs::write(&policy_path, policy_a).unwrap();
+    ua_tools::policy::invalidate(&policy_path);
+    reg.call(&hub_appr, &rev, "git_merge_task", json!({ "task_id": tb })).await.unwrap();
+
+    // Also exercise Finding #7 on the same hub: spaced policy rule `"Release review"` on `task_delete`.
+    let td = reg
+        .call(&hub_appr, &dev, "task_add", json!({ "title": "spaced-rule", "project": "default" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let err_d = reg.call(&hub_appr, &dev, "task_delete", json!({ "id": td })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: aid_d, .. } = err_d else {
+        panic!("expected pending spaced-rule approval: {err_d:?}");
+    };
+    let stored_rule: Option<String> = hub_appr
+        .db()
+        .read(|c| Ok(c.query_row("SELECT policy_rule FROM approvals WHERE id = ?1", [aid_d], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(stored_rule.as_deref(), Some("Release review"), "full rule name kept on approvals row");
+
+    let cp_b = write_signed_hub_checkpoint(&hub_appr, &sk, key_id, "cp-d1b");
+    let dir_b = tempfile::tempdir().unwrap();
+    hub_appr
+        .db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir_b.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp_b,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(dir_b.path(), &sk, key_id);
+    let vb = verify_bundle_dir(dir_b.path(), &trust).unwrap();
+    assert!(vb.ok && vb.exit_code == 0, "restored-A approval merge must verify as drift: {vb:?}");
+    let ptb = vb.policy_trace.expect("policy_trace");
+    assert_eq!(ptb.result, TraceResult::HubAssertion);
+    assert_eq!(ptb.reason, "unregistered_drift");
+}
+
+/// Devin finding #7 (red-before-green): a policy rule named `"Release review"` (with space)
+/// is kept on the `approvals` row while omitted from `agent.approval.requested` ledger payload
+/// so the row exports IN CLEAR rather than being redacted as `unlisted_payload`.
+#[tokio::test]
+async fn spaced_policy_rule_name_exports_approval_requested_in_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy_path = tmp.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - {name: \"Release review\", type: tool, tool: task_delete, action: require_approval}\n  - {name: allow_rest, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
+
+    let hub = make_hub(&tmp.path().join("h-d7"), &ws, Some(policy_path), false);
+    let reg = builtin_registry();
+    let dev = agent_caller("builder-1");
+    let sk = SigningKey::from_bytes(&[0x57; 32]);
+    let key_id = "k-s1-d7";
+
+    let td = reg
+        .call(&hub, &dev, "task_add", json!({ "title": "spaced-rule", "project": "default" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let err_d = reg.call(&hub, &dev, "task_delete", json!({ "id": td })).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: aid_d, .. } = err_d else {
+        panic!("expected pending spaced-rule approval: {err_d:?}");
+    };
+    let stored_rule: Option<String> = hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT policy_rule FROM approvals WHERE id = ?1", [aid_d], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(stored_rule.as_deref(), Some("Release review"), "full rule name kept on approvals row");
+
+    let cp = write_signed_hub_checkpoint(&hub, &sk, key_id, "cp-d7");
+    let dir = tempfile::tempdir().unwrap();
+    hub.db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let events_jsonl = std::fs::read_to_string(dir.path().join("ledger/events.jsonl")).unwrap();
+    let has_clear_spaced_req = events_jsonl.lines().any(|line| {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else { return false };
+        ev["channel"] == "agent.approval.requested"
+            && !ev["redacted"].as_bool().unwrap_or(false)
+            && ev["payload"].as_str().is_some_and(|p| p.contains(&format!("\"approval_id\":{aid_d}")))
+    });
+    assert!(
+        has_clear_spaced_req,
+        "agent.approval.requested for spaced rule 'Release review' must export in clear"
+    );
 }

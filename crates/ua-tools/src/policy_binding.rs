@@ -216,16 +216,20 @@ pub fn resolve_live_fresh(conn: &Connection, cfg: &Config) -> UaResult<PolicySna
 }
 
 /// True when `tool` + `args` is the operator policy-capture recovery call
-/// (`config_revision_manage(action="capture", kind="policy")`), which must be
-/// exempted from `require_captured_policy` drift refusal so an operator can
-/// capture a drifted file without disabling the flag. Profile, human, and
-/// policy-rule checks still apply.
+/// (`config_revision_manage(action="capture", kind="policy")` or its routed
+/// gate key `config_revision_manage:capture`), which must be exempted from
+/// `require_captured_policy` drift refusal so an operator can capture a
+/// drifted file without disabling the flag. Profile, human, and policy-rule
+/// checks still apply.
 pub(crate) fn is_policy_capture_exempt(tool: &str, args: &Value) -> bool {
-    if tool != "config_revision_manage" {
-        return false;
-    }
-    let action = args.get("action").and_then(Value::as_str).map(str::trim);
-    if action != Some("capture") {
+    let is_capture = match tool {
+        "config_revision_manage:capture" => true,
+        "config_revision_manage" => {
+            args.get("action").and_then(Value::as_str).map(str::trim) == Some("capture")
+        }
+        _ => false,
+    };
+    if !is_capture {
         return false;
     }
     let kind = args
@@ -235,6 +239,20 @@ pub(crate) fn is_policy_capture_exempt(tool: &str, args: &Value) -> bool {
         .or_else(|| args.get("kind").and_then(Value::as_str))
         .map(str::trim);
     matches!(kind, None | Some("policy"))
+}
+
+/// True when `tool` + `args` is exempted at registry admission from
+/// `require_captured_policy = true` drift refusal:
+/// - `config_revision_manage(action="capture", kind="policy")` (recovery write),
+/// - `approval_pending` and `approval_resolve` (so a human can inspect and
+///   approve a capture request if a policy rule requires approval for capture;
+///   spending any non-capture approval is still refused in `approvals::gate`),
+/// - `system_doctor` (read-only diagnostics so `MISCONFIGURED` drift is visible).
+///
+/// Profile, human, separation-of-duties, and policy-rule checks still run.
+pub(crate) fn is_require_captured_admission_exempt(tool: &str, args: &Value) -> bool {
+    is_policy_capture_exempt(tool, args)
+        || matches!(tool, "approval_resolve" | "approval_pending" | "system_doctor")
 }
 
 /// Enforce opt-in `require_captured_policy = true` (default `false`, CTO
@@ -257,10 +275,15 @@ pub fn require_captured_if_configured(cfg: &Config, snap: &PolicySnapshot) -> Ua
 }
 
 /// Append one `agent.policy.observed` ledger event per newly observed
-/// unregistered live digest (`unregistered_drift` or `unregistered_builtin`).
-/// Captured revisions already emit `agent.config.revision` and emit nothing here.
+/// uncaptured policy-file digest (`unregistered_drift`).
+///
+/// Captured revisions already emit `agent.config.revision`, and
+/// `unregistered_builtin` (no policy file configured) is a compile-time
+/// constant already recorded on `tool_calls` rows so hubs without a policy
+/// file do not append ledger events on read-only or refused calls (preserving
+/// `ua-import` catch-up imports).
 pub fn observe_in_tx(tx: &mut WriteTx<'_>, snap: &PolicySnapshot) -> UaResult<()> {
-    if snap.mode == PolicyBindingMode::ConfigRevision {
+    if snap.mode != PolicyBindingMode::UnregisteredDrift {
         return Ok(());
     }
     let mut payload = json!({
@@ -323,6 +346,17 @@ pub fn approval_policy_fields(
     approval_id: i64,
 ) -> UaResult<(Option<String>, Option<i64>, Option<String>)> {
     ua_store::approvals::approval_policy_fields(conn, org, approval_id)
+}
+
+/// Read the consume-time
+/// `(consumed_policy_digest, consumed_policy_revision, consumed_policy_binding_mode)`
+/// recorded on an approval row.
+pub fn approval_consumed_policy_fields(
+    conn: &Connection,
+    org: &str,
+    approval_id: i64,
+) -> UaResult<(Option<String>, Option<i64>, Option<String>)> {
+    ua_store::approvals::approval_consumed_policy_fields(conn, org, approval_id)
 }
 
 /// Populate `policy_document_sha256`, `policy_revision` (when `Some`), and

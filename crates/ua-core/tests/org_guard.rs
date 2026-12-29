@@ -262,6 +262,9 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-store/src/ledger_anchor.rs", 1),
     ("ua-store/src/people.rs", 1),
     ("ua-tools/src/config_revisions.rs", 1),
+    // Policy files are hub-wide; `agent.policy.observed` records unregistered
+    // live policy digests once at the hub level like `config_revisions.rs`.
+    ("ua-tools/src/policy_binding.rs", 1),
     ("ua-tools/src/families/audit/mod.rs", 1),
     ("ua-tools/src/families/dispatch/halt.rs", 1),
     ("ua-tools/src/families/mcp/gateway.rs", 1),

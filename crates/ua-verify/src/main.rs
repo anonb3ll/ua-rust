@@ -96,6 +96,12 @@ fn main() -> ExitCode {
             return fail(&e);
         }
     }
+    if require_proven_match && (target.is_some() || receipt.is_some()) {
+        return fail(
+            "--require-proven-match cannot be combined with --handoff-target or --handoff-receipt \
+             (handoff verification uses org bundles, which cannot be proven-match)",
+        );
+    }
     let cli_merkle_pin = match (pinned_merkle_size, pinned_merkle_root) {
         (Some(tree_size), Some(root_hash)) => Some(PinnedMerkleHead { tree_size, root_hash }),
         (None, None) => None,

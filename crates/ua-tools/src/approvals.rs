@@ -823,39 +823,43 @@ pub(crate) fn gate_via_with_policy_detail(
                     policy_mismatch = Some((pass.source_approval_id, req_digest, true));
                     continue;
                 }
-                ua_store::approvals::consume_pass(tx, &pass, &sha, via, &caller.label, &now)?;
+                ua_store::approvals::consume_pass(
+                    tx,
+                    &pass,
+                    &sha,
+                    via,
+                    &caller.label,
+                    &now,
+                    &live_policy.digest,
+                    live_policy.revision,
+                    live_policy.mode.as_str(),
+                )?;
                 return Ok((GateOutcome::Pass { approval_id: pass.source_approval_id }, None));
             }
         }
     }
 
-    // Retire any stale `pending` cards bound to a different policy digest before
-    // reusing or parking a request under the live policy.
-    ua_store::approvals::expire_stale_pending_for_policy_change(
+    // Reuse the oldest matching `pending` request bound to the same live
+    // policy (or legacy NULL), and retire any stale `pending` cards bound to a
+    // different policy digest by `(org_id, id)`.
+    let pending_rows = matching_pending_rows(
         tx,
         org,
+        (&caller.label, requester_kind, requester_id.as_deref()),
         tool,
         &canon,
-        &caller.label,
-        requester_kind,
-        requester_id.as_deref(),
-        &live_policy.digest,
-        &now,
     )?;
-
-    // Reuse an identical pending request bound to the same live policy (or legacy NULL),
-    // or park a new one.
-    let pending: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
-             OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
-             AND status = 'pending' AND (policy_digest IS NULL OR policy_digest = ?7) \
-             ORDER BY id ASC LIMIT 1",
-            params![tool, canon, caller.label, org, requester_id, requester_kind, live_policy.digest],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let mut pending: Option<i64> = None;
+    for (row_id, row_digest) in pending_rows {
+        let matches_live = row_digest.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&live_policy.digest));
+        if matches_live {
+            if pending.is_none() {
+                pending = Some(row_id);
+            }
+        } else {
+            ua_store::approvals::expire_pending_approval_by_id(tx, org, row_id, &now)?;
+        }
+    }
     let approval_id = if let Some(approval_id) = pending {
         if reusable_pass_allowed && let Some(anchor) = session_anchor {
             ua_store::approvals::set_requested_session_anchor_if_empty(tx, org, approval_id, anchor)?;
@@ -984,7 +988,9 @@ fn park(
     if let Some(snap) = policy_snap {
         crate::policy_binding::put_event_fields(&mut event, snap);
     }
-    if let Some(rule) = policy_rule {
+    if let Some(rule) = policy_rule
+        && ua_store::evidence_bundle::export_schema::is_safe_label(rule)
+    {
         event["policy_rule"] = json!(rule);
     }
     put_pair(&mut event, "requested_by", (kind, id.as_deref()));
@@ -1080,6 +1086,27 @@ impl RequestState {
     }
 }
 
+fn matching_pending_rows(
+    c: &rusqlite::Connection,
+    org: &str,
+    (requester, requester_kind, requester_id): (&str, Option<&str>, Option<&str>),
+    tool: &str,
+    canon: &str,
+) -> UaResult<Vec<(i64, Option<String>)>> {
+    let mut stmt = c.prepare(
+        "SELECT id, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+         AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
+         OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+         AND status = 'pending' ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![tool, canon, requester, org, requester_id, requester_kind], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// The state of `requester`'s approval in organization `org` for this exact
 /// call (`requester_id` is its agent id when it is a verified agent; the
 /// match is [`gate_via`]'s), read-only: a denial wins (as in [`gate`]), then a live pass, then a
@@ -1136,17 +1163,10 @@ pub fn peek(
     if let Some(approval_id) = live_one_shot {
         return Ok(Some(RequestState::Approved { approval_id }));
     }
-    let pending: Option<i64> = c
-        .query_row(
-            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
-             OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
-             AND status = 'pending' AND (policy_digest IS NULL OR policy_digest = ?7) \
-             ORDER BY id ASC LIMIT 1",
-            params![tool, canon, requester, org, requester_id, requester_kind, live_digest],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let pending = matching_pending_rows(c, org, (requester, requester_kind, requester_id), tool, &canon)?
+        .into_iter()
+        .find(|(_, d)| d.as_deref().is_none_or(|dig| dig.eq_ignore_ascii_case(&live_digest)))
+        .map(|(id, _)| id);
     Ok(pending.map(|approval_id| RequestState::Pending { approval_id }))
 }
 
@@ -1193,17 +1213,13 @@ pub fn request_with_options(
     }
     crate::policy_binding::observe_in_tx(tx, &live_policy)?;
     let canon = canonical_payload(args);
-    ua_store::approvals::expire_stale_pending_for_policy_change(
-        tx,
-        &caller.org_id,
-        tool,
-        &canon,
-        &caller.label,
-        kind,
-        id.as_deref(),
-        &live_policy.digest,
-        &now,
-    )?;
+    for (row_id, row_digest) in
+        matching_pending_rows(tx, &caller.org_id, (&caller.label, kind, id.as_deref()), tool, &canon)?
+    {
+        if row_digest.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case(&live_policy.digest)) {
+            ua_store::approvals::expire_pending_approval_by_id(tx, &caller.org_id, row_id, &now)?;
+        }
+    }
     let session_anchor = reusable_eligible.then(current_verified_session_anchor).flatten();
     let approval_id = park(
         tx,

@@ -35,7 +35,7 @@ label_predicate ua-server/src/compat_api.rs 1
 # admission, ownership, or authorization.
 label_predicate ua-store/src/approvals.rs 1
 label_predicate ua-store/src/org.rs 2
-label_predicate ua-tools/src/approvals.rs 7
+label_predicate ua-tools/src/approvals.rs 6
 label_predicate ua-tools/src/families/agents.rs 13
 label_predicate ua-tools/src/families/capability.rs 3
 label_predicate ua-tools/src/families/continuity/conversation.rs 2
@@ -84,7 +84,7 @@ attribution_predicate ua-tools/src/families/runs.rs 1
 attribution_predicate ua-tools/src/policy.rs 2
 
 # caller_label_bind: 11 in 6 files
-caller_label_bind ua-tools/src/approvals.rs 4
+caller_label_bind ua-tools/src/approvals.rs 3
 caller_label_bind ua-tools/src/families/dispatch/tools.rs 1
 caller_label_bind ua-tools/src/families/managed_secrets.rs 1
 caller_label_bind ua-tools/src/families/relay/mod.rs 3

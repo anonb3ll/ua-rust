@@ -1373,13 +1373,19 @@ impl Run<'_> {
         // `v1`–`v4` when `--require-proven-match` is requested; `v1`–`v3` output
         // is untouched otherwise).
         if manifest.format == BUNDLE_FORMAT_V5 || self.require_proven_match {
-            let pt = evaluate_policy_trace(&manifest, &events, &revisions, &artifacts);
+            let mut pt = evaluate_policy_trace(&manifest, &events, &revisions, &artifacts);
+            if pt.result == TraceResult::ProvenMatch && self.v.authorship.status != Status::Verified {
+                pt.result = TraceResult::HubAssertion;
+                pt.reason = "bundle_authorship_unverified".to_string();
+                pt.independently_verified = false;
+            }
             let result = pt.result;
             let reason = pt.reason.clone();
             self.v.policy_trace = Some(pt);
             if result == TraceResult::Mismatch {
+                let policy_trace_reason = reason.as_str();
                 return Err(integrity(
-                    &reason,
+                    policy_trace_reason,
                     format!("policy_trace mismatch ({reason})"),
                     Some(json!({ "policy_trace": reason })),
                 ));

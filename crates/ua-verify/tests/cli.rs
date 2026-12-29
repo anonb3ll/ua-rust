@@ -85,3 +85,26 @@ fn older_merkle_pin_conflict_fails_and_v3_pin_warns_honestly() {
         "v3 bundle with pin must warn that the pin was not checked: {verdict}"
     );
 }
+
+#[test]
+fn require_proven_match_refuses_handoff_flags() {
+    let tmp_t = std::env::temp_dir().join(format!("ua-verify-cli-ht-{}.json", std::process::id()));
+    let tmp_r = std::env::temp_dir().join(format!("ua-verify-cli-hr-{}.json", std::process::id()));
+    std::fs::write(&tmp_t, "{}").unwrap();
+    std::fs::write(&tmp_r, "{}").unwrap();
+    let out = run(&[
+        "--require-proven-match",
+        "--handoff-target",
+        tmp_t.to_str().unwrap(),
+        "--handoff-receipt",
+        tmp_r.to_str().unwrap(),
+    ]);
+    let _ = std::fs::remove_file(&tmp_t);
+    let _ = std::fs::remove_file(&tmp_r);
+    assert_eq!(out.status.code(), Some(2), "expected usage exit 2: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be combined"),
+        "expected usage error refusing --require-proven-match with handoff flags, got: {stderr}"
+    );
+}

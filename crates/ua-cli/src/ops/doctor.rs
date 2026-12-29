@@ -784,19 +784,40 @@ fn check_policy(cfg: &Config, db_path: Option<&Path>) -> CheckResult {
                     digest,
                     latest_captured_revision,
                 }) => {
-                    let status = if cfg.require_captured_policy { Status::Fail } else { Status::Warn };
-                    let latest = latest_captured_revision
-                        .map(|r| format!("revision {r}"))
-                        .unwrap_or_else(|| "none".into());
-                    check(
-                        "policy_file",
-                        status,
-                        format!(
-                            "{base}; uncaptured policy drift (live sha256={}..., latest captured: {latest}; \
-                             run config_revision_manage capture kind=policy)",
-                            &digest[..12]
-                        ),
-                    )
+                    if cfg.require_captured_policy {
+                        let latest = latest_captured_revision
+                            .map(|r| format!("revision {r}"))
+                            .unwrap_or_else(|| "none".into());
+                        check(
+                            "policy_file",
+                            Status::Fail,
+                            format!(
+                                "{base}; uncaptured policy drift (live sha256={}..., latest captured: {latest}; \
+                                 run config_revision_manage capture kind=policy)",
+                                &digest[..12]
+                            ),
+                        )
+                    } else if let Some(rev) = latest_captured_revision {
+                        check(
+                            "policy_file",
+                            Status::Warn,
+                            format!(
+                                "{base}; uncaptured policy drift (live sha256={}..., latest captured: revision {rev}; \
+                                 run config_revision_manage capture kind=policy)",
+                                &digest[..12]
+                            ),
+                        )
+                    } else {
+                        check(
+                            "policy_file",
+                            Status::Pass,
+                            format!(
+                                "{base}; policy has not been captured yet (live sha256={}...; \
+                                 run config_revision_manage capture kind=policy)",
+                                &digest[..12]
+                            ),
+                        )
+                    }
                 }
                 Ok(_) => {
                     if cfg.require_captured_policy {
@@ -1384,10 +1405,16 @@ mod tests {
         let mut cfg = Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path.clone());
 
-        // No captured policy revision yet -> Warn by default, Fail when require_captured_policy = true.
-        let warn = check_policy(&cfg, Some(&db_path));
-        assert_eq!(warn.status, Status::Warn, "{}", warn.detail);
-        assert!(warn.detail.contains("uncaptured policy drift"), "{}", warn.detail);
+        // No captured policy revision yet -> Pass with capture note when flag is off,
+        // Fail when require_captured_policy = true.
+        let uncaptured_pass = check_policy(&cfg, Some(&db_path));
+        assert_eq!(uncaptured_pass.status, Status::Pass, "{}", uncaptured_pass.detail);
+        assert!(uncaptured_pass.detail.contains("has not been captured yet"), "{}", uncaptured_pass.detail);
+        assert!(
+            uncaptured_pass.detail.contains("config_revision_manage capture kind=policy"),
+            "{}",
+            uncaptured_pass.detail
+        );
         cfg.require_captured_policy = true;
         let fail = check_policy(&cfg, Some(&db_path));
         assert_eq!(fail.status, Status::Fail, "{}", fail.detail);

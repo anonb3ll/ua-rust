@@ -1952,7 +1952,7 @@ impl Registry {
                 };
                 Ok::<_, policy::Refusal>((door, own, rule))
             };
-            let capture_exempt = crate::policy_binding::is_policy_capture_exempt(name, &args);
+            let capture_exempt = crate::policy_binding::is_require_captured_admission_exempt(name, &args);
             let verdict = if reserve {
                 // Construct `ReservationGuard` inside the blocking closure
                 // immediately after `db.write` commits so that if the
@@ -1969,7 +1969,6 @@ impl Registry {
                     let res = hub_owned.db().write(move |tx| {
                         let snap =
                             crate::policy_binding::resolve_for_loaded(tx, &cfg_owned, Some(&policy_doc_sha))?;
-                        crate::policy_binding::observe_in_tx(tx, &snap)?;
                         if !capture_exempt
                             && let Err(err) =
                                 crate::policy_binding::require_captured_if_configured(&cfg_owned, &snap)
@@ -1978,6 +1977,7 @@ impl Registry {
                         }
                         match eval(tx) {
                             Ok(v) => {
+                                crate::policy_binding::observe_in_tx(tx, &snap)?;
                                 let id =
                                     reserve_call(tx, &c, &n, rec.as_deref(), Some(&snap), v.2.as_deref())?;
                                 Ok(Ok((v, snap, id)))
@@ -2048,7 +2048,7 @@ impl Registry {
                 mode: crate::policy_binding::PolicyBindingMode::UnregisteredBuiltin,
                 latest_captured_revision: None,
             };
-            if !crate::policy_binding::is_policy_capture_exempt(name, &args)
+            if !crate::policy_binding::is_require_captured_admission_exempt(name, &args)
                 && let Err(err) =
                     crate::policy_binding::require_captured_if_configured(hub.cfg(), &builtin_snap)
             {
