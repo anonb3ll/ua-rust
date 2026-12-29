@@ -12,7 +12,7 @@ readme.workspace = true
 
 # The boundary rule (spec/evidence/SPEC.md, "Conformance"): this crate depends
 # on no workspace crate, only on the encoding, hashing, signature and time
-# crates listed here. tests/boundary.rs enforces it with cargo metadata.
+# crates listed here. tests/it/boundary.rs enforces it with cargo metadata.
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

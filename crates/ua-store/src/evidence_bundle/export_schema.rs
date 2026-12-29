@@ -21,7 +21,7 @@
 //! therefore stubbed whole.
 //!
 //! Every hub channel literal in the workspace must match a rule here (or be a
-//! restricted channel); `tests/evidence_bundle.rs`
+//! restricted channel); `tests/it/evidence_bundle.rs`
 //! (`every_hub_channel_is_classified_for_egress`) fails on a new channel that
 //! is not classified on purpose.
 

@@ -5,7 +5,7 @@
 //! Regenerate the checked-in `spec/evidence/vectors/v4/bundles/` and
 //! `expected.json` deterministically with:
 //!
-//! `cargo test -p ua-verify --test v4_vectors regenerate_v4_vectors -- --ignored`
+//! `cargo test -p ua-verify --test it v4_vectors::regenerate_v4_vectors -- --ignored`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

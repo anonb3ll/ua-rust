@@ -2,7 +2,7 @@
 //!
 //! A shipped part never leaves the build: a database that records it would
 //! otherwise be refused as one from a newer build
-//! (`tests/schema_part_names.rs`), and the schema check could no longer
+//! (`tests/it/schema_part_names.rs`), and the schema check could no longer
 //! verify its tables. So a retired feature's parts stay registered here, in
 //! their original position, as retired parts
 //! ([`ua_store::Part::retired_with`]): a new database never gets them, and a

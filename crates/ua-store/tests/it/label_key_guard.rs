@@ -1032,7 +1032,7 @@ fn label_keyed_sql_only_goes_down() {
 
 /// Prints the measured counts in the baseline format (and each site with
 /// `LABEL_KEY_GUARD_SITES=1`), for reviewing or lowering the baseline:
-/// `cargo test -p ua-store --test label_key_guard print_measured -- --ignored --nocapture`.
+/// `cargo test -p ua-store --test it label_key_guard::print_measured -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn print_measured() {

@@ -5,7 +5,7 @@
 //! handoff check. It reads a bundle directory and out-of-band trust, and
 //! returns a verdict with an exit code (`0` verified, `1` refused, `2` cannot
 //! verify). It never opens a database, a network connection or a workspace
-//! crate; `tests/boundary.rs` holds it to that.
+//! crate; `tests/it/boundary.rs` holds it to that.
 //!
 //! ```no_run
 //! use std::path::Path;

@@ -2,10 +2,10 @@
 //! declarative metric definitions (`docs/metrics.md` §3–8, `docs/attested-computations.md` §7,
 //! task `#3123` Slice 3).
 //!
-//! All SQL over `metric_definitions` lives here (`tests/sql_guard.rs`). Every
+//! All SQL over `metric_definitions` lives here (`tests/it/sql_guard.rs`). Every
 //! query scopes strictly to `org_id = ?1` and keys only on immutable identifiers
 //! (`id`, `name`, `version_num`, `semantic_model_version`, `lifecycle`) — never
-//! on principal labels (`tests/label_key_guard.rs`).
+//! on principal labels (`tests/it/label_key_guard.rs`).
 
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};

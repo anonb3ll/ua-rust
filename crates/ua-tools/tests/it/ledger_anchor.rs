@@ -126,7 +126,7 @@ impl MockAnchorSink {
                     let target = parts.next().unwrap_or("");
                     let (path, query) = target.split_once('?').unwrap_or((target, ""));
                     // Drop stray connections (e.g. local port probes) unanswered,
-                    // just like `tests/notify.rs`.
+                    // just like `tests/it/notify.rs`.
                     if path != format!("/anchors/{ANCHOR_PATH_SECRET}") {
                         return;
                     }

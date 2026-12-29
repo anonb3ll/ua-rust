@@ -40,8 +40,8 @@ cargo run -p ua-verify -- spec/evidence/vectors/bundles/valid-hub \
 ```
 
 The repository runs every vector against both verifiers:
-`cargo test -p ua-verify --test vectors` and
-`cargo test -p ua-store --test spec_vectors`.
+`cargo test -p ua-verify --test it vectors::` and
+`cargo test -p ua-store --test it spec_vectors::`.
 
 ## Regenerating
 
@@ -50,7 +50,7 @@ The vectors are built from the reference exporter's fixtures
 `good_org`), converted to bundle formats v2 and v3, by an ignored test:
 
 ```sh
-cargo test -p ua-verify --test vectors regenerate_vectors -- --ignored
+cargo test -p ua-verify --test it vectors::regenerate_vectors -- --ignored
 ```
 
 Signing is deterministic, so regenerating unchanged inputs leaves every

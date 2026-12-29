@@ -114,7 +114,7 @@ Both the hub verifier (`crates/ua-store/src/evidence_bundle/verify.rs`) and the 
    - **§8.5 rule 3 (`SPEC.md:600-608`)**: generalize from `For org default:` to every non-Case-A, non-Case-B v2 receipt (Case C: all `default` receipts and all non-default org receipts whose bound resolved event is in their own organization's ledger and whose `requester_pair_source` is `bundle` or `ledger`), noting that `requester_pair_ref` names `seq` in a `hub` bundle and `org_seq` in an `org` bundle.
 2. **`spec/evidence/vectors/`**:
    - Existing vectors (`valid-org` has no approvals, `valid-hub` and `receipt-pair-source` use `default`) stay byte-identical and continue to pass.
-   - Add Case B and Case C conformance vectors in `crates/ua-verify/tests/vectors.rs` (regenerated into `spec/evidence/vectors/bundles/` and `expected.json`):
+   - Add Case B and Case C conformance vectors in `crates/ua-verify/tests/it/vectors.rs` (regenerated into `spec/evidence/vectors/bundles/` and `expected.json`):
      - `valid-org-approval` (Case C: non-default `org` bundle with a migrated approval receipt carrying `requester_pair`, `resolver_pair`, `requester_pair_source = "bundle"`, `requested_id_source`, exit `0`).
      - `valid-org-legacy-default` (Case B: non-default `org` bundle with `approvals_in_default_ledger = 1` and a receipt carrying `requester_pair_source = "legacy_default"` and `resolver_pair`, exit `0`).
      - `receipt-legacy-default-excess` (negative Case B: `legacy_default` receipt count exceeds `approvals_in_default_ledger`, exit `1`, `receipt_event_mismatch`).
@@ -130,9 +130,9 @@ Both the hub verifier (`crates/ua-store/src/evidence_bundle/verify.rs`) and the 
 
 Named tests written with the implementation PR:
 
-- **Approvals tenant suite (`crates/ua-tools/tests/approvals_tenant.rs`)**:
+- **Approvals tenant suite (`crates/ua-tools/tests/it/approvals_tenant.rs`)**:
   - `non_default_org_approval_events_land_on_row_org_with_labels_and_pairs`: `requested`, `resolved`, `consumed`, and `refused` for `org-b` all write `event_log.org_id = 'org-b'` with clear labels, non-system originator, and verified `(kind, id)` pairs; zero rows land on `DEFAULT_ORG`.
-- **Evidence bundle suite (`crates/ua-store/tests/evidence_bundle.rs`)**:
+- **Evidence bundle suite (`crates/ua-store/tests/it/evidence_bundle.rs`)**:
   - `non_default_org_bundle_verifies_approvals_and_separation_of_duties`: an `org` bundle for `org-b` exports its own approval receipts with `requester_pair`/`resolver_pair`, `org_seq` refs, verifies both `verdict.approvals == Verified` and `verdict.separation_of_duties == Verified` with `approvals_in_default_ledger` absent (0), and asserts `verdict.artifacts` remains `Unverified` until #3107.
   - `migrated_org_bundle_verifies_dense_approval_ordinals_in_evidence_rows`: verifies `evidence/rows.jsonl` carries dense positive org-local `approval_id` ordinals (not raw hub ids) on approval evidence events, rejects a zero/negative ordinal or an ordinal on a non-approval event, and passes `verify_bundle`.
   - `non_default_org_incremental_bundle_binds_ledger_requester_pair_by_org_seq`: an incremental `org-b` bundle starting after `requested` records `requester_pair_source = "ledger"` with `requester_pair_ref.org_seq` in `org-b`'s ledger and verifies cleanly; tampering `org_seq` or `head_hash` refuses.
@@ -141,9 +141,9 @@ Named tests written with the implementation PR:
   - `default_org_bundle_never_sees_migrated_non_default_approvals`: `org-b`'s migrated approval events do not appear in `default`'s `org` bundle (not even as `cross_org_events` stubs), while pre-migration `DEFAULT_ORG` rows for `org-b` still stub as `cross_org_events`.
   - `legacy_default_ledger_approval_rows_preserve_withheld_and_unverified_verdicts`: a fixture with pre-migration `org-b` approvals in `DEFAULT_ORG` keeps `approvals_in_default_ledger > 0`, `verdict.approvals == Unverified`, `verdict.separation_of_duties == NotApplicable`, and refuses pairs on legacy rows.
   - `hub_bundle_verifies_migrated_non_default_org_approval_pairs`: a `hub` bundle carries migrated `org-b` receipts with clear labels and verified pairs and checks Check 7 across both orgs.
-- **Spec conformance vectors (`crates/ua-verify/tests/vectors.rs`, `crates/ua-store/tests/spec_vectors.rs`)**:
-  - `cargo test -p ua-verify --test vectors` and `cargo test -p ua-store --test spec_vectors` pass on all existing vectors plus the 5 new Case B/C vectors (`valid-org-approval`, `valid-org-legacy-default`, `receipt-legacy-default-excess`, `receipt-legacy-default-in-hub`, `receipt-org-missing-pair-source`), proving both verifiers agree with `spec/evidence/SPEC.md` §8.1 and §8.5.
-- **Guard ratchet (`crates/ua-core/tests/org_guard.rs`)**:
+- **Spec conformance vectors (`crates/ua-verify/tests/it/vectors.rs`, `crates/ua-store/tests/it/spec_vectors.rs`)**:
+  - `cargo test -p ua-verify --test it vectors::` and `cargo test -p ua-store --test it spec_vectors::` pass on all existing vectors plus the 5 new Case B/C vectors (`valid-org-approval`, `valid-org-legacy-default`, `receipt-legacy-default-excess`, `receipt-legacy-default-in-hub`, `receipt-org-missing-pair-source`), proving both verifiers agree with `spec/evidence/SPEC.md` §8.1 and §8.5.
+- **Guard ratchet (`crates/ua-core/tests/it/org_guard.rs`)**:
   - `org_guard` passes with `ua-tools/src/approvals.rs` removed from `LEGACY_DEFAULT_EVENT_FILES` and pinned in `EVENT_ORG_ALLOWED`.
 
 ## Out of scope

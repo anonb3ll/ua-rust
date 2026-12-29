@@ -42,10 +42,10 @@ fn open_graph_db() -> Db {
     // C2c: a graph read of a `memory_note` node is decided by the note row it
     // names, so a graph database needs a `memory` table to read nodes at all.
     // This is a SHAPE STUB, not the memory schema: `ua-graph` may not depend on
-    // `ua-memory` (`crates/ua-memory/tests/boundary.rs`: every dependency kind
+    // `ua-memory` (`crates/ua-memory/tests/it/boundary.rs`: every dependency kind
     // counts, because a direct call path skips the registry), so the fixture
     // carries only the columns the predicate reads. The real schema and the
-    // governed path are exercised in `crates/ua-tools/tests/graph_store.rs`,
+    // governed path are exercised in `crates/ua-tools/tests/it/graph_store.rs`,
     // which runs against the hub's full registry; a column renamed there fails
     // there, not here.
     parts.push(ua_store::SchemaPart { name: MEMORY_STUB_PART, sql: MEMORY_STUB_DDL }.into());

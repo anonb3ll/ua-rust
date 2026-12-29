@@ -116,7 +116,7 @@ Appended atomically in the affected `org_id` (`hash_v = 2`, never setting `"acto
 - `steering_reactor` (`Bool`)
 - `actor` (`Actor`)
 
-Registered in `crates/ua-store/src/evidence_bundle/mod.rs` (`has_ownership_arm`) beside `agent.steering.nudge`, and in `crates/ua-core/tests/org_guard.rs`.
+Registered in `crates/ua-store/src/evidence_bundle/mod.rs` (`has_ownership_arm`) beside `agent.steering.nudge`, and in `crates/ua-core/tests/it/org_guard.rs`.
 
 ## 6. Slice plan and red-tier owner gates
 

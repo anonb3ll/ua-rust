@@ -1,7 +1,7 @@
 //! Scoped reads and writes of the cost ledger (`docs/cost-ledger.md` §4,
 //! schema part `cost.v1`, task #3077). Every SQL statement the `ua-cost`
 //! domain and the `cost_*` tools need lives here, so the raw-SQL ratchet
-//! (`tests/sql_guard.rs`) stays at its baseline.
+//! (`tests/it/sql_guard.rs`) stays at its baseline.
 //!
 //! Every query names the caller's organization: a row of another
 //! organization answers exactly like a missing one, and an idempotency key

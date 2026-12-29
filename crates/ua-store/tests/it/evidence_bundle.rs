@@ -659,7 +659,7 @@ fn export_opts(cp_id: &str) -> ExportBundleOptions {
 
 /// Regenerate all checked-in fixtures under
 /// `crates/ua-store/tests/fixtures/evidence_bundles/`. Run manually with
-/// `cargo test -p ua-store --test evidence_bundle regenerate_checked_in_fixtures -- --ignored`.
+/// `cargo test -p ua-store --test it evidence_bundle::regenerate_checked_in_fixtures -- --ignored`.
 #[test]
 #[ignore]
 fn regenerate_checked_in_fixtures() {
@@ -9170,7 +9170,7 @@ fn build_anchor_fixtures(root: &Path, sk: &SigningKey) {
 }
 
 /// Regenerate only the S6 anchor fixtures. Run manually with
-/// `cargo test -p ua-store --test evidence_bundle regenerate_anchor_fixtures -- --ignored`.
+/// `cargo test -p ua-store --test it evidence_bundle::regenerate_anchor_fixtures -- --ignored`.
 #[test]
 #[ignore]
 fn regenerate_anchor_fixtures() {

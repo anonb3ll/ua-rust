@@ -5,7 +5,7 @@
 //! rebuilds the vectors from the reference exporter's checked-in fixtures;
 //! run it by hand after a spec change:
 //!
-//! `cargo test -p ua-verify --test vectors regenerate_vectors -- --ignored`
+//! `cargo test -p ua-verify --test it vectors::regenerate_vectors -- --ignored`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

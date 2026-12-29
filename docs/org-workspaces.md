@@ -78,7 +78,7 @@ These keep today's `org_unsupported` refusal through a separate helper, `sandbox
 
 ## Ledger
 
-`workspace::record` appends workspace events to `DEFAULT_ORG` today. It will append to the caller's organization instead. `crates/ua-core/tests/org_guard.rs` moves `families/workspace/mod.rs` out of `GLOBAL_DEFAULT_EVENT_FILES`, under the ratchet's own rule.
+`workspace::record` appends workspace events to `DEFAULT_ORG` today. It will append to the caller's organization instead. `crates/ua-core/tests/it/org_guard.rs` moves `families/workspace/mod.rs` out of `GLOBAL_DEFAULT_EVENT_FILES`, under the ratchet's own rule.
 
 ## Doctor
 
@@ -89,7 +89,7 @@ A new `org_workspaces` row reports:
 
 ## Tests
 
-Named in `crates/ua-tools/tests/org_workspaces.rs`, driven through `builtin_registry().call(..)`:
+Named in `crates/ua-tools/tests/it/org_workspaces.rs`, driven through `builtin_registry().call(..)`:
 
 - `an_org_with_a_root_writes_and_reads_only_inside_it`: B writes and reads a file in its root, and a `..` path and an absolute path into the default root are refused.
 - `each_org_sees_only_its_own_root`: A and B with identical agent labels write the same relative path and read back their own content.

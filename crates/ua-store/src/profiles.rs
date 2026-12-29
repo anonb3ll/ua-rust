@@ -3,8 +3,8 @@
 //! task `#2743` Slice 2).
 //!
 //! All SQL over `org_profiles` and `org_profile_revisions` lives here
-//! (`tests/sql_guard.rs`). Every query scopes strictly to `org_id = ?1` and
-//! never keys on principal labels (`tests/label_key_guard.rs`).
+//! (`tests/it/sql_guard.rs`). Every query scopes strictly to `org_id = ?1` and
+//! never keys on principal labels (`tests/it/label_key_guard.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

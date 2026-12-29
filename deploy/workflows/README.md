@@ -10,7 +10,7 @@ workflow_dir = "/usr/local/share/ua-rust/workflows"
 
 Definitions are executable. Review every change like code. The format is
 documented in `crates/ua-tools/src/families/workflows/mod.rs`, and
-`crates/ua-tools/tests/workflow_definitions.rs` checks each file here: it must
+`crates/ua-tools/tests/it/workflow_definitions.rs` checks each file here: it must
 load, call only curated step tools, and pass only arguments those tools
 accept.
 

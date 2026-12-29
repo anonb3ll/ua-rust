@@ -94,7 +94,7 @@ fn main() {
     // corpus needs a note per memory-note node, or 40% of the nodes would be
     // filtered out and the floor would measure a graph nobody reads. This is a
     // SHAPE STUB of `memory` (`ua-graph` may not depend on `ua-memory`: every
-    // dependency kind counts, crates/ua-memory/tests/boundary.rs), so it holds
+    // dependency kind counts, crates/ua-memory/tests/it/boundary.rs), so it holds
     // only the columns the predicate reads and its rows are narrower than the
     // real table's. The floors here are therefore optimistic by the cost of the
     // columns it omits; the recorded floor run used the full schema.

@@ -2,7 +2,7 @@
 //! only (`docs/artifact-handoff.md`, task #3103): the builder binds at seal,
 //! the message's recipient cites at review, the merge freezes, and an owner
 //! grants one auditor the detached receipt. The offline half is tested in
-//! `crates/ua-verify/tests/handoff.rs` and end to end in
+//! `crates/ua-verify/tests/it/handoff.rs` and end to end in
 //! `crates/ua-server/tests/factory_scenario.rs`.
 
 use std::path::{Path, PathBuf};

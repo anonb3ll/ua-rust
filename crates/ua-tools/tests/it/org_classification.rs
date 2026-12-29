@@ -787,7 +787,9 @@ fn problems(conn: &Connection, l: &Lists<'_>) -> Vec<String> {
                 .is_some_and(|suffix| FTS_SHADOW_SUFFIXES.contains(&suffix))
         });
         if !shadow {
-            out.push(format!("{name}: unclassified table; add it to a class in tests/org_classification.rs"));
+            out.push(format!(
+                "{name}: unclassified table; add it to a class in tests/it/org_classification.rs"
+            ));
         }
     }
     for name in class_of.keys() {

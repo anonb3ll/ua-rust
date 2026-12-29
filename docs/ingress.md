@@ -7,7 +7,7 @@ and reviewed once.
 
 The crate depends on `ua-core` and third-party crates only. `ua-tools` and
 `ua-server` may depend on it; nothing below them may
-(`crates/ua-ingress/tests/dependencies.rs`).
+(`crates/ua-ingress/tests/it/dependencies.rs`).
 
 ## The address classifier
 
@@ -481,7 +481,7 @@ stays in `slack_socket.rs` (`direct_dial` 1), over the stream
 
 ## The ratchet
 
-`crates/ua-ingress/tests/ingress_guard.rs` scans the non-test source of
+`crates/ua-ingress/tests/it/ingress_guard.rs` scans the non-test source of
 every workspace crate except `ua-ingress` and counts, per crate:
 
 - `client_builder`: `reqwest` client builder sites;
@@ -532,7 +532,7 @@ calls `ua_ingress::addr`, so it no longer counts.
 A source-spelling ratchet (`Client::builder(`) is defeated by a dependency that
 builds its own HTTP or gRPC client on the caller's behalf (for example
 `opentelemetry-otlp` with `reqwest-blocking-client`, `posthog`, `ureq`, or a
-package-renamed `reqwest`). Beside the source scan, `tests/ingress_guard.rs`
+package-renamed `reqwest`). Beside the source scan, `tests/it/ingress_guard.rs`
 enforces two two-way dependency ratchets over every workspace crate except
 `ua-ingress`:
 

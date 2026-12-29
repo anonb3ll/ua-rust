@@ -2,7 +2,7 @@
 //! `fs_change_impact` finds what a change reaches and `fs_contracts` finds
 //! what calls a route of another repository, `fs_search_symbols` finds a
 //! declaration by words, and at what cost
-//! (included by `ua-cli` and `tests/code_bench.rs`; it is not part of the
+//! (included by `ua-cli` and `tests/it/code_bench.rs`; it is not part of the
 //! library). See `docs/evals/code-bench.md`.
 //!
 //! The fixture beside this file is one small shop written in Rust, Python,

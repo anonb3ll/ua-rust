@@ -18,7 +18,7 @@ At `7f735c30a2453e91e64172e7d082cdc40173b584`, run:
 
 ```sh
 cargo test --locked -p ua-server --test factory_scenario software_factory_scenario_scorecard -- --nocapture
-cargo test --locked -p ua-tools --test export_manifest a_coordinator_outside_the_handoff
+cargo test --locked -p ua-tools --test it export_manifest::a_coordinator_outside_the_handoff
 ```
 
 The second command requires this change. A green scorecard test means the

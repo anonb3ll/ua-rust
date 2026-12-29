@@ -262,7 +262,7 @@ payload is `{session_id, message}`.
 
 ## Verifying
 
-`crates/ua-server/tests/platform.rs` calls each route the way
+`crates/ua-server/tests/it/platform.rs` calls each route the way
 `ControlCenterClient` does and checks the keys its schemas require. Against
 a running hub, the SDK's own live suite runs with:
 

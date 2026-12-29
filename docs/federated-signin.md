@@ -419,7 +419,7 @@ transaction to:
 
 ### 2.7 Outbound HTTP exclusively through `ua-ingress`
 
-`crates/ua-ingress/tests/ingress_guard.rs` enforces a workspace-wide ratchet
+`crates/ua-ingress/tests/it/ingress_guard.rs` enforces a workspace-wide ratchet
 (`client_builder`, `direct_dial`, `ALLOWED_EGRESS_DEPS`,
 `ALLOWED_TRANSITIVE_EGRESS` at lines `66-93, 574-690`): no crate outside
 `ua-ingress` may build a `reqwest::Client`, dial sockets directly, or pull in
@@ -464,7 +464,7 @@ and `.well-known/openid-configuration` supplies `token_endpoint` and `jwks_uri`:
   use `Request::secret_header` (`crates/ua-ingress/src/outbound.rs:458-463`).
 - Any JWT/JWK verification dependency added in S2 must be pure crypto/parsing
   with **zero** HTTP client features so `ALLOWED_TRANSITIVE_EGRESS`
-  (`crates/ua-ingress/tests/ingress_guard.rs:611-637`) stays unchanged.
+  (`crates/ua-ingress/tests/it/ingress_guard.rs:611-637`) stays unchanged.
 - In integration tests, loopback mock IdPs use `Policy::loopback_test_hook()`
   (`crates/ua-ingress/src/policy.rs:486-494`) behind a `#[serde(skip)]` test
   hook on `Config` (never reachable from TOML or env).
@@ -572,14 +572,14 @@ Design notes on the DDL and repo ratchets:
   `oauth_bootstrap_tokens.token_hash` store SHA-256 digests only.
 - **No ingress delivery-table collision:** table and column names avoid every
   `DELIVERY_NAME_MARKS` and `DELIVERY_COLUMNS` token in
-  `crates/ua-ingress/tests/ingress_guard.rs:102, 112`.
+  `crates/ua-ingress/tests/it/ingress_guard.rs:102, 112`.
 - **Required ratchet updates in S1:**
   1. Append `organization.v2.people.federated_identities` to
      `crates/ua-tools/tests/fixtures/schema_part_names.txt` (enforced by
-     `crates/ua-tools/tests/schema_part_names.rs:18-42`).
+     `crates/ua-tools/tests/it/schema_part_names.rs:18-42`).
   2. Classify `user_identities`, `oauth_login_states`, and
      `oauth_bootstrap_tokens` under `GLOBAL_IDENTITY` in
-     `crates/ua-tools/tests/org_classification.rs:235-251` (alongside `users`,
+     `crates/ua-tools/tests/it/org_classification.rs:235-251` (alongside `users`,
      `passkeys`, `webauthn_states`, `login_links`, and `ui_sessions`: a person
      is global, and the membership / `ui_sessions.org_id` carries the
      organization).
@@ -587,7 +587,7 @@ Design notes on the DDL and repo ratchets:
      `old_store::people_parts()` in
      `crates/ua-tools/tests/common/old_store.rs:38-52` (matching
      `UI_AUTH_USERS_PART`), so `old_store::is_identity` skips it in legacy
-     upgrade tests and `crates/ua-tools/tests/people_schema.rs:95-119` stays
+     upgrade tests and `crates/ua-tools/tests/it/people_schema.rs:95-119` stays
      aligned.
 
 ### 3.2 Multi-membership resolution and `/login/switch` reuse
@@ -802,7 +802,7 @@ calls) before `#3007` is marked complete:
    blocks RFC 1918 and loopback). If self-hosted operators run Keycloak/Dex on
    a private LAN, should S2 or a follow-up add an opt-in pinned relaxed policy
    (in `policy::RELAXED` + `EXCEPTION_POLICIES` in
-   `crates/ua-ingress/tests/ingress_guard.rs:537-543`, still blocking cloud
+   `crates/ua-ingress/tests/it/ingress_guard.rs:537-543`, still blocking cloud
    metadata and redirects), or keep `GlobalUnicastOnly` until requested?
    **Recommendation:** keep `GlobalUnicastOnly` in S2 and add the pinned
    private-network opt-in only when a self-host deployment requires it.

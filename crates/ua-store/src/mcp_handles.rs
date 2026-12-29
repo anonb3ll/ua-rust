@@ -3,7 +3,7 @@
 //!
 //! Only SHA-256 digests of raw handle IDs (`handle_hash`) and caller ownership
 //! digests (`owner_key`, `principal_digest`) are persisted — never cleartext
-//! handles, bearer tokens, or principal labels (`tests/label_key_guard.rs`).
+//! handles, bearer tokens, or principal labels (`tests/it/label_key_guard.rs`).
 //! The 32-byte hub handle signing key is stored in `mcp_handle_keys` (separate
 //! from `ui_keys`) so verified handles survive hub restarts.
 

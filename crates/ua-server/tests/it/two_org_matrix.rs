@@ -32,7 +32,7 @@
 //! tool.
 //!
 //! Run it with the scorecard printed:
-//! `cargo test -p ua-server --test two_org_matrix -- --nocapture`.
+//! `cargo test -p ua-server --test it two_org_matrix:: -- --nocapture`.
 
 use crate::common;
 
@@ -1275,7 +1275,7 @@ async fn row11() -> Verified {
 /// and both organizations are intact. Exercises a snapshot of the current
 /// two-org schema (pre-migration schema upgrade rehearsal is covered by
 /// `crates/ua-tools/tests/common/old_store.rs` and `identity_migration`; CLI
-/// `ua backup`/`ua restore` is tested end-to-end in `crates/ua-cli/tests/ops_cli.rs`).
+/// `ua backup`/`ua restore` is tested end-to-end in `crates/ua-cli/tests/it/ops_cli.rs`).
 async fn row12() -> Verified {
     use ua_store::backup::{RestoreOptions, backup_database, restore_database};
 

@@ -31,7 +31,7 @@ OKF v0.3 §12 explicitly leaves the runtime and wire contracts open. `ua` settle
 |---|---|---|
 | **Concept & stage-1/stage-2 surface** | Specified (§10, `usecases/ossie`) | Consumed on import as `draft` concepts; built-in and published metrics carry `semantic_model`, `semantic_model_version`, `dimensions` allow-list, `default_time_dimension`, `stale_after`. |
 | **Receipt / verdict wire format** | Deferred (§12) | Hash-chained `event_log` rows (`hash_v = 2`) on `agent.computation.executed`, `agent.computation.verified`, `agent.computation.failed`, and `agent.computation.definition_published`, egress allow-listed in `crates/ua-store/src/evidence_bundle/export_schema.rs`. |
-| **Attester ABI** | Deferred (§12) | In-process Rust `ComputationAttester` trait registered per `runtime` in `ua-tools` (`SqliteAttester` first), delegating all SQL execution and storage reads to `ua-store` primitives (`crates/ua-store/tests/sql_guard.rs`); zero LLM, zero shell-out, zero network calls. |
+| **Attester ABI** | Deferred (§12) | In-process Rust `ComputationAttester` trait registered per `runtime` in `ua-tools` (`SqliteAttester` first), delegating all SQL execution and storage reads to `ua-store` primitives (`crates/ua-store/tests/it/sql_guard.rs`); zero LLM, zero shell-out, zero network calls. |
 | **Sandboxing** | Deferred (§12) | Closed-catalog AST compilation from `#3123` (no arbitrary SQL, no user-supplied expressions), SQLite read-only connection pool / `writer_deadline` progress handler, and mandatory in-SQL tenant + reader scope fences. |
 | **Caching / replay** | Deferred (§12) | Immutable `ua-store` receipt table (`computation_receipts`) keyed by `computation_id` (ULID) + monotonic watermark replay for append-only datasets; never caches across `semantic_model_version`, `scope_mode`, bound principal, or `org_id` boundaries. |
 | **Trust separation** | Specified (§5.3, §10) | Front-matter `verified` stays `trust_source: "frontmatter"` (`crates/ua-memory/src/okf.rs`); definition publication requires verified-human authority (`#3118` / `require_org_operator`), while execution attestation comes solely from the deterministic attester verdict. |
@@ -62,12 +62,12 @@ Because `crates/ua-store/src/evidence_bundle/export_schema.rs` (`CHANNEL_RULES`)
 | `org_id` | safe label | `Label` | Organization partition owning the queried rows and the receipt event. |
 | `actor` | stamped by ledger | `Actor` | Automatically stamped by `ledger::append` from `scope_actor` when `LedgerActor::of(caller)` is `Some(_)`; never set by the caller or tool code. |
 
-**Where `params_canonical` and storage live (`sql_guard.rs` compliance):** Caller filter values inside `params_canonical` (for example, a tool name, caller label, or dimension value) can hold arbitrary strings that must not risk triggering `CLASS_FREE_TEXT_PAYLOAD` or secret-scanner stubbing on `event_log`, and must stay scoped to authorized readers. Furthermore, `crates/ua-store/tests/sql_guard.rs` ([store.md](store.md)) forbids adding new raw SQL or SQL-taking helpers outside `ua-store`. Therefore:
+**Where `params_canonical` and storage live (`sql_guard.rs` compliance):** Caller filter values inside `params_canonical` (for example, a tool name, caller label, or dimension value) can hold arbitrary strings that must not risk triggering `CLASS_FREE_TEXT_PAYLOAD` or secret-scanner stubbing on `event_log`, and must stay scoped to authorized readers. Furthermore, `crates/ua-store/tests/it/sql_guard.rs` ([store.md](store.md)) forbids adding new raw SQL or SQL-taking helpers outside `ua-store`. Therefore:
 
 - All schema definitions (`computation.v1` + `organization.v1.computation` `tenant_part`), receipt CRUD, watermark reads, and scoped compiled-query execution primitives live strictly inside **`ua-store`** (e.g. `crates/ua-store/src/computation.rs`), never as raw SQL in `ua-tools`.
 - The full `params_canonical` canonical JSON (typed `dimensions`, `filters`, `time_grain`, `since`, `as_of`, `limit`, and resolved scope binding metadata including exact restricted caller label or `(principal_kind, principal_id)`), the per-receipt 128-bit OS-CSPRNG `result_salt`, and the structured result payload are persisted in an org-scoped `ua-store` table `computation_receipts(org_id, computation_id, source_query_id, receipt_seq, receipt_ulid, receipt_entry_hash, semantic_model, semantic_model_version, computation_sha256, metric, runtime, params_canonical_json, params_digest, compiled_sql, compiled_sql_sha256, result_salt, result_json, result_commitment, as_of, watermark_table, watermark_max_id, scope_mode, created_at)`.
 - The ledger event (`agent.computation.executed`) commits to `params_canonical_json` via `params_digest`, to `compiled_sql` via `compiled_sql_sha256`, and to `(result_salt, result_json)` via `result_commitment`. Any edit to `computation_receipts` (including `result_salt` or `result_json`) breaks digest matching against the hash-chained `event_log` row and fails attestation with `tampered_receipt`.
-- The `every_hub_channel_is_classified_for_egress` guard in `crates/ua-store/tests/evidence_bundle.rs` verifies that all `agent.computation.*` channels are listed in `CHANNEL_RULES`, and `export_schema.rs` unit tests verify every exported channel has a matching `has_ownership_arm()` entry in `crates/ua-store/src/evidence_bundle/mod.rs`.
+- The `every_hub_channel_is_classified_for_egress` guard in `crates/ua-store/tests/it/evidence_bundle.rs` verifies that all `agent.computation.*` channels are listed in `CHANNEL_RULES`, and `export_schema.rs` unit tests verify every exported channel has a matching `has_ownership_arm()` entry in `crates/ua-store/src/evidence_bundle/mod.rs`.
 
 ### SQLite Read-vs-Write Transaction Semantics
 
@@ -89,7 +89,7 @@ Because `crates/ua-store/src/evidence_bundle/export_schema.rs` (`CHANNEL_RULES`)
 
 ## 4. Deterministic Hub-Side Attester ABI (Zero LLM)
 
-The attester is pure deterministic Rust orchestration in `ua-tools` calling `#3123`'s compiler and `ua-store`'s scoped storage/query primitives (no raw SQL in `ua-tools`, keeping `crates/ua-store/tests/sql_guard.rs` green). It **never calls any LLM, external HTTP endpoint, shell command, or non-deterministic clock**.
+The attester is pure deterministic Rust orchestration in `ua-tools` calling `#3123`'s compiler and `ua-store`'s scoped storage/query primitives (no raw SQL in `ua-tools`, keeping `crates/ua-store/tests/it/sql_guard.rs` green). It **never calls any LLM, external HTTP endpoint, shell command, or non-deterministic clock**.
 
 ### Trait & Runtime Registry
 
@@ -177,7 +177,7 @@ Closed `MISMATCH_CODES` enum (never free text):
 - `scope_violation` — tenant fence, `scope_mode`, bound principal identity, or requester visibility invariant violated.
 - `tampered_receipt` — stored receipt row disagrees with the hash-chained `agent.computation.executed` ledger event, its digests, or the resolved published definition's `computation_sha256`.
 
-**`event_log_reader_guard.rs` and `sql_guard.rs` compliance:** All `event_log` lookups for `agent.computation.*` go through `EventReader::query` (enforcing `VISIBLE_EVENT`) or an explicitly audited `ua-store` helper registered in `ALLOWED_READERS` (`crates/ua-core/tests/event_log_reader_guard.rs`) with `ReaderKind::Scoped` (`org_id = ?` + `VISIBLE_EVENT`), and all new SQL lives in `ua-store` so `crates/ua-store/tests/sql_guard.rs` stays strictly compliant.
+**`event_log_reader_guard.rs` and `sql_guard.rs` compliance:** All `event_log` lookups for `agent.computation.*` go through `EventReader::query` (enforcing `VISIBLE_EVENT`) or an explicitly audited `ua-store` helper registered in `ALLOWED_READERS` (`crates/ua-core/tests/it/event_log_reader_guard.rs`) with `ReaderKind::Scoped` (`org_id = ?` + `VISIBLE_EVENT`), and all new SQL lives in `ua-store` so `crates/ua-store/tests/it/sql_guard.rs` stays strictly compliant.
 
 ## 5. Offline Evidence Bundle Packaging and Verification
 

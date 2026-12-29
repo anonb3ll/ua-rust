@@ -527,7 +527,7 @@ v1 (D-3):
   `ua_ingress::policy::LEDGER_ANCHOR` (`crates/ua-ingress/src/policy.rs`),
   confined to the single authorized consumer module
   `crates/ua-tools/src/families/ledger_anchor.rs` (enforced by
-  `crates/ua-ingress/tests/ingress_guard.rs`).
+  `crates/ua-ingress/tests/it/ingress_guard.rs`).
 - This inherits every `ua-ingress` invariant automatically:
   - `no_proxy` (environment proxy variables ignored).
   - `max_redirects = 0` (credentials never follow redirects).

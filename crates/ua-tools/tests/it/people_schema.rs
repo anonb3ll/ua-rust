@@ -3,7 +3,7 @@
 //! of a Control Center session (`organization.v1.tools.ui_sessions`), the
 //! `user_id` of the Control Center credentials (`organization.v2.tools.ui_auth`)
 //! and the I5 pair checks a person can be named by (`identity.v1.people`).
-//! The people tables' own keys are tested in `ua-org` (`tests/people.rs`).
+//! The people tables' own keys are tested in `ua-org` (`tests/it/people.rs`).
 //!
 //! - The five parts follow every earlier part, in order, and keep their
 //!   checksums.

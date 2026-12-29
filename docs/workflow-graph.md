@@ -789,7 +789,7 @@ zero further migrations.
   a repeated step supplying an explicit `idempotency_arg` without
   `{{ loop.index }}` is refused at load time.
 - G4 crash & lease-expiry safety (Slice 1, new invariants in
-  `crates/ua-tools/tests/dispatch_leases.rs` & `workflows.rs`):
+  `crates/ua-tools/tests/it/dispatch_leases.rs` & `workflows.rs`):
   - **L40:** A non-idempotent state-changing step interrupted by crash/lease
     expiry **or** settled `indeterminate` (tool error or >1 MiB output) blocks
     resume with `step_outcome_unknown` and never auto-replays.

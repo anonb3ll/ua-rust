@@ -5733,7 +5733,7 @@ fn check_counts_baseline(
     }
     if !below.is_empty() {
         msg.push_str(
-            "\nBelow baseline — lower the entry in crates/ua-store/tests/sql_guard.rs in the same PR (remove it if 0):\n",
+            "\nBelow baseline — lower the entry in crates/ua-store/tests/it/sql_guard.rs in the same PR (remove it if 0):\n",
         );
         msg.push_str(&below.join("\n"));
         msg.push('\n');
@@ -5893,7 +5893,7 @@ fn procedures_match_baseline_and_no_local_constructors() {
 }
 
 /// Helper to regenerate baselines when lowering counts or auditing the workspace:
-/// `cargo test -p ua-store --test sql_guard print_generated_baselines -- --ignored --nocapture`
+/// `cargo test -p ua-store --test it sql_guard::print_generated_baselines -- --ignored --nocapture`
 /// (with `SQL_GUARD_SITES=1` it also lists every counted site with its line).
 #[test]
 #[ignore]

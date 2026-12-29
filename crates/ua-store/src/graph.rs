@@ -288,7 +288,7 @@ pub const MEMORY_SCOPE_S: &str = "s.org_id = ? AND (s.visibility = 'org' \
 /// (`ELSE 1`).
 ///
 /// The tag is `ua_memory::note::DELETED_TAG`, held as a literal because
-/// `ua-store` cannot depend on `ua-memory`; `crates/ua-graph/tests/graph_store.rs`
+/// `ua-store` cannot depend on `ua-memory`; `crates/ua-graph/tests/it/graph_store.rs`
 /// pins the behaviour, so a rename there fails a test rather than silently
 /// exposing deleted notes.
 pub const MEMORY_NOT_DELETED_M: &str = "(CASE \
@@ -684,7 +684,7 @@ impl<'a> SqliteGraph<'a> {
 /// (`graph_node_ensure`, `assert_edge`). Update and close operations are
 /// refused.
 ///
-/// **Guarded:** `crates/ua-graph/tests/update_guard.rs` enforces that only
+/// **Guarded:** `crates/ua-graph/tests/it/update_guard.rs` enforces that only
 /// explicitly allowlisted migration/import modules may reference
 /// `MigrationGraph`; runtime tool handlers and `ua-server` must always write
 /// through `&mut WriteTx<'_>` so ledger events are recorded.

@@ -5,7 +5,7 @@ renderer must produce byte-identical output for the same bundle. This script
 renders a fixed set of representative bundles with the Python hub's own
 ``harness_config`` module and writes one JSON file per case to
 ``crates/ua-tools/tests/fixtures/harness_config/``. The Rust test
-``crates/ua-tools/tests/harness_config.rs`` normalizes the same raw payloads,
+``crates/ua-tools/tests/it/harness_config.rs`` normalizes the same raw payloads,
 renders them and asserts byte equality with these files.
 
 Regenerate (from the repository root), with the Python hub's virtualenv and
