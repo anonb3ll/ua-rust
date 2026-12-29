@@ -798,11 +798,11 @@ mod tests {
         h.update([0u8]);
         let oauth_v1_key = hex::encode(h.finalize());
         assert_ne!(oauth_v1_key, oauth_v2_owner.owner_key);
-        let oauth_raw_id = [0x22u8; HANDLE_ID_BYTES];
-        let oauth_hash = hex::encode(Sha256::digest(oauth_raw_id));
+        let legacy_handle_id = [0x22u8; HANDLE_ID_BYTES];
+        let oauth_hash = hex::encode(Sha256::digest(legacy_handle_id));
         let oauth_mac =
-            compute_mac(&key, &oauth_raw_id, &oauth_v1_key, oauth_v2_owner.principal_digest.as_deref());
-        let oauth_wire = format_wire(&oauth_raw_id, &oauth_mac);
+            compute_mac(&key, &legacy_handle_id, &oauth_v1_key, oauth_v2_owner.principal_digest.as_deref());
+        let oauth_wire = format_wire(&legacy_handle_id, &oauth_mac);
 
         hub.db()
             .write(|tx| {
