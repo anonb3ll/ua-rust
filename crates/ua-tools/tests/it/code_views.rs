@@ -908,6 +908,16 @@ async fn a_file_that_parses_in_part_is_indexed_and_never_looks_complete() {
     let shared = t.index(FIX).await;
     assert_eq!((&shared["files_partial"], &shared["files_shared"]), (&json!(1), &json!(3)), "{shared}");
 
+    // Building the rows again gives the same rows and flag.
+    let rows = |t: &Env| {
+        let sql = "SELECT group_concat(line, char(10)) FROM (SELECT b.repo_path || b.partial || s.qualified_name \
+                   || s.line_no AS line FROM code_blobs b JOIN code_blob_symbols s ON s.blob_id = b.id ORDER BY line)";
+        t.hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get::<_, String>(0))?)).unwrap()
+    };
+    let first = rows(&t);
+    t.ok("fs_index_symbols", json!({ "path": ".", "force": true })).await;
+    assert_eq!(rows(&t), first);
+
     let diff = "--- a/web/use.ts\n+++ b/web/use.ts\n@@ -3 +3 @@\n-  f8();\n+  f7();\n";
     for (tool, args) in [
         ("fs_index_status", json!({})),
