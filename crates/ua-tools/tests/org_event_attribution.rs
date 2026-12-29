@@ -230,7 +230,7 @@ async fn a_foreign_org_filter_is_refused_before_any_approval_is_parked() {
                 let ctx = format!("{} -> {tool} {org}", who.org_id);
                 let err = reg.call(&hub, &who, tool, args.clone()).await.unwrap_err();
                 assert_org_forbidden(&err, &ctx);
-                let err = reg.approval_request(&hub, &who, tool, args).await.err().expect("refused");
+                let err = reg.approval_request(&hub, &who, tool, args).await.expect_err("refused");
                 assert_org_forbidden(&err, &ctx);
             }
         }
