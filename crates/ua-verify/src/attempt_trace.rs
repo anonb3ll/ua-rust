@@ -588,49 +588,6 @@ fn eval_merge(
             }
         }
         None => {
-            // Cross-org splice check: if the cited `run_id` appears in another
-            // organization's dispatch transitions or pre-merge deliverable
-            // revisions, refuse immediately with `attempt_org_mismatch` (never
-            // softened).
-            let wrong_org =
-                orgs_by_run_id.get(t.run_id.as_str()).is_some_and(|orgs| orgs.iter().any(|o| *o != m.org_id))
-                    || revised_by_key.values().flatten().any(|r| {
-                        r.idx < m.idx
-                            && r.org_id != m.org_id
-                            && r.tuple.as_ref().is_some_and(|rt| rt.run_id == t.run_id)
-                    });
-            if wrong_org {
-                return AttemptTraceReport::new(
-                    TraceResult::Mismatch,
-                    "attempt_org_mismatch",
-                    Some(t.run_id.clone()),
-                    Some(t.attempt),
-                    Some(t.fence),
-                    Some(t.binding_origin.clone()),
-                );
-            }
-            // If another pre-merge revision exists for the same task/org
-            // carrying the cited `(run_id, attempt, fence)` with a DIFFERENT
-            // `head` identity, that is an explicit `artifact_mismatch` (T4).
-            let wrong_head = revised_by_key.values().flatten().any(|r| {
-                r.idx < m.idx
-                    && r.org_id == m.org_id
-                    && r.task_id == m.task_id
-                    && r.identity != m.head
-                    && r.tuple.as_ref().is_some_and(|rt| {
-                        rt.run_id == t.run_id && rt.attempt == t.attempt && rt.fence == t.fence
-                    })
-            });
-            if wrong_head {
-                return AttemptTraceReport::new(
-                    TraceResult::Mismatch,
-                    "artifact_mismatch",
-                    Some(t.run_id.clone()),
-                    Some(t.attempt),
-                    Some(t.fence),
-                    Some(t.binding_origin.clone()),
-                );
-            }
             if t.binding_origin == "carried_from_revision" {
                 let cap = cannot_prove_or_mismatch(
                     starts_at_genesis,
@@ -638,9 +595,6 @@ fn eval_merge(
                     "missing_revision_event",
                     t,
                 );
-                if cap.result == TraceResult::Mismatch {
-                    return cap;
-                }
                 soft_cap = Some(cap);
             } else {
                 // Direct `live_run`, `run_credential`, or `operator_cited`
@@ -652,6 +606,54 @@ fn eval_merge(
             None
         }
     };
+
+    // Whenever no bound pre-merge revision exists for this head (whether absent
+    // or present without a tuple), still refuse cross-org splices and
+    // cross-head contradictions where another head of the same task/org already
+    // carries a pre-merge revision bound to the cited `(run_id, attempt, fence)`.
+    if bound_rev_idx.is_none() {
+        let wrong_org =
+            orgs_by_run_id.get(t.run_id.as_str()).is_some_and(|orgs| orgs.iter().any(|o| *o != m.org_id))
+                || revised_by_key.values().flatten().any(|r| {
+                    r.idx < m.idx
+                        && r.org_id != m.org_id
+                        && r.tuple.as_ref().is_some_and(|rt| rt.run_id == t.run_id)
+                });
+        if wrong_org {
+            return AttemptTraceReport::new(
+                TraceResult::Mismatch,
+                "attempt_org_mismatch",
+                Some(t.run_id.clone()),
+                Some(t.attempt),
+                Some(t.fence),
+                Some(t.binding_origin.clone()),
+            );
+        }
+        let wrong_head = revised_by_key.values().flatten().any(|r| {
+            r.idx < m.idx
+                && r.org_id == m.org_id
+                && r.task_id == m.task_id
+                && r.identity != m.head
+                && r.tuple
+                    .as_ref()
+                    .is_some_and(|rt| rt.run_id == t.run_id && rt.attempt == t.attempt && rt.fence == t.fence)
+        });
+        if wrong_head {
+            return AttemptTraceReport::new(
+                TraceResult::Mismatch,
+                "artifact_mismatch",
+                Some(t.run_id.clone()),
+                Some(t.attempt),
+                Some(t.fence),
+                Some(t.binding_origin.clone()),
+            );
+        }
+    }
+    if let Some(ref cap) = soft_cap
+        && cap.result == TraceResult::Mismatch
+    {
+        return cap.clone();
+    }
 
     // 2. Corroborate `agent.dispatch.transition` in the SAME org.
     //    When a bound pre-merge revision exists, anchor ordering at that
