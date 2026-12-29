@@ -333,7 +333,6 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
             crate::families::agents::require_org(tx, &org)?;
             crate::families::agents::require_label_free(tx, &reserved, &org, &label2)?;
             if let Some(p) = target_for_tx.as_ref() {
-                crate::families::agents::require_unblocked(tx, &org, &label2)?;
                 if !p.assignable() {
                     return Err(UaError::denied(
                         "profile_reserved",
@@ -363,17 +362,12 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
                     ));
                 }
             }
-            // Another organization's binding of this label and key is never
-            // changed, and never joined by a second one while agent labels are
-            // one hub-wide namespace (until slice I9): the statement's own
-            // `NOT EXISTS` writes nothing then, and the label is taken.
-            let n = match target_for_tx.as_ref() {
+            // The key is `(org_id, identity, session_key)`: another
+            // organization's binding of the same label and key is its own row.
+            match target_for_tx.as_ref() {
                 Some(p) => tx.execute(
                     "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
-                     SELECT v.org_id, v.identity, v.session_key, ?3, ?4 \
-                     FROM (SELECT ?5 AS org_id, ?1 AS identity, ?2 AS session_key) v \
-                     WHERE NOT EXISTS (SELECT 1 FROM session_profiles o WHERE o.identity = v.identity \
-                         AND o.session_key = v.session_key AND o.org_id IS NOT v.org_id) \
+                     VALUES (?5, ?1, ?2, ?3, ?4) \
                      ON CONFLICT(org_id, identity, session_key) DO UPDATE SET profile = excluded.profile, \
                      updated_at = excluded.updated_at",
                     params![label2, key, p.as_str(), now, org],
@@ -383,9 +377,6 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
                     None => tx.execute(DELETE_BY_IDENTITY, params![label2, key, org])?,
                 },
             };
-            if target_for_tx.is_some() && n == 0 {
-                return Err(crate::families::agents::label_taken(&label2));
-            }
             crate::families::agents::emit(
                 tx,
                 &org,

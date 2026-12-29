@@ -186,10 +186,9 @@ pub struct GrantInfo<'a> {
 ///
 /// The grant carries its organization (`oauth_grants.org_id`, slice I5a of
 /// `docs/identity-migration.md`). OAuth identities are hub configuration and
-/// act only in the default organization (a subject another organization
-/// holds is refused on use, `held_outside_default`), so every grant is the
-/// default's. The `identity.v1.tools.credentials` triggers fill
-/// `subject_id` from the subject in that organization in this statement.
+/// act only in the default organization, so every grant is the default's. The
+/// `identity.v1.tools.credentials` triggers fill `subject_id` from the subject
+/// in that organization in this statement.
 pub fn insert_grant(
     tx: &WriteTx<'_>,
     g: &GrantInfo<'_>,

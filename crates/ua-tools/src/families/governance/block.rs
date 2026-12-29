@@ -60,7 +60,7 @@ pub(crate) fn claim_block(
     renewal: bool,
 ) -> UaResult<Option<Blocked>> {
     if let Some((agent, agent_id)) = agent
-        && let Some(stopped) = lifecycle::stopped(tx, agent, agent_id)?
+        && let Some(stopped) = lifecycle::stopped(tx, org, agent, agent_id)?
     {
         return Ok(Some(Blocked { code: stopped.code(), message: stopped.refusal(agent) }));
     }

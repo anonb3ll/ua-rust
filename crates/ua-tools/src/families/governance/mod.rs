@@ -48,6 +48,7 @@ pub(crate) use lifecycle::{
     agent_forget, agent_pause, agent_rename, agent_resume, agent_retire, agent_state, agent_states,
     agent_terminate, agent_unretire, state_in, stopped,
 };
+pub(crate) use lifecycle::{recovery_refusal, recovery_target};
 pub use proposals::{PROPOSALS_ORG_SCOPE, PROPOSALS_TENANT_PART};
 pub(crate) use proposals::{
     check_contract, task_contract, work_proposal_decide, work_proposal_file, work_proposal_get,

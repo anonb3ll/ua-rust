@@ -9,7 +9,7 @@
 //!   reference (a session's agent and task, a token's agent, a credential's
 //!   node and item, a note's and a wake row's session) in one organization.
 //! - An agent belongs to the organization of the credential it
-//!   authenticates with; agent labels stay one hub-wide namespace.
+//!   authenticates with; agent labels are local to it (slice I9).
 //!
 //! - `identity.v1.tools.credentials` (slice I5a of
 //!   `docs/identity-migration.md`) puts the principal's id beside every label
@@ -606,7 +606,7 @@ async fn every_read_is_isolated_per_organization() {
 #[tokio::test]
 async fn a_managed_token_resolves_to_its_agents_organization() {
     use ua_tools::families::agents::Reserved;
-    use ua_tools::families::tokens::{digest, held_outside_default, resolve_managed_token};
+    use ua_tools::families::tokens::{digest, resolve_managed_token};
     let h = H::new();
     let b = agent(B_AGENT, ORG_B);
     h.ok(&b, "agent_heartbeat", json!({})).await;
@@ -625,10 +625,9 @@ async fn a_managed_token_resolves_to_its_agents_organization() {
         digest(odd_value)
     ))
     .unwrap();
-    // The agents row of `odd-agent` appears in the default organization
-    // afterwards (only SQL can do this: every writer refuses the label).
-    h.sql("INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', 'odd-agent', 't0', 't0');")
-        .unwrap();
+    // An agent of the default organization registers under `odd-agent`
+    // afterwards: another principal of the same name.
+    h.ok(&agent("odd-agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
     let resolve = |v: &str| {
         let v = v.to_string();
         let reserved = Reserved::of(h.hub.cfg());
@@ -642,20 +641,15 @@ async fn a_managed_token_resolves_to_its_agents_organization() {
         Some((A_AGENT.to_string(), DEFAULT_ORG.to_string(), None)),
         "a token whose agent has no row yet resolves by its label and carries no id"
     );
-    assert_eq!(got(odd_value), None, "a token whose organization is not its agent's is refused");
+    assert_eq!(
+        got(odd_value),
+        Some(("odd-agent".to_string(), ORG_B.to_string(), None)),
+        "a token acts in its own organization, whoever holds its label in another, and never takes that id"
+    );
     assert_eq!(got("never-issued-token-value-0123456789"), None);
-    // A credential that always resolves to the default organization (a
-    // static token, an OAuth grant) is refused for B's agent.
-    let held = |l: &str| {
-        let l = l.to_string();
-        let reserved = Reserved::of(h.hub.cfg());
-        h.hub.db().read(move |c| held_outside_default(c, &reserved, &l)).unwrap()
-    };
-    assert!(held(B_AGENT) && held(&B_AGENT.to_uppercase()));
-    assert!(!held(A_AGENT) && !held("never-registered"));
     // SQL can write a token for another organization's label (the label is a
     // name of the token's own organization since slice I8a), but not one bound
-    // to that agent's id: it carries no id, and authenticates as nobody.
+    // to that agent's id: it carries no id, and never acts as B's agent.
     let stray = "stray-token-value-0123456789abcdef";
     let hash = hex::encode(Sha256::digest(stray.as_bytes()));
     let insert = |id: &str| {
@@ -673,7 +667,7 @@ async fn a_managed_token_resolves_to_its_agents_organization() {
         )),
         1
     );
-    assert_eq!(got(stray), None);
+    assert_eq!(got(stray), Some((B_AGENT.to_string(), DEFAULT_ORG.to_string(), None)));
 }
 
 /// Slice I7a, rename by SQL: a managed token bound to its agent's id keeps
@@ -810,8 +804,11 @@ async fn retire_unretire_and_forget_act_on_the_agent_id_through_a_rename() {
         h.count("SELECT COUNT(*) FROM oauth_grants WHERE family_id = 'grant-y' AND revoked_at IS NULL"),
         1
     );
-    assert!(h.hub.db().read(move |c| is_retired(c, renamed)).unwrap());
-    assert!(!h.hub.db().read(move |c| is_retired(c, old)).unwrap(), "the old label is the new agent's");
+    assert!(h.hub.db().read(move |c| is_retired(c, DEFAULT_ORG, renamed)).unwrap());
+    assert!(
+        !h.hub.db().read(move |c| is_retired(c, DEFAULT_ORG, old)).unwrap(),
+        "the old label is the new agent's"
+    );
     assert_eq!(state_of(&h, old).await["state"], "active");
 
     // Un-retire and retire again by the new label.
@@ -923,44 +920,56 @@ async fn a_stop_written_before_registration_is_bound_by_the_next_lifecycle_write
 // --- the label namespace and hub recovery --------------------------------------------------------
 
 #[tokio::test]
-async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
+async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     let h = H::new();
     let (a, b) = (agent(A_AGENT, DEFAULT_ORG), agent(B_AGENT, ORG_B));
     h.ok(&a, "agent_heartbeat", json!({})).await;
     h.ok(&b, "agent_heartbeat", json!({})).await;
-    let before = h.snapshot();
-    // B may not take a label the default organization holds, in any case,
-    // and the default organization may not take B's. The refusal names
-    // neither organization.
+    // Each organization takes a label the other holds, in any letter case:
+    // another principal, with its own id, token and profile binding.
     for (who, label) in [
-        (agent(A_AGENT, ORG_B), A_AGENT),
-        (agent(&A_AGENT.to_uppercase(), ORG_B), A_AGENT),
-        (agent(B_AGENT, DEFAULT_ORG), B_AGENT),
+        (agent(&A_AGENT.to_uppercase(), ORG_B), A_AGENT.to_uppercase()),
+        (agent(B_AGENT, DEFAULT_ORG), B_AGENT.to_string()),
     ] {
         for (tool, args) in [
             ("agent_heartbeat", json!({})),
             ("session_start", json!({ "kind": "interactive" })),
             ("profile_activate", json!({ "profile": "research" })),
         ] {
-            let e = h.call(&who, tool, args).await.unwrap_err();
-            assert_eq!(reason(&e), "agent_label_taken", "{}/{}: {tool}: {e:?}", who.org_id, who.label);
-            assert!(!e.to_string().contains(ORG_B) && !e.to_string().contains(DEFAULT_ORG), "{e:?}");
+            h.ok(&who, tool, args).await;
         }
         let issuer = if who.org_id == ORG_B {
             unreachable_b_human("operator")
         } else {
             human("operator", DEFAULT_ORG)
         };
-        let e = h
-            .call(&issuer, "agent_token_issue", json!({ "agent_label": label, "value": "v".repeat(40) }))
-            .await
-            .unwrap_err();
-        assert_eq!(reason(&e), "agent_label_taken", "{e:?}");
+        let value = format!("{}-token-value-not-real-0123456789abcdef", who.org_id);
+        h.ok(&issuer, "agent_token_issue", json!({ "agent_label": label, "value": value })).await;
+        for (table, col) in [
+            ("agents", "label"),
+            ("agent_sessions", "agent"),
+            ("session_profiles", "identity"),
+            ("agent_tokens", "agent_label"),
+        ] {
+            let n = h.count(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE org_id = '{}' AND {col} = '{label}'",
+                who.org_id
+            ));
+            assert_eq!(n, 1, "{table}");
+        }
     }
-    assert_eq!(h.snapshot(), before, "nothing written");
+    for label in [A_AGENT, B_AGENT] {
+        assert_eq!(
+            h.count(&format!(
+                "SELECT COUNT(DISTINCT agent_id) FROM agents WHERE label = '{label}' COLLATE NOCASE"
+            )),
+            2,
+            "{label} is two principals"
+        );
+    }
 
-    // B squats a label; a default lifecycle change without hub recovery
-    // refuses it as taken.
+    // A label only B holds is nobody's here: a default lifecycle change
+    // without hub recovery neither reaches B's agent nor says it exists.
     let squat = agent(B_SQUAT, ORG_B);
     h.session(&squat, json!({ "kind": "interactive" })).await;
     h.sql(&format!(
@@ -968,30 +977,47 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
     ))
     .unwrap();
     let fleet = agent("fleet-bot", DEFAULT_ORG);
+    let b_id = h.agent_id(B_SQUAT);
     let e =
-        h.manage(&fleet, "agent_retire", json!({ "agent": B_SQUAT, "reason": B_REASON })).await.unwrap_err();
-    assert_eq!(reason(&e), "agent_label_taken", "{e:?}");
+        h.manage(&fleet, "agent_forget", json!({ "agent": B_SQUAT, "reason": B_REASON })).await.unwrap_err();
+    assert_eq!(reason(&e), "agent_not_retired", "{e:?}");
+    let recover =
+        |reason: &str| json!({ "org_id": ORG_B, "agent_id": b_id, "reason": reason, "any_org": true });
     // Only the default organization's lifecycle operators recover a label.
     for who in [agent(A_AGENT, DEFAULT_ORG), unreachable_b_human("operator"), agent("fleet-bot", ORG_B)] {
-        let e = h
-            .manage(&who, "agent_retire", json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }))
-            .await
-            .unwrap_err();
+        let e = h.manage(&who, "agent_retire", recover(B_REASON)).await.unwrap_err();
         assert_eq!(reason(&e), "not_lifecycle_operator", "{}/{}: {e:?}", who.org_id, who.label);
     }
-    let e = h
-        .manage(&fleet, "agent_forget", json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }))
-        .await;
+    let e = h.manage(&fleet, "agent_forget", recover(B_REASON)).await;
     assert_eq!(reason(&e.unwrap_err()), "agent_not_retired");
+    // By `(org_id, id)` only: a label does not say whose agent is meant, and
+    // an id of another organization than the named one is a missing agent.
+    let before = h.snapshot();
+    for args in [
+        json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }),
+        json!({ "agent": B_SQUAT, "org_id": ORG_B, "agent_id": b_id, "reason": B_REASON, "any_org": true }),
+    ] {
+        let e = h.manage(&fleet, "agent_retire", args).await.unwrap_err();
+        assert_eq!(reason(&e), "ambiguous_target", "{e:?}");
+    }
+    for (args, code) in [
+        (json!({ "agent_id": b_id, "reason": "x", "any_org": true }), "invalid_argument"),
+        (json!({ "org_id": ORG_B, "reason": "x", "any_org": true }), "invalid_argument"),
+        (json!({ "org_id": ORG_B, "agent_id": b_id, "reason": "x" }), "invalid_argument"),
+        (json!({ "reason": "x" }), "invalid_argument"),
+        (json!({ "org_id": DEFAULT_ORG, "agent_id": b_id, "reason": "x", "any_org": true }), "not_found"),
+        (json!({ "org_id": ORG_B, "agent_id": "no-such-id", "reason": "x", "any_org": true }), "not_found"),
+    ] {
+        let e = h.manage(&fleet, "agent_retire", args.clone()).await.unwrap_err();
+        assert_eq!(e.code(), code, "{args}: {e:?}");
+    }
+    assert_eq!(h.snapshot(), before, "nothing written");
 
     // Hub recovery: retire, then forget, in B's organization, answered
     // without B's fields.
-    let out = h
-        .manage(&fleet, "agent_retire", json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }))
-        .await
-        .unwrap();
+    let out = h.manage(&fleet, "agent_retire", recover(B_REASON)).await.unwrap();
     let keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["agent", "changed", "hub_recovery", "org_id", "retired"], "{out}");
+    assert_eq!(keys, ["agent_id", "changed", "hub_recovery", "org_id", "retired"], "{out}");
     assert_eq!(out["org_id"], ORG_B);
     assert_eq!(
         h.text(&format!(
@@ -1003,20 +1029,15 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
     );
     assert_eq!(h.text("SELECT status FROM agent_tokens WHERE token_hash = 'squat-hash'"), "revoked");
     // Idempotent second cross-org retire must not emit a duplicate hub_recovery event.
-    let again = h
-        .manage(&fleet, "agent_retire", json!({ "agent": B_SQUAT, "reason": "second", "any_org": true }))
-        .await
-        .unwrap();
+    let again = h.manage(&fleet, "agent_retire", recover("second")).await.unwrap();
     assert_eq!(again["changed"], false, "{again}");
-    let out = h
-        .manage(&fleet, "agent_forget", json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }))
-        .await
-        .unwrap();
+    let out = h.manage(&fleet, "agent_forget", recover(B_REASON)).await.unwrap();
     let keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["agent", "changed", "forgotten", "hub_recovery", "org_id"], "{out}");
+    assert_eq!(keys, ["agent_id", "changed", "forgotten", "hub_recovery", "org_id"], "{out}");
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM agents WHERE label = '{B_SQUAT}'")), 0);
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM agent_lifecycle WHERE agent = '{B_SQUAT}'")), 0);
-    // B's history stays in B; the label is free again.
+    // B's history stays in B, and the default organization's own agent of
+    // that name is unaffected.
     assert_eq!(
         h.count(&format!(
             "SELECT COUNT(*) FROM agent_sessions WHERE agent = '{B_SQUAT}' AND org_id = 'org-b'"
@@ -1069,7 +1090,12 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
         assert_eq!(originator.as_deref(), Some("fleet-bot"));
         let v: Value = serde_json::from_str(payload).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["actor_label", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
+        assert_eq!(
+            keys,
+            ["actor_label", "kind", "target_event_ulid", "target_id", "target_org_id", "verb"],
+            "{payload}"
+        );
+        assert_eq!(v["target_id"], b_id.as_str());
         assert_eq!(v["kind"], "hub_recovery");
         assert_eq!(v["verb"], *verb);
         assert_eq!(v["actor_label"], "fleet-bot");
@@ -1084,7 +1110,7 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
         .manage(
             &fleet,
             "agent_retire",
-            json!({ "agent": B_SQUAT, "reason": "local retire", "any_org": true }),
+            json!({ "org_id": DEFAULT_ORG, "agent_id": h.agent_id(B_SQUAT), "reason": "local retire", "any_org": true }),
         )
         .await
         .unwrap();
@@ -1101,11 +1127,17 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
     // imposed_by=system on org B's lifecycle row (the cross_org branch wins
     // over `!who.eq_ignore_ascii_case(&label)`).
     h.sql(&format!(
-        "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('{ORG_B}', 'fleet-bot', 't0', 't0');"
+        "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id)
+             VALUES ('{ORG_B}', 'fleet-bot', '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00', '{}');",
+        ua_store::principals::mint_agent_id()
     ))
     .unwrap();
     let same_label_retire = h
-        .manage(&fleet, "agent_retire", json!({ "agent": "fleet-bot", "reason": "squat", "any_org": true }))
+        .manage(
+            &fleet,
+            "agent_retire",
+            json!({ "org_id": ORG_B, "agent_id": h.agent_id("fleet-bot"), "reason": "squat", "any_org": true }),
+        )
         .await
         .unwrap();
     assert_eq!(same_label_retire["org_id"], ORG_B, "{same_label_retire}");
@@ -1328,17 +1360,25 @@ async fn a_delegation_targets_only_a_registered_agent_of_the_delegators_organiza
 }
 
 #[tokio::test]
-async fn node_reassign_refuses_an_agent_of_another_organization() {
+async fn node_reassign_takes_a_label_of_its_own_organization_only() {
     let h = H::new();
     let a_device = agent(A_DEVICE, DEFAULT_ORG);
     h.ok(&a_device, "node_register", json!({ "node": A_NODE, "facts": facts(A_ROOT) })).await;
-    // B's agent has an agent row and nothing else: no node, no work.
+    // A label only B holds is one nobody holds here: the node goes to the
+    // default organization's future agent of that name, never to B's.
     h.ok(&agent(B_AGENT, ORG_B), "agent_heartbeat", json!({})).await;
-    let e = h
+    let ok = h
         .manage(&operator(), "node_reassign", json!({ "node": A_NODE, "to_agent": B_AGENT, "reason": "x" }))
         .await
-        .unwrap_err();
-    assert_eq!(reason(&e), "agent_org_mismatch", "{e:?}");
+        .unwrap();
+    assert_eq!(ok["changed"], true, "{ok}");
+    assert_eq!(
+        h.count(&format!("SELECT COUNT(*) FROM nodes WHERE node = '{A_NODE}' AND agent_id IS NULL")),
+        1,
+        "the node is not bound to B's agent"
+    );
+    let e = h.call(&agent(B_AGENT, ORG_B), "node_heartbeat", json!({ "node": A_NODE })).await.unwrap_err();
+    assert_eq!(e.code(), "not_found", "{e:?}");
     let ok = h
         .manage(
             &operator(),
@@ -1599,7 +1639,12 @@ async fn forget_refuses_a_configured_label_and_revokes_credentials_issued_after_
         let e = h.manage(&fleet, "agent_forget", retire_args(label)).await.unwrap_err();
         assert_eq!(reason(&e), "agent_label_configured", "{e:?}");
     }
-    assert!(h.hub.db().read(|c| ua_tools::families::governance::is_retired(c, "deploy-bot")).unwrap());
+    assert!(
+        h.hub
+            .db()
+            .read(|c| ua_tools::families::governance::is_retired(c, DEFAULT_ORG, "deploy-bot"))
+            .unwrap()
+    );
     assert_eq!(h.count("SELECT COUNT(*) FROM agents WHERE label = 'deploy-bot'"), 1);
 
     // A managed token issued after the retire is revoked by the forget, so
@@ -1619,7 +1664,7 @@ async fn forget_refuses_a_configured_label_and_revokes_credentials_issued_after_
 #[tokio::test]
 async fn configuration_reserved_labels_belong_to_the_default_organization() {
     use ua_tools::families::agents::Reserved;
-    use ua_tools::families::tokens::{digest, held_outside_default, resolve_managed_token};
+    use ua_tools::families::tokens::{digest, resolve_managed_token};
     let h = H::with(|cfg, dir| {
         cfg.agent_tokens = Some(format!("deploy-bot:{STATIC_VALUE}").into());
         cfg.profiles.insert("profiled-bot".into(), "research".into());
@@ -1657,7 +1702,7 @@ async fn configuration_reserved_labels_belong_to_the_default_organization() {
                 ("profile_activate", json!({ "profile": "research" })),
             ] {
                 let e = h.call(&b, tool, args).await.unwrap_err();
-                assert_eq!(reason(&e), "agent_label_taken", "{label}: {tool}: {e:?}");
+                assert_eq!(reason(&e), "label_reserved", "{label}: {tool}: {e:?}");
             }
             let e = h
                 .call(
@@ -1667,7 +1712,7 @@ async fn configuration_reserved_labels_belong_to_the_default_organization() {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(reason(&e), "agent_label_taken", "{label}: {e:?}");
+            assert_eq!(reason(&e), "label_reserved", "{label}: {e:?}");
         }
     }
     assert_eq!(h.snapshot(), before, "nothing written");
@@ -1682,8 +1727,6 @@ async fn configuration_reserved_labels_belong_to_the_default_organization() {
         .unwrap();
         let r = reserved.clone();
         assert_eq!(h.hub.db().read(move |c| resolve_managed_token(c, &r, &value)).unwrap(), None, "{l}");
-        let (label, r) = (l.to_string(), reserved.clone());
-        assert!(!h.hub.db().read(move |c| held_outside_default(c, &r, &label)).unwrap(), "{l}");
     }
     // The default organization registers its configured labels as before.
     h.ok(&agent("deploy-bot", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
@@ -1725,7 +1768,7 @@ async fn label_keyed_settings_are_reserved_and_never_reach_another_organization(
                 ("node_register", json!({ "node": format!("{label}-node"), "facts": facts(B_ROOT) })),
             ] {
                 let e = h.call(&b, tool, args).await.unwrap_err();
-                assert_eq!(reason(&e), "agent_label_taken", "{label}: {tool}: {e:?}");
+                assert_eq!(reason(&e), "label_reserved", "{label}: {tool}: {e:?}");
             }
             let e = h
                 .call(
@@ -1735,7 +1778,7 @@ async fn label_keyed_settings_are_reserved_and_never_reach_another_organization(
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(reason(&e), "agent_label_taken", "{label}: {e:?}");
+            assert_eq!(reason(&e), "label_reserved", "{label}: {e:?}");
         }
     }
     assert_eq!(h.snapshot(), before, "nothing written");
@@ -1963,7 +2006,11 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
     // nor is touched by it.
     let fleet = agent("fleet-bot", DEFAULT_ORG);
     let out = h
-        .manage(&fleet, "agent_retire", json!({ "agent": B_AGENT, "reason": B_REASON, "any_org": true }))
+        .manage(
+            &fleet,
+            "agent_retire",
+            json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_AGENT), "reason": B_REASON, "any_org": true }),
+        )
         .await
         .unwrap();
     assert_eq!(out["retired"], true, "{out}");
@@ -1979,10 +2026,32 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
     ))
     .unwrap();
     let e = h
-        .manage(&fleet, "agent_retire", json!({ "agent": B_PEER, "reason": B_REASON, "any_org": true }))
+        .manage(
+            &fleet,
+            "agent_retire",
+            json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_PEER), "reason": B_REASON, "any_org": true }),
+        )
         .await
         .unwrap_err();
     assert_eq!(reason(&e), "agent_has_doing_claims", "{e:?}");
+    // A refusal names the id the operator gave, never the label or the claim.
+    let says = |e: &UaError| {
+        let text = format!("{e} {e:?}");
+        assert!(text.contains(&h.agent_id(B_PEER)), "{text}");
+        assert!(!text.contains(B_PEER) && !text.contains("#78"), "{text}");
+    };
+    says(&e);
+    let recover =
+        json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_PEER), "reason": B_REASON, "any_org": true });
+    let e = h.manage(&fleet, "agent_forget", recover.clone()).await.unwrap_err();
+    assert_eq!(reason(&e), "agent_not_retired", "{e:?}");
+    says(&e);
+    h.sql("UPDATE tasks SET status = 'open', claimed_by = NULL WHERE id = 78;").unwrap();
+    h.ok(&agent(B_PEER, ORG_B), "node_register", json!({ "node": B_NODE, "facts": facts(B_ROOT) })).await;
+    h.manage(&fleet, "agent_retire", recover.clone()).await.unwrap();
+    let e = h.manage(&fleet, "agent_forget", recover).await.unwrap_err();
+    assert_eq!(reason(&e), "agent_owns_nodes", "{e:?}");
+    says(&e);
 }
 
 #[tokio::test]
@@ -2011,9 +2080,10 @@ async fn forget_never_deletes_a_second_spelling_of_the_label() {
 }
 
 #[tokio::test]
-async fn a_session_credential_is_refused_once_its_subject_is_another_organizations() {
+async fn a_session_credential_is_untouched_by_another_organizations_agent_of_the_same_name() {
     let h = H::new();
     let (b_device, b_lead) = (agent(B_DEVICE, ORG_B), agent(B_PEER, ORG_B));
+    h.ok(&b_device, "agent_heartbeat", json!({})).await;
     h.ok(&b_device, "node_register", json!({ "node": B_NODE, "facts": facts(B_ROOT) })).await;
     let item = h
         .gated(
@@ -2032,15 +2102,30 @@ async fn a_session_credential_is_refused_once_its_subject_is_another_organizatio
     let value = minted["credential"].as_str().unwrap().to_string();
     let verify = |v: &str| ua_tools::families::node_queue::credentials::verify(&h.hub, v);
     assert!(verify(&value).is_ok());
-    // The subject's label moves to the default organization (only SQL can
-    // do this): the credential's organization no longer holds it, so the
-    // credential is refused, as a managed token is.
-    h.sql(&format!(
-        "DELETE FROM agents WHERE label = '{B_DEVICE}';
-         INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', '{B_DEVICE}', 't0', 't0');"
-    ))
+    // The default organization registers an agent and a node under the same
+    // names, and retires both: B's credential, and B's agent, are unaffected.
+    let twin = agent(B_DEVICE, DEFAULT_ORG);
+    h.ok(&twin, "node_register", json!({ "node": B_NODE, "facts": facts(A_ROOT) })).await;
+    h.ok(&twin, "agent_heartbeat", json!({})).await;
+    for (action, args) in [
+        ("node_retire", json!({ "node": B_NODE, "reason": "x" })),
+        ("agent_retire", json!({ "agent": B_DEVICE, "reason": "x" })),
+    ] {
+        h.manage(&agent("fleet-bot", DEFAULT_ORG), action, args).await.unwrap();
+    }
+    assert!(verify(&value).is_ok(), "{:?}", verify(&value).err().map(|e| e.check));
+    h.ok(&b_device, "node_heartbeat", json!({ "node": B_NODE })).await;
+    // Its own organization's retire refuses it.
+    h.manage(
+        &agent("fleet-bot", DEFAULT_ORG),
+        "agent_retire",
+        json!({ "org_id": ORG_B, "agent_id": h.text(&format!(
+            "SELECT agent_id FROM agents WHERE org_id = '{ORG_B}' AND label = '{B_DEVICE}'"
+        )), "reason": "x", "any_org": true }),
+    )
+    .await
     .unwrap();
-    assert_eq!(verify(&value).unwrap_err().check, "org_mismatch");
+    assert!(verify(&value).is_err());
 }
 
 #[tokio::test]
@@ -2204,13 +2289,12 @@ async fn a_legacy_label_stored_before_gate_1_still_resolves() {
     h.ok(&agent("deploy.bot", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
 }
 
-/// An active managed token whose `expires_at` is in the past no longer holds
-/// its label in `label_org` (no cross-org refusal, re-registration succeeds)
-/// and is not usable to authenticate.
+/// An active managed token whose `expires_at` is in the past is not usable to
+/// authenticate, and the label registers and gets a token elsewhere.
 #[tokio::test]
 async fn expired_active_token_releases_its_label_and_is_not_usable() {
     use ua_tools::families::agents::Reserved;
-    use ua_tools::families::tokens::{digest, held_outside_default, resolve_managed_token};
+    use ua_tools::families::tokens::{digest, resolve_managed_token};
     let h = H::new();
     let expired_a = "expired-token-a-not-real-0123456789abcdef";
     let expired_b = "expired-token-b-not-real-0123456789abcdef";
@@ -2230,17 +2314,10 @@ async fn expired_active_token_releases_its_label_and_is_not_usable() {
         let reserved = Reserved::of(h.hub.cfg());
         h.hub.db().read(move |c| resolve_managed_token(c, &reserved, &v)).unwrap()
     };
-    let held = |l: &str| {
-        let l = l.to_string();
-        let reserved = Reserved::of(h.hub.cfg());
-        h.hub.db().read(move |c| held_outside_default(c, &reserved, &l)).unwrap()
-    };
 
-    // Expired tokens are unusable and no longer hold their labels for ORG_B.
+    // Expired tokens are unusable.
     assert_eq!(resolve(expired_a), None);
     assert_eq!(resolve(expired_b), None);
-    assert!(!held("ephemeral-bot") && !held("EPHEMERAL-BOT"));
-    assert!(!held("reissued-bot") && !held("REISSUED-BOT"));
 
     // The default organization can re-register the label and issue a new token.
     h.ok(&agent("ephemeral-bot", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
@@ -2269,12 +2346,13 @@ async fn expired_active_token_releases_its_label_and_is_not_usable() {
     assert_eq!(resolve(expired_b), None, "expired token remains unusable");
 }
 
-/// Control test: an active managed token whose `expires_at` is in the future
-/// (or `NULL`) still holds its label, resolves, and triggers cross-org refusal.
+/// An active managed token whose `expires_at` is in the future (or `NULL`)
+/// resolves in its own organization, before and after another organization
+/// takes the same label.
 #[tokio::test]
-async fn unexpired_active_token_still_holds_its_label_and_triggers_cross_org_refusal() {
+async fn an_unexpired_token_keeps_its_organization_when_another_takes_its_label() {
     use ua_tools::families::agents::Reserved;
-    use ua_tools::families::tokens::{digest, held_outside_default, resolve_managed_token};
+    use ua_tools::families::tokens::{digest, resolve_managed_token};
     let h = H::new();
     let future_val = "future-token-value-not-real-0123456789abc";
     let timeless_val = "timeless-token-value-not-real-0123456789a";
@@ -2292,36 +2370,20 @@ async fn unexpired_active_token_still_holds_its_label_and_triggers_cross_org_ref
         let reserved = Reserved::of(h.hub.cfg());
         h.hub.db().read(move |c| resolve_managed_token(c, &reserved, &v)).unwrap()
     };
-    let held = |l: &str| {
-        let l = l.to_string();
-        let reserved = Reserved::of(h.hub.cfg());
-        h.hub.db().read(move |c| held_outside_default(c, &reserved, &l)).unwrap()
-    };
 
     for (label, val) in [("future-bot", future_val), ("timeless-bot", timeless_val)] {
         let subject = resolve(val).expect("unexpired active token resolves");
         assert_eq!(subject.org_id, ORG_B, "{label}");
         assert_eq!(subject.label, label);
-        assert!(held(label) && held(&label.to_uppercase()), "{label}");
 
-        for variant in [label.to_string(), label.to_uppercase()] {
-            let caller = agent(&variant, DEFAULT_ORG);
-            for (tool, args) in
-                [("agent_heartbeat", json!({})), ("session_start", json!({ "kind": "interactive" }))]
-            {
-                let e = h.call(&caller, tool, args).await.unwrap_err();
-                assert_eq!(reason(&e), "agent_label_taken", "{variant}: {tool}: {e:?}");
-            }
-            let e = h
-                .call(
-                    &operator(),
-                    "agent_token_issue",
-                    json!({ "agent_label": variant, "value": "z".repeat(40) }),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(reason(&e), "agent_label_taken", "{variant}: agent_token_issue: {e:?}");
-        }
+        let caller = agent(label, DEFAULT_ORG);
+        h.ok(&caller, "agent_heartbeat", json!({})).await;
+        h.ok(&caller, "session_start", json!({ "kind": "interactive" })).await;
+        let own = format!("default-{label}-token-not-real-0123456789abcdef");
+        h.ok(&operator(), "agent_token_issue", json!({ "agent_label": label, "value": own })).await;
+        assert_eq!(resolve(&own).expect("the default organization's token").org_id, DEFAULT_ORG, "{label}");
+        let subject = resolve(val).expect("B's token still resolves");
+        assert_eq!((subject.org_id.as_str(), subject.agent_id), (ORG_B, None), "{label}");
     }
 }
 

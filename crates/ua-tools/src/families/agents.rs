@@ -19,11 +19,14 @@
 //! **Design assumption (the owner may revisit it):** an agent belongs to
 //! exactly one organization, the one of the token or grant it authenticates
 //! with; its sessions, profile bindings, session credentials, handoff notes
-//! and wake rows belong to that organization too. Agent labels stay one
-//! hub-wide namespace, compared without regard to case: a label another
-//! organization holds is refused ([`label_taken`]), which reveals only that
-//! the label is taken. Every read and write here filters `org_id`, and
-//! another organization's agent or session answers exactly as a missing one.
+//! and wake rows belong to that organization too. An agent label is a name
+//! local to its organization, compared without regard to case (slice I9 of
+//! `docs/identity-migration.md`): two organizations may each hold `agent-1`,
+//! two principals with their own ids, and nothing here says that another one
+//! does. Only a label hub configuration names is reserved for the default
+//! organization ([`Reserved`], `label_reserved`). Every read and write here
+//! filters `org_id`, and another organization's agent or session answers
+//! exactly as a missing one.
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::types::Value as SqlValue;
@@ -234,6 +237,14 @@ impl Reserved {
         self.labels.contains(&label.trim().to_ascii_lowercase())
     }
 
+    /// Whether `label` is reserved from organization `org`: configuration
+    /// names it, and `org` is not the default organization. No agent of `org`
+    /// registers, authenticates or owns anything under it, whatever row of
+    /// `org` predates the reservation.
+    pub fn refuses(&self, org: &str, label: &str) -> bool {
+        org != ua_core::DEFAULT_ORG && self.contains(label)
+    }
+
     /// Whether the policy file is configured but could not be read or
     /// parsed, so its role labels are missing from this set.
     pub fn policy_unreadable(&self) -> bool {
@@ -241,55 +252,39 @@ impl Reserved {
     }
 }
 
-/// The organization holding agent label `label`, compared without regard to
-/// case (the label namespace is one and case-insensitive): the default
-/// organization for a label hub configuration names ([`Reserved`]), else
-/// the organization of an agent row with that label (an exact match wins
-/// over a case variant), else of a lifecycle row for it (a label paused or
-/// retired before it ever registered), else of an active, unexpired managed
-/// token for it (a token issued before its agent first connected), else none.
-pub(crate) fn label_org(c: &Connection, reserved: &Reserved, label: &str) -> UaResult<Option<String>> {
-    if reserved.contains(label) {
-        return Ok(Some(ua_core::DEFAULT_ORG.to_string()));
-    }
-    row_label_org(c, label)
-}
-
-/// [`label_org`] from the database rows alone, configuration aside. Hub
-/// recovery reads this, so it can reach another organization's stale row
-/// for a configuration-reserved label.
-pub(crate) fn row_label_org(c: &Connection, label: &str) -> UaResult<Option<String>> {
-    Ok(label_holder(c, label)?.map(|(org, _)| org))
-}
-
-/// [`row_label_org`] with the holder's agent id (`agents.agent_id`) when an
-/// agent row holds `label` (`None` beside a lifecycle row or a token, which
-/// are no principal of their own, and beside an agent row without an id).
-/// The one lookup of a principal by label in the credential path: a static
-/// configuration token names its agent by label (slice I7a), so the
-/// resolver reads the id here, once.
-pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(String, Option<String>)>> {
+/// How organization `org` holds agent label `label`, compared without regard
+/// to case: `None` when it does not, else the id of the agent row holding it
+/// (`agents.agent_id`; an exact spelling wins over a case variant). The id is
+/// `None` for an agent row without one, for a lifecycle row (a label paused
+/// or retired before it ever registered) and for an active, unexpired managed
+/// token (one issued before its agent first connected), which are no
+/// principal of their own. The one lookup of a principal by label in the
+/// credential path: a static configuration token names its agent by label
+/// (slice I7a), so the resolver reads the id here, once. Another
+/// organization's rows are never read: a label is local to its organization
+/// (slice I9).
+pub(crate) fn label_holder(c: &Connection, org: &str, label: &str) -> UaResult<Option<Option<String>>> {
     let now = ua_core::time::now();
-    let one: &[&dyn rusqlite::ToSql] = &[&label];
-    let two: &[&dyn rusqlite::ToSql] = &[&label, &now];
+    let two: &[&dyn rusqlite::ToSql] = &[&org, &label];
+    let three: &[&dyn rusqlite::ToSql] = &[&org, &label, &now];
     for (sql, params) in [
         (
-            "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
-            one,
+            "SELECT agent_id FROM agents WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE \
+             ORDER BY (label = ?2) DESC LIMIT 1",
+            two,
         ),
         (
             // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
-            "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
-            one,
-        ),
-        (
-            "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
-             AND (expires_at IS NULL OR expires_at > ?2) ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
+            "SELECT NULL FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2",
             two,
         ),
+        (
+            "SELECT NULL FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 COLLATE NOCASE \
+             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) LIMIT 1",
+            three,
+        ),
     ] {
-        let held: Option<(String, Option<String>)> =
-            c.query_row(sql, params, |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let held: Option<Option<String>> = c.query_row(sql, params, |r| r.get(0)).optional()?;
         if held.is_some() {
             return Ok(held);
         }
@@ -304,7 +299,7 @@ pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(Stri
 /// the id ([`names_agent`]), never on an id read from a label
 /// (`docs/identity-migration.md`, open question 15; slices I7b, I7c).
 pub(crate) fn holder_id(c: &Connection, org: &str, label: &str) -> UaResult<Option<String>> {
-    Ok(label_holder(c, label)?.filter(|(held, _)| held == org).and_then(|(_, id)| id))
+    Ok(label_holder(c, org, label)?.flatten())
 }
 
 /// Whether a row's reference `(row_label, row_id)` names the agent
@@ -320,28 +315,34 @@ pub(crate) fn names_agent(row_label: &str, row_id: Option<&str>, label: &str, id
     }
 }
 
-/// The refusal of a label another organization holds. It says only that the
-/// label is taken, never by which organization.
+/// The refusal of a rename to a label the caller's own organization already
+/// holds, by an agent or by a lifecycle row. It is that organization's own
+/// row, so saying so reveals nothing beyond it.
 pub(crate) fn label_taken(label: &str) -> UaError {
     UaError::conflict_code(
         "agent_label_taken",
+        format!("agent label {label:?} is already held in this organization. Nothing was changed"),
+    )
+}
+
+/// `label_reserved`: hub configuration names `label`, so it is the default
+/// organization's ([`Reserved`]). It reveals hub configuration, never another
+/// organization's rows.
+pub(crate) fn label_reserved(label: &str) -> UaError {
+    UaError::conflict_code(
+        "label_reserved",
         format!(
-            "agent label {label:?} is taken; agent labels are one hub-wide namespace. Nothing was changed"
+            "agent label {label:?} is reserved by hub configuration for the default organization; use another \
+             label. Nothing was changed"
         ),
     )
 }
 
-/// Whether `label` is an agent of another organization than `org` (or,
-/// outside the default organization, a label configuration reserves): to
-/// `org` it is a missing agent.
-pub(crate) fn foreign_label(c: &Connection, reserved: &Reserved, org: &str, label: &str) -> UaResult<bool> {
-    Ok(label_org(c, reserved, label)?.is_some_and(|o| o != org))
-}
-
-/// Refuse `label` when another organization's agent holds it, or when it is
-/// a configuration-reserved label and `org` is not the default organization,
-/// or when it is held nowhere yet and so would be a new name outside the §3
-/// charset ([`new_label`]).
+/// Refuse `label` when hub configuration reserves it and `org` is not the
+/// default organization (`label_reserved`), or when `org` does not hold it
+/// yet and so it would be a new name outside the §3 charset ([`new_label`]).
+/// Whether another organization holds the same label is never asked: names
+/// are local to one organization (slice I9).
 /// While the policy file cannot be read ([`Reserved::policy_unreadable`]),
 /// the reserved set may be missing labels, so outside the default
 /// organization a label `org` does not already hold is refused
@@ -353,14 +354,11 @@ pub(crate) fn require_label_free(
     org: &str,
     label: &str,
 ) -> UaResult<()> {
-    let held = label_org(c, reserved, label)?;
-    if held.as_deref().is_some_and(|o| o != org) {
-        return Err(label_taken(label));
+    if reserved.refuses(org, label) {
+        return Err(label_reserved(label));
     }
-    if reserved.policy_unreadable()
-        && org != ua_core::DEFAULT_ORG
-        && row_label_org(c, label)?.as_deref() != Some(org)
-    {
+    let held = label_holder(c, org, label)?.is_some();
+    if !held && reserved.policy_unreadable() && org != ua_core::DEFAULT_ORG {
         return Err(UaError::denied(
             "policy_unavailable",
             format!(
@@ -370,29 +368,29 @@ pub(crate) fn require_label_free(
             ),
         ));
     }
-    if held.is_none() {
+    if !held && !reserved.contains(label) {
         new_label(label)?;
     }
     Ok(())
 }
 
 /// Refuse `label` as a **new** agent label unless it meets the §3 charset
-/// (`invalid_label`, `ua_core::names::clean_name`). Only a label held
-/// nowhere is new: a label an agent row, a lifecycle row or an active,
-/// unexpired managed token holds in any organization, or that hub configuration
-/// names, is stored already and keeps its shape (`docs/identity-migration.md`,
-/// open question 1). Every path that creates an agent label reaches this
-/// through [`require_label_free`] or [`require_new_label_clean`]; the
-/// refusal is the same on each.
+/// (`invalid_label`, `ua_core::names::clean_name`). A label is new to an
+/// organization that does not hold it: one an agent row, a lifecycle row or
+/// an active, unexpired managed token of that organization holds, or that hub
+/// configuration names, is stored already and keeps its shape
+/// (`docs/identity-migration.md`, open question 1). Every path that creates an
+/// agent label reaches this through [`require_label_free`] or
+/// [`require_new_label_clean`]; the refusal is the same on each.
 fn new_label(label: &str) -> UaResult<()> {
     names::clean_name(NameKind::Agent, "label", label).map(drop)
 }
 
-/// [`new_label`]'s check for a writer that does not call
-/// [`require_label_free`] (the hub host's `ua` token issue, a lifecycle row
-/// for a label that never registered).
-pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, label: &str) -> UaResult<()> {
-    if label_org(c, reserved, label)?.is_none() {
+/// [`new_label`]'s check in organization `org` for a writer that does not
+/// call [`require_label_free`] (the hub host's `ua` token issue, a lifecycle
+/// row for a label that never registered).
+pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, org: &str, label: &str) -> UaResult<()> {
+    if !reserved.contains(label) && label_holder(c, org, label)?.is_none() {
         new_label(label)?;
     }
     Ok(())
@@ -604,12 +602,6 @@ pub(crate) enum Touched {
     Created,
     /// The existing row's `last_seen` moved.
     Updated,
-    /// Nothing was written: another organization's row holds the label
-    /// (`agents.label` is the table's key), which only happens for a
-    /// configuration-reserved label whose stale row predates the
-    /// reservation. A default-organization lifecycle operator clears it with
-    /// hub recovery (`agent_retire`, then `agent_forget`, with `any_org`).
-    Blocked,
 }
 
 /// The typed refusal for a principal write that a slice I4 key or trigger
@@ -679,11 +671,11 @@ pub(crate) fn name_taken(what: &str, name: &str, held: Option<&str>) -> UaError 
 
 /// Record that `label`, an agent of organization `org`, was alive just now.
 /// The first sighting is written to the ledger, later heartbeats are not
-/// (they only move `last_seen`). A label another organization holds is
-/// refused ([`label_taken`]) before anything is written: one organization
-/// never moves, revives or reads another's agent row. A reserved label
-/// whose stale row is in another organization passes that check but cannot
-/// be written ([`Touched::Blocked`]); the caller reports it honestly.
+/// (they only move `last_seen`). The row is `org`'s own, whatever another
+/// organization holds under the same label: one organization never moves,
+/// revives or reads another's agent row. A label hub configuration reserves
+/// is refused outside the default organization before anything is written
+/// ([`require_label_free`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn touch_agent(
     tx: &mut WriteTx<'_>,
@@ -711,23 +703,16 @@ pub(crate) fn touch_agent(
     if !existed && let Some(held) = spellings.first() {
         return Err(name_taken("agent label", label, Some(held)));
     }
-    // Agent labels stay one hub-wide namespace until slice I9, though the key
-    // no longer says so (`identity.v2.agents.rebuild`). `require_label_free`
-    // refused every label another organization holds but one: a reserved label
-    // whose stale row is elsewhere, which it reads as the default
-    // organization's. The statement's own `NOT EXISTS` writes nothing for it.
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens
     // its name interval in this statement (slice I4). The conflict branch
     // never touches `agent_id`: an existing row keeps its id, or its `NULL`
     // until the backfill (slice I6).
     let agent_id = ua_store::principals::mint_agent_id();
-    let n = match tx.execute(
+    tx.execute(
         "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
          created_at, updated_at, meta, agent_id) \
-         SELECT v.org_id, v.label, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9 \
-         FROM (SELECT ?8 AS org_id, ?1 AS label) v \
-         WHERE NOT EXISTS (SELECT 1 FROM agents o WHERE o.label = v.label AND o.org_id IS NOT v.org_id) \
+         VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9) \
          ON CONFLICT(org_id, label COLLATE NOCASE) DO UPDATE SET \
            last_seen = excluded.last_seen, \
            last_seen_via = excluded.last_seen_via, \
@@ -738,13 +723,8 @@ pub(crate) fn touch_agent(
            version = COALESCE(excluded.version, agents.version), \
            updated_at = excluded.updated_at",
         params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
-    ) {
-        Ok(n) => n,
-        Err(e) => return Err(case_variant(e, "agent label", label)),
-    };
-    if n == 0 {
-        return Ok(Touched::Blocked);
-    }
+    )
+    .map_err(|e| case_variant(e, "agent label", label))?;
     if !existed {
         emit(
             tx,
@@ -756,33 +736,6 @@ pub(crate) fn touch_agent(
         )?;
     }
     Ok(if existed { Touched::Updated } else { Touched::Created })
-}
-
-/// Refuse a write that names agent `label` in organization `org` while another
-/// organization's agent row holds the label ([`label_blocked`]).
-/// [`require_label_free`] lets a configuration-reserved label through whatever
-/// row holds it, and the triggers that refused such a write went with slice
-/// I8a (`docs/identity-migration.md`), so each writer asks here, until slice
-/// I9 makes labels local to an organization.
-pub fn require_unblocked(c: &Connection, org: &str, label: &str) -> UaResult<()> {
-    if ua_store::principal_ids::agent_label_held_elsewhere(c, org, label)? {
-        return Err(label_blocked(label));
-    }
-    Ok(())
-}
-
-/// The refusal of a write for a configuration-reserved label whose stale
-/// row is in another organization ([`Touched::Blocked`]).
-pub(crate) fn label_blocked(label: &str) -> UaError {
-    UaError::conflict_code(
-        "agent_label_blocked",
-        format!(
-            "agent label {label:?} is still held by a stale agent row elsewhere (made before hub \
-             configuration reserved the label), so nothing can be recorded for it. A default-organization \
-             lifecycle operator clears it with coordination_manage agent_retire then agent_forget, both \
-             with any_org=true. Nothing was changed"
-        ),
-    )
 }
 
 /// Mark open sessions with no heartbeat for [`SESSION_ABANDON_MINUTES`] as
@@ -1393,7 +1346,7 @@ async fn heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
     ctx.hub
         .db()
         .write_async(move |tx| {
-            let touched = touch_agent(
+            touch_agent(
                 tx,
                 &reserved,
                 &org,
@@ -1404,20 +1357,14 @@ async fn heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
                 clean(a.version.as_deref()).as_deref(),
                 verified_self,
             )?;
-            let recorded = touched != Touched::Blocked;
             let row = get_agent(tx, &org, &label)?.unwrap_or_else(|| json!({}));
-            let mut out = json!({
+            Ok(json!({
                 "agent": label,
-                "recorded": recorded,
-                "host_recorded": recorded && host.is_some(),
+                "recorded": true,
+                "host_recorded": host.is_some(),
                 "status": row["status"],
                 "known": row["known"],
-            });
-            if !recorded {
-                out["reason_code"] = json!("agent_label_blocked");
-                out["detail"] = json!(label_blocked(&label).to_string());
-            }
-            Ok(out)
+            }))
         })
         .await
 }
@@ -1580,9 +1527,6 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
         .write_async(move |tx| {
             require_org(tx, &org)?;
             require_label_free(tx, &reserved, &org, &label)?;
-            // Said before any write: `touch_agent`'s own check compares the
-            // label exactly.
-            require_unblocked(tx, &org, &label)?;
             reap(tx)?;
             if let Some(tid) = task_id {
                 let found = tx
@@ -1652,11 +1596,7 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
                     (id, true, None)
                 }
             };
-            let touched =
-                touch_agent(tx, &reserved, &org, &label, "session_start", None, host.as_deref(), None, verified_self)?;
-            if touched == Touched::Blocked {
-                return Err(label_blocked(&label));
-            }
+            touch_agent(tx, &reserved, &org, &label, "session_start", None, host.as_deref(), None, verified_self)?;
             if created {
                 emit(
                     tx,

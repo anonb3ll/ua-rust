@@ -429,12 +429,19 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
     );
 
     // 4. Cross-org `agent.governance.hub_recovery` (retire + forget in ORG_B).
+    let b_id: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'org-b-agent'", [], |r| r.get(0))?)
+        })
+        .unwrap();
     h.ok(
         &fleet,
         "coordination_manage",
         json!({
             "action": "agent_retire",
-            "params": { "agent": "org-b-agent", "reason": "cleanup", "any_org": true }
+            "params": { "org_id": ORG_B, "agent_id": b_id, "reason": "cleanup", "any_org": true }
         }),
     )
     .await;
@@ -452,7 +459,7 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
         "coordination_manage",
         json!({
             "action": "agent_forget",
-            "params": { "agent": "org-b-agent", "reason": "gone", "any_org": true }
+            "params": { "org_id": ORG_B, "agent_id": b_id, "reason": "gone", "any_org": true }
         }),
     )
     .await;

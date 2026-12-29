@@ -26,8 +26,8 @@ use ua_tools::{Hub, Registry, builtin_registry};
 const ORG_B: &str = "org-b";
 const UNKNOWN: &str = "missing-org";
 const PARTS: [&str; 2] = ["organization.v1.tools.approvals", "approvals.v3.org_indexes"];
-/// Both organizations' agents use this label (labels are one hub namespace
-/// in production; the tests use one to show the label alone never matches).
+/// Both organizations' agents use this label (labels are local to one
+/// organization), so the label alone never matches.
 const AGENT: &str = "builder-1";
 /// A distinctive organization-B requester that must never reach the
 /// default organization's ledger payloads.

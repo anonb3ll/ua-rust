@@ -607,7 +607,7 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: Attended) -> Optio
         match hub
             .db()
             .read_async(move |c| -> UaResult<Option<String>> {
-                if let Some(s) = crate::families::governance::stopped(c, &o_owner, o_id.as_deref())? {
+                if let Some(s) = crate::families::governance::stopped(c, &o_org, &o_owner, o_id.as_deref())? {
                     return Ok(Some(s.refusal(&o_owner)));
                 }
                 if let Some(oid) = o_id.as_deref()

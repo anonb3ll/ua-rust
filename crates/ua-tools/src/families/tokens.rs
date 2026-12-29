@@ -315,10 +315,10 @@ pub struct TokenSubject {
 /// refused (`None`). A token whose id is still `NULL` (a legacy row I6 could
 /// not resolve) resolves by its recorded label, as before, and carries no
 /// id: there is no label fallback for the id (open question 15). Either way
-/// a token whose organization disagrees with its label's holder
-/// ([`crate::families::agents::label_org`]) is refused: an agent belongs to
-/// exactly one organization, and a token never authenticates it into
-/// another.
+/// the caller acts in the token's own organization, whatever another
+/// organization holds under the same label, and a token outside the default
+/// organization is refused while hub configuration reserves its label
+/// ([`crate::families::agents::Reserved::refuses`]).
 pub fn resolve_managed_token(
     c: &rusqlite::Connection,
     reserved: &crate::families::agents::Reserved,
@@ -349,8 +349,11 @@ pub fn resolve_managed_token(
         },
         None => recorded.clone(),
     };
-    if crate::families::agents::label_org(c, reserved, &label)?.is_some_and(|held| held != org) {
-        tracing::warn!("a managed token's organization disagrees with its agent's; the token is refused");
+    if reserved.refuses(&org, &label) {
+        tracing::warn!(
+            "a managed token outside the default organization names a configuration-reserved label; the token is \
+             refused"
+        );
         return Ok(None);
     }
     Ok(Some(TokenSubject { label, org_id: org, agent_id, recorded }))
@@ -362,36 +365,7 @@ pub fn resolve_managed_token(
 /// holds the label yet or the row has no id. Slice I7a: the resolver sets
 /// the caller's principal from it, once per request.
 pub fn static_token_agent_id(c: &rusqlite::Connection, label: &str) -> UaResult<Option<String>> {
-    Ok(match crate::families::agents::label_holder(c, label)? {
-        Some((org, id)) if org == ua_core::DEFAULT_ORG => id,
-        _ => None,
-    })
-}
-
-/// Whether `label`, presented by a credential that always resolves to the
-/// default organization (a static configuration token, an OAuth grant, a
-/// Control Center or Slack human), is held by another organization: such a
-/// credential is refused, so the hub's configuration never authenticates
-/// into another organization.
-///
-/// A configuration-reserved label ([`crate::families::agents::Reserved`]) is
-/// always the default organization's, so the default credential for it
-/// always **authenticates**, and no writer lets another organization
-/// register, bind or hold a token for such a label. A row of another
-/// organization that predates the reservation is not harmless, though: its
-/// managed tokens and session credentials are refused and its own writers
-/// are refused as a taken label, but a label is held once across the hub, so
-/// while the row exists the default credential cannot record anything for
-/// the label either (`session_start` is refused `agent_label_blocked`, and
-/// `agent_heartbeat` answers `recorded: false`). A default-organization
-/// lifecycle operator removes it with hub recovery (`agent_retire`, then
-/// `agent_forget`, both with `any_org=true`).
-pub fn held_outside_default(
-    c: &rusqlite::Connection,
-    reserved: &crate::families::agents::Reserved,
-    label: &str,
-) -> UaResult<bool> {
-    crate::families::agents::foreign_label(c, reserved, ua_core::DEFAULT_ORG, label)
+    crate::families::agents::holder_id(c, ua_core::DEFAULT_ORG, label)
 }
 
 /// Minimum length of a caller-supplied agent token.
@@ -542,8 +516,8 @@ fn default_action() -> String {
 }
 
 /// Insert a managed token for `label`, an agent of organization `org`. A
-/// label another organization's agent holds is refused (the token would
-/// authenticate into the wrong organization), and a person's label is
+/// label hub configuration reserves is refused outside the default
+/// organization (`label_reserved`), and a person's label is
 /// refused (managed agent tokens never mint a person's credential): a
 /// configured human identity (`human_label`) or, read here, a membership's
 /// name in `org` (slice M2b), before anything is written.
@@ -562,7 +536,6 @@ fn insert_token(
 ) -> UaResult<(i64, String)> {
     crate::families::agents::require_org(tx, org)?;
     crate::families::agents::require_label_free(tx, reserved, org, label)?;
-    crate::families::agents::require_unblocked(tx, org, label)?;
     if ua_org::people::reserved_agent_subject(tx, cfg, org, label)? {
         return Err(UaError::denied(
             "human_label_refused",

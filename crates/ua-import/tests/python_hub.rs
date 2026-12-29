@@ -956,75 +956,26 @@ fn a_target_case_variant_is_refused_before_any_write_and_blames_the_target() {
     }
 }
 
-/// Agent labels are one hub-wide namespace until slice I9 of
-/// `docs/identity-migration.md`, and since slice I8a the `agents` key no longer
-/// says so: a label another organization's agent holds in the target is refused
-/// before any write, for a source agent, a source token and an identity-map
-/// registration, without naming that organization.
+/// Agent labels and node names are local to one organization (slice I9 of
+/// `docs/identity-migration.md`): an import into the default organization
+/// copies a source agent, a source token, an identity-map registration and a
+/// node whose name another organization of the target holds, and leaves that
+/// organization's rows as they were.
 #[test]
-fn a_label_another_organization_holds_in_the_target_is_refused_before_any_write() {
-    let registers = |retired: bool| {
-        let mut map = ua_import::IdentityMap::default();
-        let list = if retired { &mut map.register_retired } else { &mut map.register_agents };
-        list.push("dormant-1".into());
-        Options { identity_map: Some(map), ..opts() }
-    };
-    for (case, held, table, o) in [
-        ("agent", "agent-1", "agents row", opts()),
-        ("case variant", "AGENT-1", "agents row", opts()),
-        ("token", "token-only-1", "agent_tokens row", opts()),
-        ("retired registration", "dormant-1", "identity-map label", registers(true)),
-        ("roster registration", "dormant-1", "identity-map label", registers(false)),
-    ] {
-        let f = fixture();
-        Connection::open(&f.path)
-            .unwrap()
-            .execute(
-                "INSERT INTO agent_tokens (agent_label, token_hash, hash_algo, issued_at) \
-                 VALUES ('token-only-1', ?1, 'sha256', ?2)",
-                [&"ab".repeat(32), T0],
-            )
-            .unwrap();
-        let db = target();
-        db.write(|tx| {
-            tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
-                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', ?1)",
-                [T0],
-            )?;
-            Ok(tx.execute(
-                "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('org-b', ?1, ?2, ?2)",
-                [held, T0],
-            )?)
-        })
-        .unwrap();
-        let before = counts(&db);
-        let err = ua_import::import(&db, &f.path, &o).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains(table), "{case}: {msg}");
-        assert!(
-            msg.contains("an agent of another organization in the target holds that label"),
-            "{case}: {msg}"
-        );
-        assert!(msg.contains("nothing was written") && !msg.contains("org-b"), "{case}: {msg}");
-        assert_eq!(
-            err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()),
-            Some("name_taken"),
-            "{case}: {msg}"
-        );
-        assert_eq!(counts(&db), before, "{case}: nothing was written");
-    }
-}
-
-/// The same for node names, whose key slice I8b rebuilt: a name another
-/// organization's node holds in the target is refused before any write.
-#[test]
-fn a_node_name_another_organization_holds_in_the_target_is_refused_before_any_write() {
+fn a_name_another_organization_holds_in_the_target_is_imported_beside_it() {
     let f = fixture();
-    let node: String = Connection::open(&f.path)
-        .unwrap()
-        .query_row("SELECT node FROM nodes ORDER BY rowid LIMIT 1", [], |r| r.get(0))
+    let source = Connection::open(&f.path).unwrap();
+    source
+        .execute(
+            "INSERT INTO agent_tokens (agent_label, token_hash, hash_algo, issued_at) \
+             VALUES ('token-only-1', ?1, 'sha256', ?2)",
+            [&"ab".repeat(32), T0],
+        )
         .unwrap();
+    let node: String =
+        source.query_row("SELECT node FROM nodes ORDER BY rowid LIMIT 1", [], |r| r.get(0)).unwrap();
+    drop(source);
+    let map = ua_import::IdentityMap { register_agents: vec!["dormant-1".into()], ..Default::default() };
     let db = target();
     db.write(|tx| {
         tx.execute(
@@ -1032,27 +983,53 @@ fn a_node_name_another_organization_holds_in_the_target_is_refused_before_any_wr
              VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', ?1)",
             [T0],
         )?;
-        Ok(tx.execute(
-            "INSERT INTO nodes (org_id, node, agent, registered_at, updated_at) VALUES ('org-b', ?1, 'x', ?2, ?2)",
-            [node.as_str(), T0],
-        )?)
+        for label in ["AGENT-1", "token-only-1", "dormant-1"] {
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES ('org-b', ?1, ?2, ?2, ?3)",
+                [label, T0, ua_store::principals::mint_agent_id().as_str()],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO nodes (org_id, node, agent, registered_at, updated_at, node_id) \
+             VALUES ('org-b', ?1, 'x', ?2, ?2, ?3)",
+            [node.as_str(), T0, ua_store::principals::mint_node_id().as_str()],
+        )?;
+        Ok(())
     })
     .unwrap();
-    let before = counts(&db);
-    let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("nodes row")
-            && msg.contains("a node of another organization in the target holds that name"),
-        "{msg}"
-    );
-    assert!(msg.contains("nothing was written") && !msg.contains("org-b"), "{msg}");
+    let theirs = || -> Vec<String> {
+        db.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT agent_id || ' ' || label || ' ' || updated_at FROM agents WHERE org_id = 'org-b' \
+                 UNION ALL SELECT node_id || ' ' || node || ' ' || updated_at FROM nodes WHERE org_id = 'org-b' \
+                 ORDER BY 1",
+            )?;
+            Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+    };
+    let before = theirs();
+    assert_eq!(before.len(), 4);
+    ua_import::import(&db, &f.path, &Options { identity_map: Some(map), ..opts() }).unwrap();
+    assert_eq!(theirs(), before);
+    for (table, col, name) in [
+        ("agents", "label", "agent-1"),
+        ("agents", "label", "dormant-1"),
+        ("agent_tokens", "agent_label", "token-only-1"),
+        ("nodes", "node", node.as_str()),
+    ] {
+        let mine =
+            n(&db, &format!("SELECT COUNT(*) FROM {table} WHERE org_id = 'default' AND {col} = '{name}'"));
+        assert!(mine >= 1, "{table} {name}");
+    }
     assert_eq!(
-        err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()),
-        Some("name_taken"),
-        "{msg}"
+        n(
+            &db,
+            "SELECT COUNT(*) FROM principal_names p JOIN agents a ON a.agent_id = p.id \
+             WHERE p.org_id IS NOT a.org_id"
+        ),
+        0
     );
-    assert_eq!(counts(&db), before, "nothing was written");
 }
 
 /// #2848 F1: on a catch-up, a new source row whose name is a case variant of

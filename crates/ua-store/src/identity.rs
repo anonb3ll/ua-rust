@@ -424,7 +424,10 @@ pub struct ClassReport {
 /// label-only event explains only a **default-organization** row. A row of
 /// any other organization that such an event would explain is `dangling`:
 /// the event may be another principal's, and a false "pointable" would let
-/// I6 stamp an unknown start on a principal that was never a reuse.
+/// I6 stamp an unknown start on a principal that was never a reuse. Such a row
+/// that has its id already (`agents.agent_id`, given at birth since slice I4)
+/// is no candidate at all: its own birth opened its name interval, and since
+/// slice I9 the same label in the default organization is another agent.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ForgetReuse {
     /// Pointable candidates (rows).
@@ -744,6 +747,10 @@ pub struct ReuseCandidate {
     /// event explains it (an earlier holder that nothing forgot, or a row
     /// outside the default organization), which counts as `dangling`.
     pub forget_event: Option<String>,
+    /// A row outside the default organization that has its `agent_id`. The
+    /// backfill mints every missing id before it reads this list, so it
+    /// tells nothing apart there; only the preflight reads it.
+    pub has_own_id: bool,
 }
 
 /// The forget-and-reuse candidates ([`ForgetReuse`]), in `agents` rowid
@@ -756,7 +763,8 @@ pub struct ReuseCandidate {
 /// leaves it unexplained (`dangling`). A candidate in another organization is
 /// always `dangling`: the events are label-only (see [`ForgetReuse`]). The
 /// preflight's budget (slice I4) and the backfill (slice I6,
-/// `crate::principal_backfill`) both read this one list.
+/// `crate::principal_backfill`) both read this one list; the budget leaves out
+/// a row [`ReuseCandidate::has_own_id`] says is explained.
 pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCandidate>> {
     let mut out = Vec::new();
     if !table_exists(conn, "event_log")? || !table_exists(conn, "agents")? {
@@ -793,13 +801,21 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
     if events.is_empty() {
         return Ok(out);
     }
-    let org = if columns(conn, "agents")?.contains("org_id") { "org_id" } else { "'default'" };
-    let mut stmt =
-        conn.prepare(&format!("SELECT rowid, label, created_at, {org} FROM agents ORDER BY rowid"))?;
+    let cols = columns(conn, "agents")?;
+    let org = if cols.contains("org_id") { "org_id" } else { "'default'" };
+    let has_id = if cols.contains("agent_id") { "agent_id IS NOT NULL" } else { "0" };
+    let mut stmt = conn
+        .prepare(&format!("SELECT rowid, label, created_at, {org}, {has_id} FROM agents ORDER BY rowid"))?;
     for row in stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?, r.get::<_, Value>(2)?, r.get::<_, Value>(3)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Value>(1)?,
+            r.get::<_, Value>(2)?,
+            r.get::<_, Value>(3)?,
+            r.get::<_, bool>(4)?,
+        ))
     })? {
-        let (rowid, label, created, row_org) = row?;
+        let (rowid, label, created, row_org, has_id) = row?;
         let default_org = org_of(row_org).as_deref() == Some(ua_core::DEFAULT_ORG);
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
@@ -820,7 +836,7 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
             continue;
         };
         let forget_event = (*is_forget && default_org).then(|| ulid.clone());
-        out.push(ReuseCandidate { rowid, label, forget_event });
+        out.push(ReuseCandidate { rowid, label, forget_event, has_own_id: has_id && !default_org });
     }
     Ok(out)
 }
@@ -828,7 +844,7 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
 /// The preflight's [`ForgetReuse`] report over [`forget_reuse_candidates`].
 fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReuse> {
     let mut out = ForgetReuse::default();
-    for c in forget_reuse_candidates(conn)? {
+    for c in forget_reuse_candidates(conn)?.into_iter().filter(|c| !c.has_own_id) {
         match c.forget_event {
             Some(ulid) => {
                 out.count += 1;
@@ -1225,6 +1241,16 @@ mod tests {
         let report = identity_preflight(&conn, &ConfiguredLabels::default(), false).unwrap();
         assert_eq!(report.blocking, ["dangling"]);
         assert_eq!(report.allowed_remaining["forget_reuse"], 1);
+
+        // Slice I9: a row of another organization that has its id was given
+        // it at birth, and the same label there is another agent's: the
+        // default organization's forget is nothing to it.
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN agent_id TEXT;").unwrap();
+        assert_eq!(forget_reuse(&conn, true).unwrap(), r, "no row has its id yet");
+        conn.execute_batch("UPDATE agents SET agent_id = 'id-' || label;").unwrap();
+        let with_ids = forget_reuse(&conn, true).unwrap();
+        assert_eq!((with_ids.count, with_ids.dangling.count), (1, 0), "{with_ids:?}");
+        assert_eq!(with_ids.forget_events, [forget]);
     }
 
     #[test]

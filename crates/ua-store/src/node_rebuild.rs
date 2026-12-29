@@ -36,9 +36,8 @@
 //!   serves the exact lookups the old key served, both inside an organization
 //!   and across the hub.
 //!
-//! **The keys may repeat a name; the hub does not yet.** Node names stay one
-//! hub-wide namespace until slice I9: `node_register` and `ua import` refuse a
-//! name another organization's node holds.
+//! **The keys may repeat a name.** Two organizations may each hold `node-1`,
+//! and since slice I9 `node_register` and `ua import` let them.
 //!
 //! **Names lead the two dependent keys**, for the reasons I8a gives: a claim
 //! or an acceptance row whose node was forgotten before the backfill has no

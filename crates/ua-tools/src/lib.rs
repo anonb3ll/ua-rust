@@ -226,7 +226,7 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::idempotency::TENANT_KEYS.into());
     parts.push(families::idempotency::TENANT_PART.into());
     // The organization column and triggers of the nine agent and session
-    // tables (no key rebuild: agent labels stay one hub-wide namespace, and
+    // tables (no key rebuild here: `identity.v2.agents.rebuild` does that, and
     // every other key is hub-generated or led by a label or a session id),
     // then the organization-led indexes and the rules that a session, token,
     // lifecycle row, profile binding, session credential, handoff note and

@@ -665,11 +665,14 @@ async fn a_node_token_of_another_organization_never_claims_default_work() {
     assert_eq!(e.code(), "not_found", "{e:?}");
     let e = h.call(&twin, "node_heartbeat", json!({ "node": NODE_A, "running": a_item })).await.unwrap_err();
     assert_eq!(e.code(), "not_found", "{e:?}");
-    // Registering the name in B is refused: node names are one hub namespace.
-    let e =
-        h.call(&twin, "node_register", json!({ "node": NODE_A, "facts": facts(ROOT_A) })).await.unwrap_err();
-    assert_eq!(reason(&e), "node_owned_elsewhere", "{e:?}");
-    assert_eq!(h.text(&format!("SELECT org_id FROM nodes WHERE node = '{NODE_A}'")), DEFAULT_ORG);
+    // B registers a node of its own under the same name, and the same owner
+    // label: it is another node, and A's queued work is never its to claim.
+    h.ok(&twin, "node_register", json!({ "node": NODE_A, "facts": facts(ROOT_A) })).await;
+    assert_eq!(h.count(&format!("SELECT COUNT(DISTINCT node_id) FROM nodes WHERE node = '{NODE_A}'")), 2);
+    let got = h.ok(&twin, "node_claim", json!({ "node": NODE_A })).await;
+    assert!(got["item"].is_null(), "{got}");
+    let e = h.call(&twin, "node_heartbeat", json!({ "node": NODE_A, "running": a_item })).await;
+    assert!(e.is_err() || !e.as_ref().unwrap().to_string().contains(&a_item), "{e:?}");
     assert_eq!(
         h.text(&format!("SELECT status || ':' || attempts FROM node_dispatch WHERE id = '{a_item}'")),
         "queued:0"
@@ -1094,15 +1097,12 @@ fn operator_b() -> Caller {
 const B_REASON: &str = "osprey-reason-not-real";
 
 #[tokio::test]
-async fn a_default_operator_recovers_a_name_another_organization_holds() {
+async fn a_default_operator_recovers_another_organizations_node_by_id() {
     let h = H::new();
-    // Organization B squats the name the default organization needs.
     h.register(&device_b(), NODE_B, ROOT_B).await;
-    let e = h
-        .call(&device_a(), "node_register", json!({ "node": NODE_B, "facts": facts(ROOT_A) }))
-        .await
-        .unwrap_err();
-    assert_eq!(reason(&e), "node_owned_elsewhere", "{e:?}");
+    let b_id = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_B}'"));
+    let recover =
+        |reason: &str| json!({ "org_id": ORG_B, "node_id": b_id, "reason": reason, "any_org": true });
     let ledger_before = h.ledger().len();
 
     // Without any_org every operator action stays in the caller's
@@ -1115,25 +1115,34 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
     // the hub path; nor can the node's own agent.
     for who in [operator_b(), device_b(), lead_b()] {
         for action in ["node_retire", "node_forget"] {
-            let e = h
-                .manage(&who, action, json!({ "node": NODE_B, "reason": B_REASON, "any_org": true }))
-                .await
-                .unwrap_err();
+            let e = h.manage(&who, action, recover(B_REASON)).await.unwrap_err();
             assert_eq!(reason(&e), "not_lifecycle_operator", "{}: {action}: {e:?}", who.label);
         }
     }
     // A default caller that is no lifecycle operator cannot either.
-    let e = h
-        .manage(&lead_a(), "node_retire", json!({ "node": NODE_B, "reason": B_REASON, "any_org": true }))
-        .await
-        .unwrap_err();
+    let e = h.manage(&lead_a(), "node_retire", recover(B_REASON)).await.unwrap_err();
     assert_eq!(reason(&e), "not_lifecycle_operator", "{e:?}");
     // Un-retire takes no any_org.
-    let e = h
-        .manage(&human(), "node_unretire", json!({ "node": NODE_B, "reason": B_REASON, "any_org": true }))
-        .await
-        .unwrap_err();
+    let e = h.manage(&human(), "node_unretire", recover(B_REASON)).await.unwrap_err();
     assert_eq!(e.code(), "invalid_argument", "{e:?}");
+    // By `(org_id, id)` only: a name does not say whose node is meant, and an
+    // id of another organization than the named one is a missing node.
+    for args in [
+        json!({ "node": NODE_B, "reason": B_REASON, "any_org": true }),
+        json!({ "node": NODE_B, "org_id": ORG_B, "node_id": b_id, "reason": B_REASON, "any_org": true }),
+    ] {
+        let e = h.manage(&human(), "node_retire", args).await.unwrap_err();
+        assert_eq!(reason(&e), "ambiguous_target", "{e:?}");
+    }
+    for (args, code) in [
+        (json!({ "node_id": b_id, "reason": "x", "any_org": true }), "invalid_argument"),
+        (json!({ "org_id": ORG_B, "node_id": b_id, "reason": "x" }), "invalid_argument"),
+        (json!({ "reason": "x" }), "invalid_argument"),
+        (json!({ "org_id": DEFAULT_ORG, "node_id": b_id, "reason": "x", "any_org": true }), "not_found"),
+    ] {
+        let e = h.manage(&human(), "node_retire", args.clone()).await.unwrap_err();
+        assert_eq!(e.code(), code, "{args}: {e:?}");
+    }
     assert_eq!(h.ledger().len(), ledger_before, "a refusal writes nothing");
     assert_eq!(
         h.text(&format!(
@@ -1143,12 +1152,9 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
     );
 
     // The default lifecycle operator retires, then forgets, B's node in B.
-    let retired = h
-        .manage(&human(), "node_retire", json!({ "node": NODE_B, "reason": B_REASON, "any_org": true }))
-        .await
-        .unwrap();
+    let retired = h.manage(&human(), "node_retire", recover(B_REASON)).await.unwrap();
     let keys: Vec<&str> = retired.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["changed", "event_ulid", "hub_recovery", "node", "org_id", "retired"], "{retired}");
+    assert_eq!(keys, ["changed", "event_ulid", "hub_recovery", "node_id", "org_id", "retired"], "{retired}");
     assert_eq!(retired["org_id"], ORG_B);
     assert_eq!(retired["changed"], true);
     assert_eq!(
@@ -1162,22 +1168,16 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
         "cross-org hub recovery must not store the default-org operator label on org B's node"
     );
     // Again: unchanged, and still none of B's row (its retirement reason).
-    let again = h
-        .manage(&human(), "node_retire", json!({ "node": NODE_B, "reason": "fake second", "any_org": true }))
-        .await
-        .unwrap();
+    let again = h.manage(&human(), "node_retire", recover("fake second")).await.unwrap();
     assert_eq!(again["changed"], false);
     assert!(!again.to_string().contains(B_REASON), "{again}");
-    let forgot = h
-        .manage(&human(), "node_forget", json!({ "node": NODE_B, "reason": B_REASON, "any_org": true }))
-        .await
-        .unwrap();
+    let forgot = h.manage(&human(), "node_forget", recover(B_REASON)).await.unwrap();
     assert_eq!(forgot["forgotten"], true, "{forgot}");
     assert_eq!(forgot["org_id"], ORG_B);
     assert!(!forgot.to_string().contains(B_DEVICE), "the node's agent stays out: {forgot}");
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM nodes WHERE node = '{NODE_B}'")), 0);
 
-    // The default organization can now register the name.
+    // The default organization's own node of that name is another one.
     h.register(&device_a(), NODE_B, ROOT_A).await;
     assert_eq!(h.text(&format!("SELECT org_id FROM nodes WHERE node = '{NODE_B}'")), DEFAULT_ORG);
 
@@ -1250,7 +1250,12 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
         assert_eq!(dedupe, &None);
         let v: Value = serde_json::from_str(payload).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["actor_label", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
+        assert_eq!(
+            keys,
+            ["actor_label", "kind", "target_event_ulid", "target_id", "target_org_id", "verb"],
+            "{payload}"
+        );
+        assert_eq!(v["target_id"], b_id.as_str());
         assert_eq!(v["kind"], "hub_recovery");
         assert_eq!(v["verb"], expected_verb);
         assert_eq!(v["actor_label"], "operator");
@@ -1263,8 +1268,13 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
 
     // Same-org retire with any_org=true must NOT emit agent.node.hub_recovery
     // and keeps the operator's own label in retired_by.
+    let own_id = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_B}'"));
     let same_retire = h
-        .manage(&human(), "node_retire", json!({ "node": NODE_B, "reason": "local retire", "any_org": true }))
+        .manage(
+            &human(),
+            "node_retire",
+            json!({ "org_id": DEFAULT_ORG, "node_id": own_id, "reason": "local retire", "any_org": true }),
+        )
         .await
         .unwrap();
     assert_eq!(same_retire["retired_by"], "operator", "{same_retire}");
@@ -1275,33 +1285,45 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
     );
 }
 
+/// A refused hub recovery names the id the operator gave, never the node's
+/// name or its work.
+#[tokio::test]
+async fn a_refused_recovery_names_only_the_id() {
+    let h = H::new();
+    h.register(&device_b(), NODE_B, ROOT_B).await;
+    let b_id = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_B}'"));
+    let recover = json!({ "org_id": ORG_B, "node_id": b_id, "reason": B_REASON, "any_org": true });
+    let queued = h.queue(&lead_b(), NODE_B, B_PROMPT, json!({})).await;
+    for action in ["node_retire", "node_forget"] {
+        let e = h.manage(&human(), action, recover.clone()).await.unwrap_err();
+        let text = format!("{e} {e:?}");
+        assert_eq!(e.code(), "conflict", "{text}");
+        assert!(text.contains(&b_id), "{text}");
+        assert!(!text.contains(NODE_B) && !text.contains(&queued), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn a_node_is_reassigned_only_within_its_organization() {
     let h = H::new();
     h.fleet().await;
-    // B's agent works in B (it owns B's node): A's node is not moved to it.
-    let e = h
-        .manage(&human(), "node_reassign", json!({ "node": NODE_A, "to_agent": B_DEVICE, "reason": "fake" }))
-        .await
-        .unwrap_err();
-    assert_eq!(reason(&e), "agent_org_mismatch", "{e:?}");
-    // Known through its node work too, whatever the case of the label.
+    // B's agent owns B's node and has work queued. Its label is one nobody
+    // holds here, so A's node goes to a future default agent of that name:
+    // it is not bound to B's agent, which finds no such node.
     let lead_item = h.queue(&lead_b(), NODE_B, B_PROMPT, json!({})).await;
     assert!(!lead_item.is_empty());
-    let ledger_before = h.ledger().len();
-    let e = h
-        .manage(
-            &human(),
-            "node_reassign",
-            json!({ "node": NODE_A, "to_agent": B_DEVICE.to_uppercase(), "reason": "fake" }),
-        )
+    let moved = h
+        .manage(&human(), "node_reassign", json!({ "node": NODE_A, "to_agent": B_DEVICE, "reason": "fake" }))
         .await
-        .unwrap_err();
-    assert_eq!(reason(&e), "agent_org_mismatch", "{e:?}");
-    assert_eq!(h.text(&format!("SELECT agent FROM nodes WHERE node = '{NODE_A}'")), "builder-1");
-    assert_eq!(h.ledger().len(), ledger_before);
-    // A default agent, or a label with no known organization (the documented
-    // limit), is accepted.
+        .unwrap();
+    assert_eq!(moved["changed"], true, "{moved}");
+    assert_eq!(
+        h.text(&format!("SELECT org_id || ':' || agent || ':' || COALESCE(agent_id, '-') FROM nodes WHERE node = '{NODE_A}'")),
+        format!("{DEFAULT_ORG}:{B_DEVICE}:-")
+    );
+    let e = h.call(&device_b(), "node_heartbeat", json!({ "node": NODE_A })).await.unwrap_err();
+    assert_eq!(e.code(), "not_found", "{e:?}");
+    // A default agent, or a label not registered yet, is accepted.
     let moved = h
         .manage(&human(), "node_reassign", json!({ "node": NODE_A, "to_agent": "lead-1", "reason": "fake" }))
         .await
@@ -1429,9 +1451,14 @@ async fn the_doctor_counts_other_organizations_blocked_nodes_and_unsent_notices(
     assert!(row.get("other_org_unsent_command_notices").is_none(), "{row}");
 
     // One retired by hub recovery; an unsent B command notice.
-    h.manage(&human(), "node_retire", json!({ "node": "falcon-node-c", "reason": "fake", "any_org": true }))
-        .await
-        .unwrap();
+    let c_id = h.text("SELECT node_id FROM nodes WHERE node = 'falcon-node-c'");
+    h.manage(
+        &human(),
+        "node_retire",
+        json!({ "org_id": ORG_B, "node_id": c_id, "reason": "fake", "any_org": true }),
+    )
+    .await
+    .unwrap();
     h.sql(&format!(
         "INSERT INTO node_command_notice (item_id, attempt, terminal, owner_agent, body, created_at, org_id) \
          VALUES ('{MISSING_ITEM}', 1, 'finished', '{B_LEAD}', 'fake', '2026-01-01T00:00:00+00:00', '{ORG_B}')"
@@ -1549,7 +1576,7 @@ async fn an_owed_notice_of_another_organization_is_retried_within_it() {
     let sent = |item: &str| {
         h.count(&format!("SELECT sent_at IS NOT NULL FROM node_command_notice WHERE item_id = '{item}'"))
     };
-    ua_tools::families::node_queue::sweep(&h.hub, Some(NODE_B)).unwrap();
+    ua_tools::families::node_queue::sweep(&h.hub, Some((ORG_B, NODE_B))).unwrap();
     assert_eq!((sent("nd-00000000000000b1"), sent("nd-00000000000000a1")), (1, 0));
     assert_eq!(
         h.text("SELECT org_id || '|' || recipient FROM message_index WHERE sender = 'hub-node'"),
@@ -1563,6 +1590,78 @@ async fn an_owed_notice_of_another_organization_is_retried_within_it() {
         )),
         1
     );
+}
+
+/// Slice I9: a node of the same name, owned by an agent of the same label, in
+/// each organization. Neither claims, sweeps, mails, cleans up, retires or
+/// forgets anything of the other's.
+#[tokio::test]
+async fn same_named_nodes_of_two_organizations_share_nothing() {
+    let h = H::new();
+    let of = |who: Caller, org: &str| Caller { org_id: org.into(), ..who };
+    let mut items = Vec::new();
+    for org in [DEFAULT_ORG, ORG_B] {
+        let (device, lead) = (of(device_a(), org), of(lead_a(), org));
+        h.register(&device, NODE_A, ROOT_A).await;
+        items.push(h.queue(&lead, NODE_A, "p", json!({})).await);
+    }
+    let (a_item, b_item) = (&items[0], &items[1]);
+    let status = |item: &str| h.text(&format!("SELECT status FROM node_dispatch WHERE id = '{item}'"));
+    let (a, b) = (device_a(), of(device_a(), ORG_B));
+
+    // Each owner claims its own organization's item, and no other.
+    for (who, item) in [(&a, a_item), (&b, b_item)] {
+        let got = h.ok(who, "node_claim", json!({ "node": NODE_A })).await;
+        assert_eq!(got["item"]["item_id"], item.as_str(), "{}: {got}", who.org_id);
+        let again = h.ok(who, "node_claim", json!({ "node": NODE_A })).await;
+        assert!(again["item"].is_null(), "{again}");
+    }
+
+    // Both leases lapse, each side has an expired claim operation and an owed
+    // notice: A's claim settles A's only.
+    let ts = "2026-01-01T00:00:00+00:00";
+    h.sql(&format!("UPDATE node_dispatch SET lease_expires_at = '{ts}';")).unwrap();
+    for (org, tag) in [(DEFAULT_ORG, "a"), (ORG_B, "b")] {
+        h.sql(&format!(
+            "INSERT INTO node_claim_ops (org_id, node, op_id, identity, issued_at, state, reason, created_at, \
+             updated_at, fence_expires_at) VALUES ('{org}', '{NODE_A}', 'op-1', 'builder-1', 1, 'no_claim', 'idle', \
+             '{ts}', '{ts}', 9); \
+             INSERT INTO node_dispatch (org_id, id, node, agent, backend, prompt, cwd, timeout_s, status, attempts, \
+             created_by, created_at, updated_at) VALUES ('{org}', 'nd-00000000000000{tag}7', '{NODE_A}', \
+             'builder-1', 'command', 'p', '/srv', 60, 'finished', 1, 'lead-1', '{ts}', '{ts}'); \
+             INSERT INTO node_command_notice (org_id, item_id, attempt, terminal, owner_agent, body, created_at) \
+             VALUES ('{org}', 'nd-00000000000000{tag}7', 1, 'finished', 'lead-1', 'done', '{ts}');"
+        ))
+        .unwrap();
+    }
+    let of_b = || {
+        h.text(&format!(
+            "SELECT (SELECT COUNT(*) FROM node_claim_ops WHERE org_id = '{ORG_B}') || ':' || \
+                    (SELECT COUNT(*) FROM node_command_notice WHERE org_id = '{ORG_B}' AND sent_at IS NULL) \
+                    || ':' || (SELECT status FROM node_dispatch WHERE id = '{b_item}') || ':' || \
+                    (SELECT node_id || COALESCE(retired_at, '') FROM nodes WHERE org_id = '{ORG_B}')"
+        ))
+    };
+    let before = of_b();
+    assert!(before.starts_with("1:1:claimed:"), "{before}");
+    let got = h.ok(&a, "node_claim", json!({ "node": NODE_A })).await;
+    assert!(got["item"].is_null(), "{got}");
+    assert_ne!(status(a_item), "claimed");
+    assert_eq!(h.count("SELECT COUNT(*) FROM node_claim_ops WHERE org_id = 'default'"), 0);
+    let owed = "SELECT COUNT(*) FROM node_command_notice WHERE org_id = 'default' AND sent_at IS NULL";
+    assert_eq!(h.count(owed), 0);
+    assert_eq!(of_b(), before);
+
+    // Retire and forget in A leave B's node, and its owner, at work.
+    for action in ["node_retire", "node_forget"] {
+        h.manage(&human(), action, json!({ "node": NODE_A, "reason": "x" })).await.unwrap();
+        assert_eq!(of_b(), before, "{action}");
+        h.ok(&b, "node_heartbeat", json!({ "node": NODE_A })).await;
+    }
+    let e = h.call(&a, "node_heartbeat", json!({ "node": NODE_A })).await.unwrap_err();
+    assert_eq!(e.code(), "not_found", "{e:?}");
+    h.ok(&b, "node_claim", json!({ "node": NODE_A })).await;
+    assert_ne!(status(b_item), "claimed", "B's own claim settles B's lapsed lease");
 }
 
 /// A suspended organization's owed notices are skipped, not attempted (the

@@ -1104,8 +1104,7 @@ mod tests {
     fn base() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         // `agents` keyed by `(org_id, label)` here, so one label can exist in two
-        // organizations (the hub-wide key the real table keeps until I8a/I9
-        // forbids that; the triggers must not depend on it).
+        // organizations, as in the real table since I8a.
         conn.execute_batch(
             "CREATE TABLE agents (label TEXT NOT NULL, org_id TEXT NOT NULL DEFAULT 'default',
                                   created_at TEXT NOT NULL, PRIMARY KEY (org_id, label));
