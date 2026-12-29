@@ -22,7 +22,7 @@
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
-use crate::legacy_identity as fx;
+use super::legacy_identity as fx;
 
 /// One reference of the I5b parts, as its argument spells it.
 #[derive(Debug, Clone)]

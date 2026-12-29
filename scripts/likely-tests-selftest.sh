@@ -88,4 +88,31 @@ check 'a crate with only a binary uses its bin unit tests' \
   crates/cli/src/run.rs
 check 'a docs change picks nothing' '' docs/guide.md
 
+# Merged tests/it/<mod>.rs layout (#3306): edits, shared helpers, owned subdirs,
+# and guards inside tests/it/ narrow to `--test it` + module prefix filter.
+git -C "$repo" checkout -q --detach "$base"
+put crates/c/src/lib.rs 'pub fn f() {}'
+put crates/c/tests/it/main.rs 'mod edited; mod helper_user; mod owned; mod c_guard;'
+put crates/c/tests/it/edited.rs '#[test] fn t() {}'
+put crates/c/tests/it/helper_user.rs '#[path = "../common/util.rs"] mod util;'
+put crates/c/tests/common/util.rs 'pub fn u() {}'
+put crates/c/tests/it/owned.rs 'mod part;'
+put crates/c/tests/it/owned/part.rs 'pub fn p() {}'
+put crates/c/tests/it/c_guard.rs 'fn scan() {}'
+commit
+base=$(git -C "$repo" rev-parse HEAD)
+
+check 'merged tests/it/ edited module narrows to --test it and module prefix' \
+  '--test it -E (binary_id(c::it) & test(/^edited::/))' \
+  crates/c/tests/it/edited.rs
+check 'merged tests/it/ shared helper picks its user module' \
+  '--test it -E (binary_id(c::it) & test(/^helper_user::/))' \
+  crates/c/tests/common/util.rs
+check 'merged tests/it/<mod>/ subdir picks its owner module' \
+  '--test it -E (binary_id(c::it) & test(/^owned::/))' \
+  crates/c/tests/it/owned/part.rs
+check 'merged tests/it/*_guard.rs runs on src/ edits alongside legacy guards' \
+  "--test it --test tree_guard --lib -E binary_id(a::tree_guard) | (binary_id(c::it) & test(/^c_guard::/)) | $(unit c lib tests)" \
+  crates/c/src/lib.rs
+
 exit "$fail"

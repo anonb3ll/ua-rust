@@ -1,4 +1,4 @@
-# Label-key ratchet baseline (crates/ua-store/tests/label_key_guard.rs,
+# Label-key ratchet baseline (crates/ua-store/tests/it/label_key_guard.rs,
 # docs/store.md "Label-key ratchet"). One line per file and category:
 #   <category> <crate>/<path under the crate> <count>
 # A file not listed has a baseline of 0. Counts may only go down: when a

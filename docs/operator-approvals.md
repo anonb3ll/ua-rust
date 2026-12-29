@@ -401,7 +401,7 @@ Rules for mobile push and deep links:
 
 ### 4.1 Guarded egress via `ua_ingress::Outbound`
 
-Per `AGENTS.md:27` and `tests/ingress_guard.rs`, all outbound HTTP calls must
+Per `AGENTS.md:27` and `tests/it/ingress_guard.rs`, all outbound HTTP calls must
 route through `ua_ingress::Outbound` with named policies in
 `crates/ua-ingress/src/policy.rs`. Every client inherits `no_proxy()`
 (`crates/ua-ingress/src/outbound.rs:517`), DNS-connect-time address
@@ -531,7 +531,7 @@ Each implementation slice (S1–S4) must include focused tests covering:
    whose JWT `serviceurl` claim disagrees with `activity.serviceUrl` — return
    `401` before DB writes; attacker-supplied `serviceUrl`, non-allow-listed Web
    Push hosts, and private/loopback/cloud-metadata endpoints are refused by
-   `ua_ingress::Outbound` and verified by `tests/ingress_guard.rs`.
+   `ua_ingress::Outbound` and verified by `tests/it/ingress_guard.rs`.
 4. **Zero-secret push payloads & VAPID rotation:** Unit tests assert that
    mobile push payloads contain no tool argument values, diffs, or secret keys,
    and that rotating VAPID keys invalidates stored subscriptions and surfaces a
@@ -543,7 +543,7 @@ Each implementation slice (S1–S4) must include focused tests covering:
 6. **Multi-org isolation:** Default-org webhook/Slack/Teams/push destinations
    never receive non-default-org approval alerts, and foreign-org callbacks
    answer `not_found`.
-7. **Evidence bundle compatibility:** `tests/evidence_bundle.rs`
+7. **Evidence bundle compatibility:** `tests/it/evidence_bundle.rs`
    (`every_hub_channel_is_classified_for_egress`) passes and offline
    `ua evidence verify --bundle` verifies `agent.approval.resolved` receipts
    carrying `transport = "ui"`, `"slack"`, and `"teams"`.

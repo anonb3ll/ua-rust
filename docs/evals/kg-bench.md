@@ -2,7 +2,7 @@
 
 `ua kg bench` measures the knowledge layer against the floors in
 [knowledge-graph.md, Evaluation](../knowledge-graph.md#evaluation). The
-checked-in fixture is a CI gate (`crates/ua-tools/tests/kg_bench.rs`); a run
+checked-in fixture is a CI gate (`crates/ua-tools/tests/it/kg_bench.rs`); a run
 below a floor in `crates/ua-tools/bench/kg/floor.json` fails it.
 
 Run `ua kg bench` directly (or the `kg_bench` example):
@@ -57,7 +57,7 @@ for the `latency` section against the same `p95 <= 150 ms` floor.
   `primary_service` (`Project -> Service`, cardinality one, no auto-accept)
   and `linked_thing` (`Thing -> Thing`, cardinality one, auto-accept). The
   ontology tools do not expose `auto_accept` yet, so the harness seeds these
-  rows the way `tests/kg_facts.rs` seeds predicates.
+  rows the way `tests/it/kg_facts.rs` seeds predicates.
 - `questions`: read with `kg_facts` as `reader` (a fixture actor or
   `operator`). `kind` is `world_at` (needs `at`) or `as_of` (gives `at` or
   `at_fact`, whose fixture fact id supplies its first assertion's

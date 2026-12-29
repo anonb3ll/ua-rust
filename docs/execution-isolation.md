@@ -57,7 +57,7 @@ Test-only and example-only helpers (`crates/ua-server/examples/bench_mixed.rs:13
 | **`#3271` (hub service -> `ua-hub` user)** | **Hard prerequisite for `#3396` acceptance** (not a parallel neighbor) | While the hub and interactive agents share the owner's OS user, no worker isolation test can pass "worker cannot read hub state". `#3271` also establishes the shared-vault ACL and offsite-backup read scope; `ua-agent` / `ua-worker` must **never** be added to the vault ACL or backup read groups. |
 | **`#3279` (harness sandbox trial, ends 2027-01-07)** | **Defense-in-depth input only** | Supplies per-harness sandbox posture rows (`sandbox_codex`, `sandbox_claude_code` in `crates/ua-cli/src/ops/posture.rs`). A harness's internal sandbox (bubblewrap/Seatbelt) is never the hub's trust boundary; the boundary is the OS user + cgroup + unit the hub/node launches it in. |
 | **`#3319` (recovery & build resource caps)** | **Supplies cgroup v2 ceilings** | Provides `MemoryMax=`, `CPUQuota=`, `TasksMax=`, and slice ceilings applied to `ua-runs.slice` and `ua-run@.service` so runaway builds cannot starve the hub or OOM-kill sibling services. |
-| **`#3418` (single isolated launcher + spawn guard)** | **Implementation companion** | Enforces the architectural invariant that all untrusted spawns route through one launcher module (`ua_tools::launcher`) with a CI ratchet test modeled on `crates/ua-ingress/tests/ingress_guard.rs`. |
+| **`#3418` (single isolated launcher + spawn guard)** | **Implementation companion** | Enforces the architectural invariant that all untrusted spawns route through one launcher module (`ua_tools::launcher`) with a CI ratchet test modeled on `crates/ua-ingress/tests/it/ingress_guard.rs`. |
 | **`#3401` (hosted capacity benchmarks)** | **Overhead measurement consumer** | Measures unit-launch latency and cgroup overhead on the 4-core desktop and Debian 13 VM before enabling per-call units on high-frequency workspace commands. |
 
 Design and CI-only guard tests (`#3418` baseline) can proceed now with **zero
@@ -238,8 +238,8 @@ Companion task `#3418` introduces:
    execution) goes through a single trait/module that owns `env_clear()`,
    cgroup/unit dispatch, per-run socket/grant hand-off, `isolation_unavailable`
    fail-closed handling, and `StopUnit` cancellation.
-2. **Compile-time / source-ratchet CI test (`crates/ua-tools/tests/spawn_guard.rs`):**
-   Modeled directly on `crates/ua-ingress/tests/ingress_guard.rs`:
+2. **Compile-time / source-ratchet CI test (`crates/ua-tools/tests/it/spawn_guard.rs`):**
+   Modeled directly on `crates/ua-ingress/tests/it/ingress_guard.rs`:
    - Scans every non-test source file across all workspace crates for
      `std::process::Command`, `tokio::process::Command`, and `Command::new(`.
    - Compares each **file's** exact count against a checked-in per-file
@@ -270,7 +270,7 @@ PR.
 | **M7** | **Fail-closed no-fallback** | Stop `ua-node`, remove polkit rule, or break `ua-run@.service`; call `dispatch_task` and `run_cmd` under `executor = "node"` | Hub refuses with `isolation_unavailable` naming exact cause; zero subprocesses spawned as `ua-hub` |
 | **M8** | **Privilege bridge negative test (A10)** | As `ua-node`, call D-Bus `StartTransientUnit("ua-run@<id>.service", User=root)`, `StartUnit("other.service")`, and `SetUnitProperties` on a live run unit | All three refused by systemd/polkit (`AccessDenied` / unit not pristine); proves polkit grant is not root-equivalent |
 | **M9** | **`ua doctor` posture & hash-drift matrix** | Unit + host tests for `ops/posture.rs`: isolated `node` mode, non-dev `in-process` switch, equal hub/worker UIDs, allowlisted RR5, and modified `50-ua-node.rules` or `ua-run@.service` template hash | Isolated mode: `exec_posture = PASS` (listing RR5 explicitly); non-dev `in-process`, equal UIDs, or polkit/template hash drift: `FAIL`; dev profile: `WARN` |
-| **M10** | **Spawn-guard CI ratchet (`#3418`)** | Run `cargo test -p ua-tools --test spawn_guard` with a synthetic extra `Command::new` added to a non-launcher file | Test fails naming exact `file:line`; passes cleanly only when all non-allowlisted spawns go through `launcher.rs` |
+| **M10** | **Spawn-guard CI ratchet (`#3418`)** | Run `cargo test -p ua-tools --test it spawn_guard::` with a synthetic extra `Command::new` added to a non-launcher file | Test fails naming exact `file:line`; passes cleanly only when all non-allowlisted spawns go through `launcher.rs` |
 
 ## 5. Launch overhead measurement note (for `#3401`)
 
@@ -325,7 +325,7 @@ desktop and the Debian 13 CI VM (recorded under `#3401`):
 | Slice | Scope | Tier & gates |
 | --- | --- | --- |
 | **S0 (this document)** | Reconciled `#3396` / `#3418` design and synthetic acceptance matrix (`docs/execution-isolation.md`). Zero code, unit, or live host changes. | **Green tier** (docs only; CTO + maintainer review). |
-| **S1 (`#3418` per-file guard baseline + explicit `WARN` list)** | Add `crates/ua-tools/tests/spawn_guard.rs` ratchet pinned to exact per-file `b33c9cb9` counts with written allowlist reasons (including `crates/ua-memory/src/bench.rs`); extend today's `ua doctor` `exec_posture` `WARN` to name every active unisolated spawn path without failing current installs or update rehearsals. | **Green tier** (CI test + diagnostic wording only; CTO + maintainer review). |
+| **S1 (`#3418` per-file guard baseline + explicit `WARN` list)** | Add `crates/ua-tools/tests/it/spawn_guard.rs` ratchet pinned to exact per-file `b33c9cb9` counts with written allowlist reasons (including `crates/ua-memory/src/bench.rs`); extend today's `ua doctor` `exec_posture` `WARN` to name every active unisolated spawn path without failing current installs or update rehearsals. | **Green tier** (CI test + diagnostic wording only; CTO + maintainer review). |
 | **S2 (template units, polkit rule, `ua-node`, `ua shim` — `executor.md` S1/S4/S5/S6)** | Unix socket listeners, `uan_` node credential, `ua-node` daemon, root-owned `ua-run@`/`ua-mcp@` templates with `#3319` cgroup ceilings, `50-ua-node.rules`, `ua shim`, `SO_PEERPIDFD`, and host test **A10** (`M8`). | **Red tier** (authority + systemd/polkit + credentials): CTO read, maintainer read, and owner exact-head go. |
 | **S3 (isolated launcher cutover + `deployment_profile` / `exec_posture` FAIL — `executor.md` S7/S8a/S9)** | Route `dispatch`, `workspace`, `mcp/gateway`, and local-node execution through `ua_tools::launcher` with fail-closed `isolation_unavailable` (zero fallback); introduce the `deployment_profile` config key and default in `config.rs` and promote non-dev unisolated posture / polkit-or-unit hash drift to `ua doctor` `FAIL`; lower per-file `spawn_guard` baseline to trusted allowlist + RR5; run `M1`–`M10` on Debian 13 CI VM and measure `#3401` launch overhead. | **Red tier** (config posture default + secrets + execution boundary): CTO read, maintainer read, and owner exact-head go. |
 | **S4 (live host adoption)** | Only after `#3271` (`ua-hub` account + vault/backup ACL separation) is live and verified; deploy units and run `M1`–`M9` on target host. | **Red tier** (live host units & safety boundary): explicit owner go. |

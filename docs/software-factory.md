@@ -56,6 +56,8 @@ the same entry points that operators and agents use.
    hidden records. The boundary being checked is the one stated in the
    [organization contract](organization.md#contract), including its
    [two-organization acceptance matrix](organization.md#10-two-organization-acceptance).
+   The [personal task proposal](personal-tasks.md) describes the separate
+   hidden-task control and its disclosure limits.
 5. **Verify independently.** An authorized auditor on another machine can
    trace the artifact to the task, handoff, approval, applicable policy, run
    attempt, and checks at the reviewed revision. Use the

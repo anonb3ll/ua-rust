@@ -12,7 +12,7 @@ readme.workspace = true
 
 # Depends on ua-core, ua-store and third-party crates only. ua-tools and
 # ua-server may depend on this crate, never the other way
-# (tests/dependencies.rs).
+# (tests/it/dependencies.rs).
 [dependencies]
 ua-core.workspace = true
 # The inbound-delivery table: schema parts and write transactions.
@@ -32,7 +32,7 @@ rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-platform-verifier = "0.7"
 
-# Dev-only: manifest parsing and tempdir fixtures for tests/ingress_guard.rs.
+# Dev-only: manifest parsing and tempdir fixtures for tests/it/ingress_guard.rs.
 # Both crates are already in Cargo.lock.
 [dev-dependencies]
 tempfile.workspace = true

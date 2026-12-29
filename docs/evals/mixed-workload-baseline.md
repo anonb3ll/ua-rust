@@ -10,7 +10,7 @@ There are two parts:
 
 | Part | Where | Gate |
 |---|---|---|
-| Repeatable work bounds on the hot reads | `crates/ua-server/tests/hot_query_work.rs` | Yes: an ordinary test, run by `ci` |
+| Repeatable work bounds on the hot reads | `crates/ua-server/tests/it/hot_query_work.rs` | Yes: an ordinary test, run by `ci` |
 | Wall-clock load numbers | `crates/ua-server/examples/bench_mixed.rs`, workflow `bench-mixed` | No: a same-host comparison only |
 
 ## The workload

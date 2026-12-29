@@ -9,7 +9,7 @@
 //! for the codex surface, and `json.dumps(indent=2, sort_keys=True)` (ASCII
 //! escapes included) for the JSON surfaces. Golden fixtures rendered by the
 //! Python module (`scripts/harness_config_fixtures.py`) pin this in
-//! `crates/ua-tools/tests/harness_config.rs`.
+//! `crates/ua-tools/tests/it/harness_config.rs`.
 //!
 //! Validation follows the Python hub too (`normalize_bundle`): the same
 //! limits, the same accepted spellings (`serverUrl`, `auth_type`, `content`)

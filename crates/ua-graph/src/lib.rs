@@ -10,7 +10,7 @@
 //!   `shortest_path`, and `seed_expand` Personalized PageRank ([`query`]).
 //!
 //! Depends on `ua-core` and `ua-store` only; never on `ua-org` or the tool
-//! registry (`tests/dependencies.rs`). Authority checks run in `ua-tools`
+//! registry (`tests/it/dependencies.rs`). Authority checks run in `ua-tools`
 //! (`families/graph_store.rs`) before calling here.
 
 pub mod code_links;

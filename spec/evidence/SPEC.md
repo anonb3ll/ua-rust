@@ -751,7 +751,7 @@ A *core verifier* implements §1 to §9 and reports results as §9 requires.
 The reference verifier is a core verifier plus §10.
 
 `crates/ua-verify` is held to a directional leaf boundary enforced by
-`crates/ua-verify/tests/boundary.rs` with `cargo metadata`: `ua-verify`
+`crates/ua-verify/tests/it/boundary.rs` with `cargo metadata`: `ua-verify`
 depends on no workspace crate, no database, and no network stack (only on
 JSON, hashing, Ed25519, base64, hex and time crates), so it ships and
 verifies alone; `ua-store` delegates offline verification to `ua-verify`
@@ -1095,8 +1095,11 @@ optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
     `run_attempt_mismatch` (disagreeing or malformed tuple across merge,
     authorization, and revision).
   - `missing-legacy` (`independently_verified: false`): unbound historical or
-    non-dispatch merge, no released artifact, or a `v1`–`v4` time-inferred
-    bundle (`inferred_pre_v5_bundle`).
+    non-dispatch merge, no released artifact, a `v5` bundle containing artifacts
+    with no merge row (`unbound_non_dispatch_artifact` — release bundles
+    verified under `--require-proven-match` are expected to carry a
+    hash-verified hub merge row), or a `v1`–`v4` time-inferred bundle
+    (`inferred_pre_v5_bundle`).
 - **`--require-proven-match`:** Any `mismatch` on either `policy_trace` or
   `attempt_trace` exits `1` (`Refused`); otherwise exit `0` requires BOTH
   `policy_trace` AND `attempt_trace` to be `proven-match`. Any `hub-assertion`

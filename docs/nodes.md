@@ -352,7 +352,7 @@ its own render. The Rust renderer therefore produces exactly the bytes of the
 Python hub's renderer: the same placeholders and fallbacks, the same TOML
 lines, and `json.dumps(indent=2, sort_keys=True)` with ASCII escapes for JSON
 surfaces. `crates/ua-tools/tests/fixtures/harness_config/` holds bundles
-rendered by the Python module; `crates/ua-tools/tests/harness_config.rs`
+rendered by the Python module; `crates/ua-tools/tests/it/harness_config.rs`
 asserts byte equality for every surface. To regenerate them, run
 `scripts/harness_config_fixtures.py` with the Python hub's interpreter and
 `--python-src` pointing at its source tree.

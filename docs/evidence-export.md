@@ -313,7 +313,7 @@ creation and completion ids; task assignment and claims (who delegated a task,
 to whom, and which agent claimed it); session reaping; the evidence key store
 and checkpoint events. Every other hub family is classified as a stub family,
 and client payloads (`sdk.*`, `agent.log`) and unknown channels are never exported
-in clear. `tests/evidence_bundle.rs`
+in clear. `tests/it/evidence_bundle.rs`
 (`every_hub_channel_is_classified_for_egress`) fails when the code emits a hub
 channel literal the table does not classify.
 

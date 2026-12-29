@@ -5,7 +5,7 @@ symbol, how well `fs_change_impact` finds what a change reaches, how well
 `fs_contracts` finds the calls between two repositories, whether
 `fs_search_symbols` finds a declaration by words, and what the index and the
 answers cost. The checked-in fixture is a
-CI gate (`crates/ua-tools/tests/code_bench.rs`): a run below
+CI gate (`crates/ua-tools/tests/it/code_bench.rs`): a run below
 `crates/ua-tools/bench/code/floor.json` in any language fails it.
 
 ```text

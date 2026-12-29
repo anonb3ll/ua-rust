@@ -560,13 +560,13 @@ names both may choose.
 | 23 | Update a row's `org_id` directly in SQL | refused by the immutability trigger; the row and its ledger chain are unchanged |
 
 **Executable scorecard.** Each row above is one named check in
-`crates/ua-server/tests/two_org_matrix.rs`, scored against
+`crates/ua-server/tests/it/two_org_matrix.rs`, scored against
 `crates/ua-server/tests/fixtures/two_org_matrix.txt` (`#2792`, slice L1). The
 fixture, not this table, records what passes at a given commit: the test fails
 on any difference from it, and a row moves to `pass` only in the change that
 makes it pass. Current scorecard: 19 pass (rows 4–16, 18–23), 4 fail (rows 1,
 2, 3, 17) and 0 not-built. Run it with
-`cargo test -p ua-server --test two_org_matrix -- --nocapture` for the
+`cargo test -p ua-server --test it two_org_matrix:: -- --nocapture` for the
 measured reason of each line. Notes on the measured checks:
 - The suspension refusal code is `organization_suspended` (row 10).
 - Organization B's owners can manage B's members, offices and webhook secrets
@@ -574,7 +574,7 @@ measured reason of each line. Notes on the measured checks:
   `github_credential_set`); rows 11 and 16 verify tool/authz-layer enforcement
   in the matrix, and real-session Control Center/HTTP membership-profile
   resolution for non-default-org owners and admins landed in `#3084`
-  (pinned in `crates/ua-server/tests/login.rs`).
+  (pinned in `crates/ua-server/tests/it/login.rs`).
 - Row 12 verifies two-organization `backup_database` + pinned
   `restore_database` + ledger verification + reopen on the current schema;
   pre-migration schema upgrade rehearsal is covered in `ua-tools` migration
@@ -635,7 +635,7 @@ token issuance off until these proofs pass.
   `deliverable_revisions`.
 - `ua_core::DEFAULT_ORG`.
 - The importer exclusion: `org_id` is never mapped by column name.
-- The classification test (`crates/ua-tools/tests/org_classification.rs`,
+- The classification test (`crates/ua-tools/tests/it/org_classification.rs`,
   until `ua-org` exists). It uses the classes in
   [Scoping per subsystem](#scoping-per-subsystem), plus `schema_procedures`
   as a hub table. **The test is the authority on classification**; the table
@@ -681,7 +681,7 @@ token issuance off until these proofs pass.
 
 - `Caller.org_id` (a serialized caller without it reads as the default)
   and `Caller::system_for(org_id)`, with `Caller::system()` in the default
-  organization. A source test (`crates/ua-core/tests/org_guard.rs`, over
+  organization. A source test (`crates/ua-core/tests/it/org_guard.rs`, over
   every crate's non-test source) fails if a `Caller` literal, an
   `EventInput`, or an `.org_id =` assignment names any organization but
   `DEFAULT_ORG` (a caller's organization included), or if anything calls
@@ -715,7 +715,7 @@ token issuance off until these proofs pass.
   profile as authority, which this design forbids; they are marked, and kept
   only to preserve behaviour. The operator, dispatch, hub-view and mailbox
   predicates delegate to `authz`, and ua-memory's human check goes through
-  it. A guard test (`crates/ua-core/tests/authz_guard.rs`) holds per-crate
+  it. A guard test (`crates/ua-core/tests/it/authz_guard.rs`) holds per-crate
   counts of the remaining ad-hoc checks (`is_human` definitions and calls,
   `is_lifecycle_operator` calls, `fn is_operator…`, profile comparisons and
   matches, profile-as-authority uses, `ActorKind` comparisons and matches,
@@ -830,7 +830,7 @@ token issuance off until these proofs pass.
   the bindings of the organization they act for: the delivery's (by its
   verified secret), the poll's, or the task's. The
   Python importer explicitly writes legacy bindings to `default`.
-  `crates/ua-tools/tests/project_bindings_tenant.rs` holds
+  `crates/ua-tools/tests/it/project_bindings_tenant.rs` holds
   another organization's binding of the same project and checks that none
   of these lookups reads it. The `project.repo.bound` and
   `project.repo.unbound` events are `ORG-EVENT-DEFAULT` sites whose payloads
@@ -877,7 +877,7 @@ token issuance off until these proofs pass.
   the default organization's cursors. It had no `org_id` until slice I5c
   (`identity.v1.tools.messaging`), which gives it one, every row in
   `default`; its key moves to `(org_id, agent_id, channel, topic)` in I8c.
-  `crates/ua-tools/tests/notify_tenant.rs` holds the upgrade and the
+  `crates/ua-tools/tests/it/notify_tenant.rs` holds the upgrade and the
   isolation tests.
 - The harness config family applies the standalone procedure
   `harness_config.v3.tenant_keys` to rebuild `harness_config_bundles` around
@@ -945,7 +945,7 @@ token issuance off until these proofs pass.
   row instead (`run:<routine_runs.id>`, also in the dedupe key), with the
   originator `system`. (An earlier build recorded `sha256:<digest>`; those
   events stay in the chain.) The importer copies none of these tables.
-  `crates/ua-tools/tests/routines_tenant.rs` holds the upgrade and the
+  `crates/ua-tools/tests/it/routines_tenant.rs` holds the upgrade and the
   isolation tests.
 - The plans tables: `organization.v1.tools.plans` gives `plans`,
   `plan_steps` and `plan_checkpoints` their `org_id` and triggers, and
@@ -971,7 +971,7 @@ token issuance off until these proofs pass.
   `closed`), so none of it reaches the default organization's ledger; the
   payload keeps its shape. The other fields are ids, counts, step indexes
   and enumerated statuses. The importer writes legacy plans,
-  steps and checkpoints to `default`. `crates/ua-tools/tests/plans_tenant.rs`
+  steps and checkpoints to `default`. `crates/ua-tools/tests/it/plans_tenant.rs`
   holds the upgrade and the isolation tests.
 - The autonomous-cycle tables: `organization.v1.tools.cycles` gives
   `autonomous_cycles`, `autonomous_cycle_transitions` and
@@ -999,7 +999,7 @@ token issuance off until these proofs pass.
   kill reasons, capability names and the acting agent) is `null`, and the
   event is attributed to the caller's own label, never to the agent a system
   or anonymous caller claims. The importer copies none of these tables.
-  `crates/ua-tools/tests/cycles_tenant.rs` holds the upgrade and the
+  `crates/ua-tools/tests/it/cycles_tenant.rs` holds the upgrade and the
   isolation tests.
 - The approval queue: `organization.v1.tools.approvals` gives `approvals`
   its `org_id` and triggers, and `approvals.v3.org_indexes` adds indexes led
@@ -1060,7 +1060,7 @@ token issuance off until these proofs pass.
   organization (the caller's) since `policy_authorizations` converted (the
   policy authorizations below), so another organization's requester label
   is `null` and the `originator` is `system`. The importer
-  writes legacy approvals to `default`. `crates/ua-tools/tests/approvals_tenant.rs`
+  writes legacy approvals to `default`. `crates/ua-tools/tests/it/approvals_tenant.rs`
   holds the upgrade and the isolation tests.
 - The core task tables: `organization.v1.tools.tasks` gives `tasks`,
   `task_dependencies`, `task_comments` and `task_comment_threads` their
@@ -1165,7 +1165,7 @@ token issuance off until these proofs pass.
     (`delegations` below), so it never falls back to the default one.
   - The importer writes legacy tasks, dependencies, comments and threads to
     `default`. A routine fire in another organization now creates its task
-    there. `crates/ua-tools/tests/tasks_tenant.rs` holds the upgrade and the
+    there. `crates/ua-tools/tests/it/tasks_tenant.rs` holds the upgrade and the
     isolation tests.
 - The task workflow and hold tables: `organization.v1.tools.continuity`
   gives `task_workflow`, `task_checks` and `review_ready_notices` their
@@ -1206,7 +1206,7 @@ token issuance off until these proofs pass.
   originator is `system`); workflow goals and focus never reach an event. The importer writes legacy
   workflow records, checks, holds and members to `default`; its
   active-hold clash probe stays hub-wide, because the one-active-hold index
-  is. `crates/ua-tools/tests/continuity_tenant.rs` holds the upgrade and the
+  is. `crates/ua-tools/tests/it/continuity_tenant.rs` holds the upgrade and the
   isolation tests.
 - The delegations table: `organization.v1.tools.delegation` gives
   `delegations` its `org_id` and triggers, and `delegation.v2.org_scope`
@@ -1258,7 +1258,7 @@ token issuance off until these proofs pass.
   `dispatch_runs.delegation_id` and the messaging tables' `delegation_id`
   are passive references that no code follows into `delegations`. The
   importer writes legacy delegations to `default` and never copies a
-  source `org_id`. `crates/ua-tools/tests/delegation_tenant.rs` holds the
+  source `org_id`. `crates/ua-tools/tests/it/delegation_tenant.rs` holds the
   upgrade and the isolation tests.
 - The goal and work-proposal tables: `organization.v1.tools.goals` gives
   `goals` and `task_goal_links` their `org_id` and triggers, and
@@ -1326,7 +1326,7 @@ token issuance off until these proofs pass.
   default organization's links are `serves_goal` graph edges, not
   `task_goal_links` rows ([graph.md](graph.md#c2-slice-b-task_goal_links--serves_goal));
   other organizations keep the table until #2790.
-  `crates/ua-tools/tests/goals_tenant.rs` holds the upgrade and the
+  `crates/ua-tools/tests/it/goals_tenant.rs` holds the upgrade and the
   isolation tests.
 - The managed-secret store and per-organization GitHub credentials: the
   standalone procedure `managed_secrets.v2.tenant_keys` rebuilds
@@ -1426,7 +1426,7 @@ token issuance off until these proofs pass.
   `crates/ua-tools/src/families/github/org_automation_tests.rs` holds
   the per-organization automation tests. The importer has
   no managed-secret mapping (the Python hub kept none), so it writes nothing
-  here. `crates/ua-tools/tests/managed_secrets_tenant.rs` holds the upgrade,
+  here. `crates/ua-tools/tests/it/managed_secrets_tenant.rs` holds the upgrade,
   isolation, authority and leak tests.
 - Policy authorizations: `organization.v1.tools.policy_authorizations`
   gives `policy_authorizations` its `org_id` and triggers, and
@@ -1472,7 +1472,7 @@ token issuance off until these proofs pass.
   the UI write through the registry (`page_view`, `page_reads`) and read
   none. There is no retention sweep of `tool_calls`; one added later must
   either run per organization or be hub-wide by design and say so.
-  `crates/ua-tools/tests/policy_toolcalls_tenant.rs` holds the upgrade and
+  `crates/ua-tools/tests/it/policy_toolcalls_tenant.rs` holds the upgrade and
   the isolation tests for both tables.
 - The memory tables: `organization.v1.memory` gives `memory`,
   `memory_versions` and `memory_embeddings` `org_id` and the organization
@@ -1532,7 +1532,7 @@ token issuance off until these proofs pass.
   organization's or another owner's hidden notes never shift a visible note's
   lexical `score`, `explanation.lexical`, or order. The vector scan has no
   shared index state (vectors are read per organization), so it leaks nothing.
-  `crates/ua-tools/tests/memory_tenant.rs` holds the upgrade, isolation,
+  `crates/ua-tools/tests/it/memory_tenant.rs` holds the upgrade, isolation,
   semantic-search, idempotency, unknown-organization and ledger tests.
 - The mailbox and the relay: `organization.v1.tools.messaging` gives
   `message_index` and `message_reads` their `org_id` and triggers, and
@@ -1637,7 +1637,7 @@ token issuance off until these proofs pass.
     one. Another organization's relay event would carry no target, reason
     or error text and use `system`.
   - The importer writes legacy messages and receipts to `default`.
-    `crates/ua-tools/tests/messaging_tenant.rs` holds the upgrade, the
+    `crates/ua-tools/tests/it/messaging_tenant.rs` holds the upgrade, the
     isolation through every reading tool, the session refusals, mail to a
     label registered elsewhere, the ledger redaction (message and
     conversation-handoff events, dedupe keys included), a legacy draft
@@ -1781,7 +1781,7 @@ token issuance off until these proofs pass.
   restricts neither), which is why the payload is reduced. The provider
   account health keeps another organization's run id and quota line out of
   its row and its events. The importer writes legacy nodes to `default`.
-  `crates/ua-tools/tests/nodes_tenant.rs` holds the upgrade (nothing
+  `crates/ua-tools/tests/it/nodes_tenant.rs` holds the upgrade (nothing
   dropped, rowids, view and launch-key uniqueness kept, the interrupted
   rebuild), isolation through every read path, cross-organization refusal
   with missing-node parity, the node-token claim test, the launch and
@@ -1868,7 +1868,7 @@ token issuance off until these proofs pass.
   `idempotency_keys` (`FROM`, `JOIN`, `UPDATE`, any case, across `\` line
   continuations) without naming `org_id`; only the rebuild's three
   whole-table statements are exempt, each named, and a stale exemption
-  fails too. `crates/ua-tools/tests/idempotency_tenant.rs` holds the
+  fails too. `crates/ua-tools/tests/it/idempotency_tenant.rs` holds the
   upgrade (placement by prefix, an organization id with `/`, an unknown and
   an ambiguous prefix, every byte and rowid kept, index, trigger and view
   kept, the doctor count, no ledger row), pre-upgrade replays through the
@@ -2141,14 +2141,14 @@ token issuance off until these proofs pass.
     every organization.
   - The importer writes legacy agents, tokens and handoff notes to
     `default` and never copies a source `org_id`.
-    `crates/ua-tools/tests/agents_tenant.rs` holds the upgrade (nothing
+    `crates/ua-tools/tests/it/agents_tenant.rs` holds the upgrade (nothing
     dropped, every row in `default`, triggers present, idempotent re-open),
     isolation through every read path with missing-row parity, the token
     resolution and mismatch refusal, the label namespace and hub recovery,
     the handoff, lifecycle, session-credential, wake and delegation
     behaviour per organization, the `node_reassign` refusal, the unknown
     and suspended refusals, the trigger checks, the ledger leak test and a
-    family insert guard; `crates/ua-server/tests/org_tokens.rs` checks the
+    family insert guard; `crates/ua-server/tests/it/org_tokens.rs` checks the
     HTTP path.
 - The insert guard ([guard 2](#organizationv1)): a test fails when an
   `INSERT` into a tenant table that carries its key does not name `org_id`,
@@ -2487,15 +2487,24 @@ still held that older list, in any order. A list somebody had changed was left
 alone. An older build does not know the name: an owner is refused again, as
 before.
 
-`org_settings_update` refuses (`no_approver`) a change of `allowed_profiles` or
-`approval_roles` after which no approver role would get a profile that allows
-`approval_resolve`. An organization that is already in that state, or was
-created with such a list, cannot repair it: the change itself waits for an
-approval, and a hub owner cannot decide another organization's approvals (task
-#3456). One more change can leave it there: the organization's own `approver`
-profile, which replaces the built-in one and cannot carry `approval_resolve`.
-`profile_definition_put` and `profile_definition_rollback` do not check for
-this (task #3458). Only a rehearsal store has a second organization today.
+`org_settings_update`, `org_create`, `profile_definition_put`, and
+`profile_definition_rollback` all refuse (`no_approver`) a resulting state
+after which no active member holding a role in `approval_roles` gets a profile
+that allows `approval_resolve` (tasks #3456, #3458). A role in `approval_roles`
+counts only when at least one active membership holds it and resolves (through
+its explicit profile if set, else its role ladder under `allowed_profiles` and
+the organization's profile overlay) to a profile carrying `approval_resolve`.
+An organization already locked out of approvals — including through a
+shadowing or corrupt `approver` profile override — can be repaired by a
+verified hub owner in the default organization via `org_approver_recover`,
+which is lockout-only (`not_locked_out` while any active decider exists) and
+strictly additive on `allowed_profiles` and/or `approval_roles` (for example,
+adding `coordinator` so the organization's own owner can delete a broken
+`approver` override through the working approval path and remove `coordinator`
+again). `org_approver_recover` writes an `agent.org.settings` event with
+originator `system` in the target organization (carrying no hub-owner label)
+and an IDs-only `agent.governance.hub_recovery` audit event in `default`.
+Only a rehearsal store has a second organization today.
 
 ## Authority checks
 
@@ -2858,7 +2867,7 @@ failing. Three guards:
    have applied, because trigger bodies insert too (the
    `memory_versions_capture` case above) and no Rust string shows them.
    It is in the tree (the insert guard in
-   `crates/ua-tools/tests/org_classification.rs`) for every tenant table that
+   `crates/ua-tools/tests/it/org_classification.rs`) for every tenant table that
    already carries its key; its table list is the classification's own. It
    reads source text, so it cannot see SQL whose table name is built at run
    time (`format!("INSERT INTO {table} …")`), and for `INSERT … SELECT` it
@@ -3418,7 +3427,7 @@ escaped text.
 
 Every table is classified, and a test over `sqlite_master` fails on any table
 missing from `ua-org`'s classification list. That list (today in
-`crates/ua-tools/tests/org_classification.rs`) is the authority; the table
+`crates/ua-tools/tests/it/org_classification.rs`) is the authority; the table
 below is kept in step with it. For every **tenant** table it also
 checks, through `PRAGMA table_info`, that `org_id` exists and is `NOT NULL`,
 and that its `org_exists` and `org_immutable` triggers exist.
@@ -3662,7 +3671,7 @@ such change does:
    (`approvals::ledger_originator`), and no unsalted digest of its text or
    keys (a guess could be confirmed against one); name a hub-generated id
    instead.
-9. **Tests**, after `crates/ua-tools/tests/code_tenant.rs`: an upgrade from a
+9. **Tests**, after `crates/ua-tools/tests/it/code_tenant.rs`: an upgrade from a
    database without the part (rows backfilled, triggers present) and an
    idempotent re-open; two organizations through every tool of the family,
    with the same key in both where the table has one; an unknown organization

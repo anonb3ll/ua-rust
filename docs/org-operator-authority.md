@@ -116,7 +116,7 @@ Every org-scoped write re-reads the owner's membership on the transaction that c
 
 ## Tests
 
-In `crates/ua-tools/tests/dispatch_kill_switch.rs`:
+In `crates/ua-tools/tests/it/dispatch_kill_switch.rs`:
 
 - `org_owner_toggles_its_own_org_switch_and_nothing_wider`:
   - The owner halts and clears its own organization, and the event goes on that organization's ledger.
