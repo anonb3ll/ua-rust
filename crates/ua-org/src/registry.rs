@@ -19,6 +19,8 @@
 //! grants or seats calls [`holds`] with the caller's verified id, never a
 //! comparison of labels.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
@@ -657,10 +659,91 @@ pub fn resolve_updated_allowed_profiles(
     Ok(merged)
 }
 
-/// Refuse settings under which nobody in `org` could decide an approval (task
-/// #3456): no role in the resulting `approval_roles` gets, under the resulting
-/// `allowed_profiles`, a profile that carries `approval_resolve`. Undoing such
-/// a change needs an approval itself. In the default organization the hub
+/// Load all active signing-in `(role, explicit_profile)` holders of `org`
+/// (tasks `#3456`, `#3458`).
+pub fn active_decider_holders(c: &Connection, org: &str) -> UaResult<Vec<(OrgRole, Option<String>)>> {
+    let raw = ua_store::people::active_membership_roles(c, org)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (role_str, profile) in raw {
+        if let Some(role) = OrgRole::parse(&role_str) {
+            out.push((role, profile));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether at least one active holder in `holders` holds a role in `roles`
+/// whose resolved profile (explicit valid membership profile if set, else the
+/// role ladder under `allowed`) allows `approval_resolve` under `(org_defs,
+/// corrupt)` (tasks `#3456`, `#3458`).
+pub fn has_decider_with_defs(
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    allowed: &[String],
+    roles: &[String],
+    holders: &[(OrgRole, Option<String>)],
+    org_defs: &BTreeMap<String, ua_core::ProfileDef>,
+    corrupt: &BTreeSet<String>,
+) -> bool {
+    let overlaid = catalog.with_org_overlay(org, org_defs, corrupt, allowed);
+    holders.iter().any(|(role, explicit_profile)| {
+        if !roles.iter().any(|r| r == role.as_str()) {
+            return false;
+        }
+        let profile = match explicit_profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match Profile::parse_org_assignable_id(raw) {
+                Ok(explicit)
+                    if explicit.org_assignable()
+                        && allowed.iter().any(|a| {
+                            Profile::parse_org_assignable_id(a.trim()).is_ok_and(|a| a == explicit)
+                        }) =>
+                {
+                    explicit
+                }
+                _ => crate::people::role_profile(*role, allowed),
+            },
+            None => crate::people::role_profile(*role, allowed),
+        };
+        overlaid.resolve_for_org(org, &profile).is_some_and(|p| p.allows_tool("approval_resolve"))
+    })
+}
+
+/// Refuse resulting `(allowed, roles, org_defs, corrupt)` state under which no
+/// active member in `org` could decide an approval (tasks `#3456`, `#3458`).
+/// In the default organization hub owners decide, whatever these lists say.
+pub fn require_a_decider_with_defs(
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    allowed: &[String],
+    roles: &[String],
+    holders: &[(OrgRole, Option<String>)],
+    org_defs: &BTreeMap<String, ua_core::ProfileDef>,
+    corrupt: &BTreeSet<String>,
+) -> UaResult<()> {
+    if org == ua_core::DEFAULT_ORG {
+        return Ok(());
+    }
+    if has_decider_with_defs(catalog, org, allowed, roles, holders, org_defs, corrupt) {
+        return Ok(());
+    }
+    Err(UaError::conflict_code(
+        "no_approver",
+        format!(
+            "nobody could decide this organization's approvals: under allowed_profiles [{}] no active \
+             member holding a role in approval_roles [{}] gets a profile that allows approval_resolve; \
+             keep \"approver\" or \"coordinator\" in allowed_profiles and an active holder in \
+             approval_roles; nothing was written",
+            allowed.join(", "),
+            roles.join(", ")
+        ),
+    ))
+}
+
+/// Refuse settings under which nobody in `org` could decide an approval (tasks
+/// `#3456`, `#3458`): no active member holding a role in the resulting
+/// `approval_roles` gets, under the resulting `allowed_profiles` and org
+/// profile definitions, a profile that carries `approval_resolve`. Undoing
+/// such a change needs an approval itself. In the default organization the hub
 /// owners decide, whatever these lists say.
 pub fn require_a_decider(
     c: &Connection,
@@ -680,26 +763,9 @@ pub fn require_a_decider(
         Some(requested) => validate_approver_roles(requested)?,
         None => SqliteOrg::new(c).approval_roles(org)?,
     };
+    let holders = active_decider_holders(c, org)?;
     let defs = ua_store::profiles::load_org_defs(c, org)?;
-    let catalog = catalog.with_org_overlay(org, &defs.defs, &defs.corrupt, &allowed);
-    let decides = roles.iter().filter_map(|r| OrgRole::parse(r)).any(|role| {
-        catalog
-            .resolve_for_org(org, &crate::people::role_profile(role, &allowed))
-            .is_some_and(|p| p.allows_tool("approval_resolve"))
-    });
-    if decides {
-        return Ok(());
-    }
-    Err(UaError::conflict_code(
-        "no_approver",
-        format!(
-            "nobody could decide this organization's approvals: under allowed_profiles [{}] no role in \
-             approval_roles [{}] gets a profile that allows approval_resolve; keep \"approver\" or \
-             \"coordinator\" in allowed_profiles and \"org_owner\" in approval_roles; nothing was written",
-            allowed.join(", "),
-            roles.join(", ")
-        ),
-    ))
+    require_a_decider_with_defs(catalog, org, &allowed, &roles, &holders, &defs.defs, &defs.corrupt)
 }
 
 /// Validate and canonicalize an organization's reusable approval pass tool

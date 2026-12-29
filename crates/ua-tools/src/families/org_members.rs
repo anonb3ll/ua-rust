@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::UaResult;
-use ua_org::members::{self, AddMember, CreateOrg};
+use ua_org::members::{self, AddMember, CreateOrg, RecoverOrgApprovers};
 
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -93,6 +93,19 @@ struct OrgStatusArgs {
     reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecoverApproversArgs {
+    /// Target non-default organization id (never `default`).
+    org_id: String,
+    /// Resulting `allowed_profiles` (strictly additive: must include every
+    /// currently allowed profile).
+    allowed_profiles: Option<Vec<String>>,
+    /// Resulting `approval_roles` (strictly additive: must include every
+    /// currently configured approval role).
+    approval_roles: Option<Vec<String>>,
+}
+
 async fn list(ctx: ToolCtx, _: ListArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let rows = ctx.hub.db().read_async(move |c| members::list(c, &caller)).await?;
@@ -136,7 +149,7 @@ async fn reactivate(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
 }
 
 async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
-    let caller = ctx.caller.clone();
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let input = CreateOrg {
         slug: a.slug,
         display_name: a.display_name,
@@ -144,7 +157,7 @@ async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
         owner_name: a.owner_name,
         allowed_profiles: a.allowed_profiles,
     };
-    ctx.hub.db().write_async(move |tx| members::create_org(tx, &caller, input)).await
+    ctx.hub.db().write_async(move |tx| members::create_org(tx, hub.profile_catalog(), &caller, input)).await
 }
 
 /// The prefix of the failure reason a suspension stops a run with.
@@ -189,6 +202,26 @@ async fn org_suspend(ctx: ToolCtx, a: OrgStatusArgs) -> UaResult<Value> {
 async fn org_reactivate(ctx: ToolCtx, a: OrgStatusArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     ctx.hub.db().write_async(move |tx| members::reactivate_org(tx, &caller, &a.org_id, a.reason)).await
+}
+
+async fn org_approver_recover(ctx: ToolCtx, a: RecoverApproversArgs) -> UaResult<Value> {
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    let hub_for_cache = ctx.hub.clone();
+    let org_for_cache = a.org_id.trim().to_string();
+    let input = RecoverOrgApprovers {
+        org_id: a.org_id,
+        allowed_profiles: a.allowed_profiles,
+        approval_roles: a.approval_roles,
+    };
+    let (reply, allowed_changed) = ctx
+        .hub
+        .db()
+        .write_async(move |tx| members::recover_org_approvers(tx, hub.profile_catalog(), &caller, input))
+        .await?;
+    if allowed_changed {
+        hub_for_cache.invalidate_org_profile_cache(&org_for_cache);
+    }
+    Ok(reply)
 }
 
 pub fn register(r: &mut Registry) {
@@ -297,6 +330,18 @@ pub fn register(r: &mut Registry) {
              again from their next call; runs the suspension cancelled stay cancelled. Returns the ledger \
              event.",
             org_reactivate,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_approver_recover",
+            "Hub-owner recovery for another organization locked out of approvals (no active member holding \
+             an approval_roles role gets approval_resolve). Strictly additive on allowed_profiles and/or \
+             approval_roles, refused not_locked_out while any active approver exists, and refused on the \
+             default organization. Records a system agent.org.settings event in the target organization \
+             and an IDs-only agent.governance.hub_recovery event in default.",
+            org_approver_recover,
         )
         .family("org"),
     );
