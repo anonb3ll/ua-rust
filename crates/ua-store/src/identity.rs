@@ -313,9 +313,14 @@ pub fn stored_reserved_labels(
     };
     if table_exists(conn, "agents")? {
         if table_exists(conn, "agent_lifecycle")? {
+            let scoped = columns(conn, "agents")?.contains("org_id")
+                && columns(conn, "agent_lifecycle")?.contains("org_id");
+            let org = if scoped { "l.org_id = a.org_id AND" } else { "" };
             add(
-                "SELECT a.label, 0 FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle l \
-                 WHERE l.org_id = a.org_id AND l.agent = a.label AND l.state = 'retired')",
+                &format!(
+                    "SELECT a.label, 0 FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle l \
+                     WHERE {org} l.agent = a.label AND l.state = 'retired')"
+                ),
                 &[],
             )?;
         } else {
@@ -323,12 +328,14 @@ pub fn stored_reserved_labels(
         }
     }
     if table_exists(conn, "agent_tokens")? {
-        // A store that predates bound tokens has no `agent_id` column.
-        let unbound =
-            if columns(conn, "agent_tokens")?.contains("agent_id") { "agent_id IS NULL" } else { "1" };
+        // A store not yet upgraded may have neither column: its tokens are
+        // bound to no agent and all belong to the default organization.
+        let cols = columns(conn, "agent_tokens")?;
+        let unbound = if cols.contains("agent_id") { "agent_id IS NULL" } else { "1" };
+        let default_org = if cols.contains("org_id") { "org_id = ?2" } else { "?2 IS NOT NULL" };
         add(
             &format!(
-                "SELECT agent_label, org_id = ?2 FROM agent_tokens WHERE status = 'active' \
+                "SELECT agent_label, {default_org} FROM agent_tokens WHERE status = 'active' \
                  AND (expires_at IS NULL OR expires_at > ?1) AND {unbound}"
             ),
             &[&now, &ua_core::DEFAULT_ORG],
@@ -1235,6 +1242,24 @@ mod tests {
         conn.execute("UPDATE agent_tokens SET org_id = 'org-b' WHERE agent_label = 'hub-owner'", []).unwrap();
         assert_eq!(got(&person), ["hub-live", "hub-owner", "hub-paused", "hub-token"]);
         assert_eq!(got(&|_| true), ["hub-live", "hub-owner", "hub-paused"]);
+    }
+
+    /// `ua doctor` also reads a store a newer build has not upgraded yet, whose
+    /// tables have neither `org_id` nor `agent_id`.
+    #[test]
+    fn stored_reserved_labels_reads_a_store_from_before_organizations() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT);
+             CREATE TABLE agent_lifecycle (agent TEXT COLLATE NOCASE, state TEXT);
+             CREATE TABLE agent_tokens (agent_label TEXT, status TEXT, expires_at TEXT);
+             INSERT INTO agents VALUES ('hub-live'), ('hub-gone');
+             INSERT INTO agent_lifecycle VALUES ('hub-gone', 'retired');
+             INSERT INTO agent_tokens VALUES ('hub-old', 'active', NULL), ('hub-owner', 'active', NULL);",
+        )
+        .unwrap();
+        let got = stored_reserved_labels(&conn, "2026-01-01", |l| l == "hub-owner").unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["hub-live", "hub-old"]);
     }
 
     /// A store with `agents` and the ledger, for the forget-and-reuse and
