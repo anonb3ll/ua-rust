@@ -668,6 +668,38 @@ fn is_loopback_origin(url: &url::Url) -> bool {
     }
 }
 
+fn origin_warning(cfg: &ua_core::Config, include_passkey_origin: bool) -> Option<String> {
+    let has_humans = !cfg.human_identities.is_empty();
+    let origin = url::Url::parse(&cfg.public_base_url()).ok();
+    if let Some(origin) = origin
+        && origin.scheme() == "http"
+        && !is_loopback_origin(&origin)
+    {
+        let mut broken = Vec::new();
+        if cfg.ui_cookie_secure {
+            broken.push(
+                "browsers drop the Secure session cookie on http://, so sign-in bounces back to /login",
+            );
+        }
+        if has_humans {
+            broken.push("passkeys need a secure context (https:// or localhost)");
+        }
+        if !broken.is_empty() {
+            return Some(format!(
+                "the public origin {} is plain http on a non-loopback host: {}. Serve the hub over HTTPS \
+                 (for example a private-network TLS terminator such as `tailscale serve`, or a reverse proxy) and set \
+                 public_url to the https:// address; see docs/auth.md",
+                origin.origin().ascii_serialization(),
+                broken.join("; ")
+            ));
+        }
+    }
+    if include_passkey_origin && has_humans {
+        return passkey_origin_warning(cfg);
+    }
+    None
+}
+
 /// A startup warning when browser sign-in cannot work at the effective
 /// public origin: plain `http://` on a non-loopback host while the session
 /// cookie is `Secure` (browsers drop it) or passkeys are usable (WebAuthn
@@ -676,27 +708,15 @@ fn is_loopback_origin(url: &url::Url) -> bool {
 /// `ua serve` warns rather than refuses: bearer-token clients on `/mcp` and
 /// `/api` still work over plain HTTP on a trusted network.
 pub fn insecure_origin_warning(cfg: &ua_core::Config) -> Option<String> {
-    let origin = url::Url::parse(&cfg.public_base_url()).ok()?;
-    if origin.scheme() != "http" || is_loopback_origin(&origin) {
-        return None;
-    }
-    let mut broken = Vec::new();
-    if cfg.ui_cookie_secure {
-        broken.push("browsers drop the Secure session cookie on http://, so sign-in bounces back to /login");
-    }
-    if !cfg.human_identities.is_empty() {
-        broken.push("passkeys need a secure context (https:// or localhost)");
-    }
-    if broken.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "the public origin {} is plain http on a non-loopback host: {}. Serve the hub over HTTPS \
-         (for example a private-network TLS terminator such as `tailscale serve`, or a reverse proxy) and set \
-         public_url to the https:// address; see docs/auth.md",
-        origin.origin().ascii_serialization(),
-        broken.join("; ")
-    ))
+    origin_warning(cfg, false)
+}
+
+/// The startup warning logged by `ua serve`: [`insecure_origin_warning`] when
+/// plain `http://` on a non-loopback host breaks cookies or passkeys, else
+/// [`passkey_origin_warning`] when human sign-in is configured on an origin
+/// where WebAuthn passkeys cannot run (such as numeric loopback `127.0.0.1`).
+pub fn startup_origin_warning(cfg: &ua_core::Config) -> Option<String> {
+    origin_warning(cfg, true)
 }
 
 fn localhost_suggestion(origin: &url::Url) -> String {
@@ -712,7 +732,7 @@ fn build_webauthn(cfg: &ua_core::Config) -> Result<Webauthn, String> {
     let base = cfg.public_base_url();
     let origin = Url::parse(&base).map_err(|e| format!("public_url is not a URL: {e}"))?;
     match origin.host() {
-        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => {
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) if is_loopback_origin(&origin) => {
             let suggested = localhost_suggestion(&origin);
             return Err(format!(
                 "Passkeys require a domain name, not a numeric loopback address ({base}). \
@@ -721,16 +741,7 @@ fn build_webauthn(cfg: &ua_core::Config) -> Result<Webauthn, String> {
                  domain. Until then, sign in with `ua login-link <label>`."
             ));
         }
-        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => {
-            let suggested = localhost_suggestion(&origin);
-            return Err(format!(
-                "Passkeys require a domain name, not a numeric loopback address ({base}). \
-                 Set public_url = \"{suggested}\" (or an https:// domain) and open the hub at \
-                 that same origin to use passkeys; leave webauthn_rp_id unset or match that \
-                 domain. Until then, sign in with `ua login-link <label>`."
-            ));
-        }
-        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
             return Err(format!(
                 "Passkeys require a domain name, not an IP address ({base}). \
                  Set public_url to an https:// domain (and a matching webauthn_rp_id, if set) \
@@ -1839,5 +1850,17 @@ mod tests {
         cfg.public_url = Some("http://hub.example.com".into());
         let w = passkey_origin_warning(&cfg).expect("plain HTTP domain warns");
         assert!(w.contains("https://<domain>"), "{w}");
+
+        // startup_origin_warning warns on numeric loopback only when human sign-in is configured,
+        // while insecure_origin_warning stays None on loopback.
+        let mut startup = ua_core::Config::for_home(std::env::temp_dir());
+        startup.bind = "127.0.0.1:18765".parse().unwrap();
+        assert!(startup_origin_warning(&startup).is_none());
+        startup.human_identities = vec!["operator".into()];
+        assert!(insecure_origin_warning(&startup).is_none());
+        let w = startup_origin_warning(&startup).expect("human loopback startup warns");
+        assert!(w.contains("http://localhost:18765"), "{w}");
+        startup.public_url = Some("http://localhost:18765".into());
+        assert!(startup_origin_warning(&startup).is_none());
     }
 }
