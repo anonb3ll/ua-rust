@@ -144,6 +144,20 @@ it: a label held only by revoked, rotated, or expired managed tokens — includi
 a row still marked `active` whose `expires_at` has passed (`expires_at <= now`) —
 counts as free, so registering it again is a new name and takes the rule above.
 
+**Names the hub keeps for itself.** The hub sends its own messages as `system`,
+`pr-watch` and labels starting with `hub-` (`hub-node`, `hub-approvals`). No new
+agent may take one of these, in any letter case and in any organization: a
+heartbeat, session, profile change, node registration or reassignment, managed
+token, rename or `message_send` under one is refused `reserved_sender` and writes
+nothing. Hub configuration that names such a label makes no exception. One
+function decides (`ua_store::identity::is_reserved_agent_label`), so a hub sender
+added later is covered by the prefix. An agent that already held such a name, by
+an agent row or an active, unexpired managed token bound to no agent yet, keeps
+working; `ua doctor` lists it under `reserved_labels` so it can be renamed or
+retired. Renaming it closes the name at once, although the agent's token stays
+active: that token speaks as the new label. The rule is for agents: a person's
+name may still start with `hub-`.
+
 **What is org-local.** Every tenant-scoped name is unique within
 `(org_id, resource type)`. That covers an agent label, a node name, a workspace
 name, a secret name, a skill name and a skill target, a team slug, an office

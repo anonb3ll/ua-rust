@@ -1115,6 +1115,12 @@ fn token_issue_refuses_case_variant_human_and_revoke_handles_case_and_renamed_ag
     let empty_issue = ua_cmd(&home).args(["token", "issue", "   "]).output().unwrap();
     assert!(!empty_issue.status.success());
 
+    // A name the hub sends its own messages under gets no agent token.
+    let hub_like = ua_cmd(&home).args(["token", "issue", "Hub-node"]).output().unwrap();
+    assert!(!hub_like.status.success());
+    let stderr = String::from_utf8_lossy(&hub_like.stderr);
+    assert!(stderr.contains("reserved for the hub's own messages"), "unexpected stderr: {stderr}");
+
     // Issue a token for `builder-2` and revoke it using uppercase `BUILDER-2` (unbound row).
     let issue_b2 = ua_cmd(&home).args(["token", "issue", "builder-2"]).output().unwrap();
     assert!(issue_b2.status.success(), "stderr={}", String::from_utf8_lossy(&issue_b2.stderr));

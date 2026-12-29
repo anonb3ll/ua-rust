@@ -1046,12 +1046,36 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     );
     h.ok(&agent(B_SQUAT, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
     assert_eq!(h.text(&format!("SELECT org_id FROM agents WHERE label = '{B_SQUAT}'")), DEFAULT_ORG);
-    // The ledger names neither the squatted label nor the reason.
+    // Cross-org hub recovery writes the `agent.lifecycle` rows onto the target
+    // organization's own ledger partition (`org-b`) with `originator = "system"`,
+    // redacted `reason`/`owner`, and zero default-org operator text, while
+    // default's ledger holds only the `agent.governance.hub_recovery` audit rows
+    // and names neither B's squatted label nor its reason.
     let ledger = h.ledger_text();
-    let lifecycle: Vec<&str> = ledger.lines().filter(|l| l.starts_with("agent.lifecycle ")).collect();
-    assert_eq!(lifecycle.len(), 2, "{ledger}");
-    for l in lifecycle {
-        assert!(l.contains(" system ") && !l.contains(B_SQUAT) && !l.contains(B_REASON), "{l}");
+    let default_lifecycle: Vec<&str> = ledger.lines().filter(|l| l.starts_with("agent.lifecycle ")).collect();
+    assert_eq!(default_lifecycle.len(), 0, "{ledger}");
+    assert!(!ledger.contains(B_REASON), "{ledger}");
+    let b_lifecycle: Vec<(Option<String>, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT originator, payload FROM event_log \
+                 WHERE org_id = ?1 AND channel = 'agent.lifecycle' ORDER BY seq",
+            )?;
+            let rows =
+                stmt.query_map([ORG_B], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(b_lifecycle.len(), 2, "{b_lifecycle:?}");
+    for (originator, payload) in &b_lifecycle {
+        assert_eq!(originator.as_deref(), Some("system"), "{payload}");
+        let v: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(v["agent"], B_SQUAT, "{payload}");
+        assert!(v["reason"].is_null(), "{payload}");
+        assert!(v.get("owner").is_none_or(Value::is_null), "{payload}");
+        assert!(!payload.contains("fleet-bot") && !payload.contains(B_REASON), "{payload}");
     }
     // Default org gets an `agent.governance.hub_recovery` audit event for each
     // mutating cross-org recovery (retire + forget, not the idempotent re-retire),
@@ -1601,12 +1625,24 @@ async fn no_label_host_path_or_text_of_another_organization_reaches_the_ledger()
     )
     .await;
     let ledger = h.ledger_text();
-    assert_no_b(&ledger, "the ledger");
-    // Every B event uses the neutral originator.
-    let b_events = h.count(&format!(
-        "SELECT COUNT(*) FROM event_log WHERE originator IN ('{B_AGENT}', '{B_PEER}', 'b-human-not-real')"
+    assert_no_b(&ledger, "the default ledger");
+    // No B label ever reaches the default ledger's originator column (unconverted
+    // families still use the neutral `"system"` originator in `default`).
+    let b_events_in_default = h.count(&format!(
+        "SELECT COUNT(*) FROM event_log WHERE org_id = '{DEFAULT_ORG}' \
+         AND originator IN ('{B_AGENT}', '{B_PEER}', 'b-human-not-real')"
     ));
-    assert_eq!(b_events, 0, "{ledger}");
+    assert_eq!(b_events_in_default, 0, "{ledger}");
+    // B's converted agents-family and lifecycle events land on `org-b`'s own
+    // ledger partition with B's real originator.
+    let b_events_in_org_b = h.count(&format!(
+        "SELECT COUNT(*) FROM event_log WHERE org_id = '{ORG_B}' \
+         AND originator IN ('{B_AGENT}', '{B_PEER}')"
+    ));
+    assert!(
+        b_events_in_org_b >= 5,
+        "expected org-b attributed agents/lifecycle events, got {b_events_in_org_b}"
+    );
     // The idempotency key of another organization is its own row of the
     // `(org_id, key)` table, beside the default organization's same key.
     assert_eq!(
@@ -2236,6 +2272,125 @@ async fn a_new_label_outside_the_charset_is_refused_the_same_way_on_every_creati
     // In another organization the refusal is the same.
     let e = refusal(h.call(&agent("agent.v2", ORG_B), "agent_heartbeat", json!({})).await);
     assert!(e.contains("invalid_label") && !e.contains(ORG_B), "{e}");
+}
+
+/// No agent takes a name the hub sends its own messages under, on any path
+/// that creates or moves an agent label, in any letter case and organization,
+/// even when hub configuration names it; nothing is written.
+#[tokio::test]
+async fn a_name_kept_for_the_hubs_own_messages_is_refused_on_every_creation_path() {
+    let h = H::with(|cfg, _| cfg.oauth_identities.push("hub-configured".into()));
+    seed(&h).await;
+    h.ok(&agent(A_AGENT, DEFAULT_ORG), "node_register", json!({ "node": A_NODE, "facts": facts(A_ROOT) }))
+        .await;
+    let before = h.snapshot();
+    for new in ["hub-node", "HUB-anything", "hub-", "pr-watch", "System", "hub-configured"] {
+        let local = Caller { kind: ActorKind::System, ..agent("local-cli", DEFAULT_ORG) };
+        let mut paths = vec![
+            (agent(new, DEFAULT_ORG), "agent_heartbeat", json!({})),
+            (agent(new, ORG_B), "agent_heartbeat", json!({})),
+            (local.clone(), "agent_heartbeat", json!({ "agent": new })),
+            (agent(new, DEFAULT_ORG), "session_start", json!({ "kind": "interactive" })),
+            (local, "session_start", json!({ "kind": "interactive", "agent": new })),
+            (agent(new, DEFAULT_ORG), "profile_activate", json!({ "profile": "research" })),
+            (agent(new, DEFAULT_ORG), "node_register", json!({ "node": "node-new", "facts": facts(A_ROOT) })),
+            (operator(), "agent_token_issue", json!({ "agent_label": new, "value": "v".repeat(40) })),
+            (
+                operator(),
+                "coordination_manage",
+                json!({ "action": "node_reassign", "params": { "node": A_NODE, "to_agent": new, "reason": "x" } }),
+            ),
+            (
+                agent(new, DEFAULT_ORG),
+                "message_send",
+                json!({ "act": "inform", "to_agent": A_AGENT, "body": "x" }),
+            ),
+        ];
+        // A configured label is refused for a rename by its own older rule,
+        // and may still be paused: that stops it and opens nothing.
+        if new != "hub-configured" {
+            paths.push((
+                operator(),
+                "coordination_manage",
+                json!({ "action": "agent_rename", "params": { "agent": A_AGENT, "new_label": new } }),
+            ));
+            paths.push((
+                operator(),
+                "coordination_manage",
+                json!({ "action": "agent_pause", "params": { "agent": new, "reason": "hold" } }),
+            ));
+        }
+        for (who, tool, args) in paths {
+            let got = refusal(h.call(&who, tool, args.clone()).await);
+            assert!(got.starts_with("denied Some(\"reserved_sender\")"), "{tool}({args}): {got}");
+        }
+    }
+    assert_eq!(h.snapshot(), before, "nothing written");
+
+    // Pausing and resuming the configured name does not open it.
+    for action in ["agent_pause", "agent_resume"] {
+        h.manage(&operator(), action, json!({ "agent": "hub-configured", "reason": "hold" })).await.unwrap();
+    }
+    let e = refusal(h.call(&agent("hub-configured", DEFAULT_ORG), "agent_heartbeat", json!({})).await);
+    assert!(e.contains("reserved_sender"), "{e}");
+    // Names that only resemble one are free.
+    for free in ["hubble-1", "my-hub-node", "systems", "pr-watcher"] {
+        h.ok(&agent(free, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    }
+    // A person may be called so: no agent row or token carries the name.
+    h.ok(&human("hub-owner", DEFAULT_ORG), "profile_activate", json!({ "profile": "research" })).await;
+}
+
+/// An agent registered, or given a token, under such a name before the rule
+/// keeps working, and can be renamed away; the name is then closed.
+#[tokio::test]
+async fn an_agent_already_holding_a_hub_sender_name_keeps_working_until_renamed() {
+    let h = H::new();
+    h.ok(&agent(A_LEAD, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    h.sql(
+        "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('default', 'hub-old', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'agt_hub_old');
+         INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+             VALUES ('default', 'hub-token', 'hub-token-hash', 't0');",
+    )
+    .unwrap();
+    for held in ["hub-old", "hub-token"] {
+        let me = agent(held, DEFAULT_ORG);
+        h.ok(&me, "agent_heartbeat", json!({})).await;
+        h.session(&me, json!({ "kind": "interactive" })).await;
+        h.ok(&me, "message_send", json!({ "act": "inform", "to_agent": A_LEAD, "body": "hello" })).await;
+    }
+    // It is this organization's holding only.
+    let e = refusal(h.call(&agent("hub-old", ORG_B), "agent_heartbeat", json!({})).await);
+    assert!(e.contains("reserved_sender"), "{e}");
+    // The rename closes the name although the agent keeps an active token that
+    // recorded it: that token now speaks as `old-agent`.
+    h.sql(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, agent_id) \
+             VALUES ('default', 'hub-old', 'hub-old-hash', 't0', 'agt_hub_old');",
+    )
+    .unwrap();
+    h.manage(&operator(), "agent_rename", json!({ "agent": "hub-old", "new_label": "old-agent" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM agent_tokens WHERE agent_label = 'hub-old' AND status = 'active'"),
+        1
+    );
+    let before = h.snapshot();
+    for (who, tool, args) in [
+        (agent("hub-old", DEFAULT_ORG), "agent_heartbeat", json!({})),
+        (operator(), "agent_token_issue", json!({ "agent_label": "hub-old", "value": "w".repeat(40) })),
+        (
+            agent("hub-old", DEFAULT_ORG),
+            "message_send",
+            json!({ "act": "inform", "to_agent": A_LEAD, "body": "x" }),
+        ),
+    ] {
+        let e = refusal(h.call(&who, tool, args).await);
+        assert!(e.contains("reserved_sender"), "{tool}: {e}");
+    }
+    assert_eq!(h.snapshot(), before, "nothing written");
 }
 
 #[tokio::test]

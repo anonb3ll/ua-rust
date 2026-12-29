@@ -39,7 +39,6 @@ use ua_core::time::{format_ts, parse_ts};
 use ua_core::{Caller, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
-use crate::families::plans::{ledger_label, ledger_text};
 use crate::registry::{Registry, ToolCtx, tool};
 
 /// `organization.v1.tools.agents`: `org_id` on the nine agent and session
@@ -264,26 +263,40 @@ impl Reserved {
 /// organization's rows are never read: a label is local to its organization
 /// (slice I9).
 pub(crate) fn label_holder(c: &Connection, org: &str, label: &str) -> UaResult<Option<Option<String>>> {
+    label_held_by(c, org, label, false)
+}
+
+/// [`label_holder`], or with `speaking` only what an agent speaks as today: no
+/// lifecycle row, and no token bound to an agent, which speaks as that agent's
+/// current label (its own row) whatever label the token row recorded.
+fn label_held_by(c: &Connection, org: &str, label: &str, speaking: bool) -> UaResult<Option<Option<String>>> {
     let now = ua_core::time::now();
     let two: &[&dyn rusqlite::ToSql] = &[&org, &label];
-    let three: &[&dyn rusqlite::ToSql] = &[&org, &label, &now];
-    for (sql, params) in [
+    let four: &[&dyn rusqlite::ToSql] = &[&org, &label, &now, &speaking];
+    for (counts, sql, params) in [
         (
+            true,
             "SELECT agent_id FROM agents WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE \
              ORDER BY (label = ?2) DESC LIMIT 1",
             two,
         ),
         (
+            !speaking,
             // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
             "SELECT NULL FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2",
             two,
         ),
         (
+            true,
             "SELECT NULL FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 COLLATE NOCASE \
-             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) LIMIT 1",
-            three,
+             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) \
+             AND (NOT ?4 OR agent_id IS NULL) LIMIT 1",
+            four,
         ),
     ] {
+        if !counts {
+            continue;
+        }
         let held: Option<Option<String>> = c.query_row(sql, params, |r| r.get(0)).optional()?;
         if held.is_some() {
             return Ok(held);
@@ -338,6 +351,44 @@ pub(crate) fn label_reserved(label: &str) -> UaError {
     )
 }
 
+/// `reserved_sender`: `label` is a name the hub sends its own messages under.
+pub(crate) fn hub_sender_label(label: &str) -> UaError {
+    UaError::denied(
+        "reserved_sender",
+        format!(
+            "agent label {label:?} is reserved for the hub's own messages; use another label. Nothing was changed"
+        ),
+    )
+}
+
+/// Refuse `label` for an agent when it is a name the hub sends its own
+/// messages under ([`ua_store::identity::is_reserved_agent_label`]), so no
+/// agent's mail can pass as the hub's. Hub configuration naming the label
+/// makes no exception. A label an agent row of `org` already holds, or an
+/// active, unexpired managed token bound to no agent yet, was stored before
+/// this rule and keeps working (`ua doctor` lists those). A lifecycle row
+/// alone holds nothing here: pausing a name does not open it. Nor does the
+/// token of an agent renamed away from the name.
+pub fn require_unreserved(c: &Connection, org: &str, label: &str) -> UaResult<()> {
+    if ua_store::identity::is_reserved_agent_label(label) && label_held_by(c, org, label, true)?.is_none() {
+        return Err(hub_sender_label(label));
+    }
+    Ok(())
+}
+
+/// Refuse `label` for an agent of `org`: a name kept for the hub's own
+/// messages ([`require_unreserved`]), then everything
+/// [`require_principal_label_free`] refuses.
+pub(crate) fn require_label_free(
+    c: &Connection,
+    reserved: &Reserved,
+    org: &str,
+    label: &str,
+) -> UaResult<()> {
+    require_unreserved(c, org, label)?;
+    require_principal_label_free(c, reserved, org, label)
+}
+
 /// Refuse `label` when hub configuration reserves it and `org` is not the
 /// default organization (`label_reserved`), or when `org` does not hold it
 /// yet and so it would be a new name outside the §3 charset ([`new_label`]).
@@ -348,7 +399,10 @@ pub(crate) fn label_reserved(label: &str) -> UaError {
 /// organization a label `org` does not already hold is refused
 /// (`policy_unavailable`): fail closed rather than let another organization
 /// take a label the broken file may name.
-pub(crate) fn require_label_free(
+///
+/// The part of [`require_label_free`] that also holds for a person, whose
+/// name may start with `hub-`.
+pub(crate) fn require_principal_label_free(
     c: &Connection,
     reserved: &Reserved,
     org: &str,
@@ -391,12 +445,13 @@ fn new_label(label: &str) -> UaResult<()> {
 /// row for a label that never registered).
 pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, org: &str, label: &str) -> UaResult<()> {
     if !reserved.contains(label) && label_holder(c, org, label)?.is_none() {
+        require_unreserved(c, org, label)?;
         new_label(label)?;
     }
     Ok(())
 }
 
-/// Like [`emit`], returning the appended event's ULID when an event was written.
+/// Like [`emit_for_org`], returning the appended event's ULID when an event was written.
 pub(crate) fn emit_ulid(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -405,24 +460,17 @@ pub(crate) fn emit_ulid(
     by: &str,
     dedupe: Option<String>,
 ) -> UaResult<Option<String>> {
-    let default = org == ua_core::DEFAULT_ORG;
-    let by = if default { by } else { "system" };
-    let mut ev = EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(by.to_string());
-    if let Some(d) = dedupe.filter(|_| default) {
+    let mut ev = EventInput::new(org, channel, payload).by(by.to_string());
+    if let Some(d) = dedupe {
         ev = ev.dedupe(d);
     }
     Ok(ledger::append(tx, ev)?.map(|e| e.ulid))
 }
 
-/// Append an agents-family event about a row of organization `org`.
-///
-/// ORG-EVENT-DEFAULT: the ledger row stays in the default organization until
-/// `org_guard` admits another. So a non-default row's event carries no
-/// caller-supplied text or label (callers pass labels, hosts, paths, models,
-/// external session ids and reasons through [`ledger_text`] /
-/// [`ledger_label`]), its originator is the neutral `system`, and it has no
-/// dedupe key or episode built from a label.
-pub(crate) fn emit(
+/// Append an agents-family event to the affected row's own organization ledger
+/// (`#3431` Part B). Any global `dedupe_key` passed here must be org-scoped so
+/// organizations cannot collide on `event_log.dedupe_key`.
+pub(crate) fn emit_for_org(
     tx: &mut WriteTx<'_>,
     org: &str,
     channel: &str,
@@ -431,6 +479,28 @@ pub(crate) fn emit(
     dedupe: Option<String>,
 ) -> UaResult<()> {
     emit_ulid(tx, org, channel, payload, by, dedupe)?;
+    Ok(())
+}
+
+/// Legacy `DEFAULT_ORG` emitter retained only for unconverted external callers
+/// (`dispatch/credential.rs`, `node_queue/credentials.rs`, `tokens.rs`,
+/// `wake.rs`, `sessions.rs`) until their families convert in `#2954`. New code
+/// in `agents.rs` and `governance/lifecycle.rs` uses [`emit_for_org`].
+pub(crate) fn emit(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    channel: &str,
+    payload: Value,
+    by: &str,
+    dedupe: Option<String>,
+) -> UaResult<()> {
+    let default = org == ua_core::DEFAULT_ORG;
+    let by = if default { by } else { "system" };
+    let mut ev = EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(by.to_string());
+    if default && let Some(d) = dedupe {
+        ev = ev.dedupe(d);
+    }
+    ledger::append(tx, ev)?;
     Ok(())
 }
 
@@ -726,13 +796,13 @@ pub(crate) fn touch_agent(
     )
     .map_err(|e| case_variant(e, "agent label", label))?;
     if !existed {
-        emit(
+        emit_for_org(
             tx,
             org,
             "agent.agent.registered",
-            json!({ "label": ledger_text(org, label), "kind": ledger_label(org, kind), "via": via }),
+            json!({ "label": label, "kind": kind, "via": via }),
             label,
-            Some(format!("agent.registered:{label}")),
+            Some(format!("agent.registered:{org}:{agent_id}")),
         )?;
     }
     Ok(if existed { Touched::Updated } else { Touched::Created })
@@ -769,7 +839,7 @@ pub(crate) fn reap(tx: &mut WriteTx<'_>) -> UaResult<usize> {
     let mut n = 0;
     for (org, ids) in by_org {
         n += ids.len();
-        emit(
+        emit_for_org(
             tx,
             &org,
             "agent.session.reaped",
@@ -1598,26 +1668,26 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
             };
             touch_agent(tx, &reserved, &org, &label, "session_start", None, host.as_deref(), None, verified_self)?;
             if created {
-                emit(
+                emit_for_org(
                     tx,
                     &org,
                     "agent.session.started",
                     json!({
-                        "session_id": session_id, "agent": ledger_text(&org, &label),
-                        "kind": ledger_text(&org, &kind), "task_id": task_id,
-                        "branch": ledger_label(&org, branch.as_deref()),
-                        "external_session_id": ledger_label(&org, ext.as_deref()),
+                        "session_id": session_id, "agent": label,
+                        "kind": kind, "task_id": task_id,
+                        "branch": branch,
+                        "external_session_id": ext,
                     }),
                     &label,
                     None,
                 )?;
             } else if let Some(previous) = &reopened_from {
-                emit(
+                emit_for_org(
                     tx,
                     &org,
                     "agent.session.reopened",
                     json!({
-                        "session_id": session_id, "agent": ledger_text(&org, &label), "previous_status": previous,
+                        "session_id": session_id, "agent": label, "previous_status": previous,
                     }),
                     &label,
                     None,
@@ -1742,13 +1812,13 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
             } else {
                 false
             };
-            emit(
+            emit_for_org(
                 tx,
                 &org,
                 "agent.session.ended",
                 json!({
-                    "session_id": session_id, "agent": ledger_text(&org, &owner), "status": status,
-                    "previous_status": previous, "exit_status": ledger_label(&org, exit_status.as_deref()),
+                    "session_id": session_id, "agent": owner, "status": status,
+                    "previous_status": previous, "exit_status": exit_status,
                     "task_id": task_id,
                 }),
                 &me.unwrap_or(originator),
@@ -1877,9 +1947,9 @@ async fn lifecycle_record(ctx: ToolCtx, a: LifecycleArgs) -> UaResult<Value> {
             // A session of another organization is recorded as no session,
             // so an observation never joins another organization's session
             // view; the reply still echoes the id, as for a missing session.
-            // Another organization's observation keeps only its kind, its
-            // own session id and the task id: no tool name, payload or label
-            // reaches the default ledger (ORG-EVENT-DEFAULT).
+            // Observations land on the caller's own organization ledger
+            // (`#3431` Part B), carrying the caller's own originator, tool
+            // name, and payload.
             let default = org == ua_core::DEFAULT_ORG;
             let foreign_session = match &session_id {
                 Some(sid) => tx
@@ -1907,23 +1977,19 @@ async fn lifecycle_record(ctx: ToolCtx, a: LifecycleArgs) -> UaResult<Value> {
                     None => None,
                 }
             };
-            let event = ledger::append(
-                tx,
-                EventInput {
-                    channel: lifecycle_channel(&kind),
-                    payload: json!({
-                        "kind": kind, "session_id": recorded_session, "task_id": task_id,
-                        "tool": if default { json!(tool_name) } else { Value::Null },
-                        "payload": if default { body } else { Value::Null },
-                    }),
-                    originator: Some(if default { agent } else { "system".into() }),
-                    episode_id: recorded_session.clone(),
-                    org_id: ua_core::DEFAULT_ORG.into(),
-                    dedupe_key: None,
-                    causal_parent_id: None,
-                },
-            )?
-            .ok_or_else(|| UaError::internal("lifecycle event was not appended"))?;
+            let mut ev = EventInput::new(
+                &org,
+                lifecycle_channel(&kind),
+                json!({
+                    "kind": kind, "session_id": recorded_session, "task_id": task_id,
+                    "tool": tool_name,
+                    "payload": body,
+                }),
+            )
+            .by(agent);
+            ev.episode_id = recorded_session.clone();
+            let event = ledger::append(tx, ev)?
+                .ok_or_else(|| UaError::internal("lifecycle event was not appended"))?;
             let out = json!({
                 "accepted": true,
                 "duplicate": false,
@@ -2115,27 +2181,30 @@ pub(crate) async fn check_session_owed(
             .collect();
         let items = serde_json::to_string(&json!([&message_ids, &task_ids])).unwrap_or_default();
         let digest = hex::encode(Sha256::digest(items.as_bytes()));
-        let dedupe_key = format!("session-owed-turn:{}:{}", session.id, &digest[..16]);
+        let dedupe_key = if caller.org_id == ua_core::DEFAULT_ORG {
+            format!("session-owed-turn:{}:{}", session.id, &digest[..16])
+        } else {
+            format!("session-owed-turn:{}:{}:{}", caller.org_id, session.id, &digest[..16])
+        };
 
         let org = caller.org_id.clone();
         let originator = caller.label.clone();
-        let is_default = org == ua_core::DEFAULT_ORG;
         let payload = json!({
             "session_id": session.id,
-            "agent": ledger_text(&org, &session.agent),
+            "agent": session.agent,
             "status": session.status,
             "counts": report.counts,
             "count": report.count,
             "other_open_sessions": report.other_open_sessions,
             "message_ids": message_ids,
-            "task_ids": if is_default { json!(task_ids) } else { Value::Null },
+            "task_ids": task_ids,
         });
         let actor = ua_store::ledger::LedgerActor::of(caller);
         ua_store::ledger::scope_actor(actor, async {
             hub.db()
                 .write_async(move |tx| {
                     require_org(tx, &org)?;
-                    emit(tx, &org, SESSION_OWED_TURN_CHANNEL, payload, &originator, Some(dedupe_key))
+                    emit_for_org(tx, &org, SESSION_OWED_TURN_CHANNEL, payload, &originator, Some(dedupe_key))
                 })
                 .await
         })
