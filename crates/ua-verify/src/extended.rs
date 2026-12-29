@@ -243,6 +243,7 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         || channel == "agent.git.merged"
         || channel == "agent.github.pr_merged"
         || channel.starts_with("agent.github.policy_authorization.")
+        || channel == "agent.dispatch.transition"
         || channel == "agent.delegation.created"
         || channel == "agent.delegation.claimed"
         || neutral_originator_family(channel)
@@ -317,7 +318,9 @@ pub fn row_owner(
             owner_of_all(facts, E::Deliverable, payload.get("deliverable_id"))
         }
         c if c.starts_with("agent.task.") => owner_of_all(facts, E::Task, payload.get("task_id")),
-        "agent.git.merged" | "agent.github.pr_merged" => owner_of_all(facts, E::Task, payload.get("task_id")),
+        "agent.git.merged" | "agent.github.pr_merged" | "agent.dispatch.transition" => {
+            owner_of_all(facts, E::Task, payload.get("task_id"))
+        }
         // A delegation is always its task's organization's.
         "agent.delegation.created" | "agent.delegation.claimed" => {
             owner_of_all(facts, E::Task, payload.get("task_id"))

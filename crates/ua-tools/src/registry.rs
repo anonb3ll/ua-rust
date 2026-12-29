@@ -1417,6 +1417,7 @@ impl Registry {
             let via = (gate_tool != name).then(|| name.to_string());
             let reusable_allowed = bind.reusable_eligible();
             let session_anchor = reusable_allowed.then(approvals::current_verified_session_anchor).flatten();
+            let admission_digest = reservation.policy_snapshot().map(|s| s.digest.clone());
             let (h, c, n, a, p_rule) =
                 (hub.clone(), caller.clone(), gate_tool.clone(), gate_args, policy_rule.clone());
             let (outcome, policy_changed) = match hub
@@ -1432,6 +1433,7 @@ impl Registry {
                         reusable_allowed,
                         session_anchor.as_deref(),
                         p_rule.as_deref(),
+                        admission_digest.as_deref(),
                     )
                 })
                 .await

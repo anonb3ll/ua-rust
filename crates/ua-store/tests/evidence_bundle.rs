@@ -5525,6 +5525,10 @@ fn verification_is_linear_on_large_unsigned_bundles() {
             recorded_policy_binding_mode: None,
             recorded_policy_authorization_id: None,
             recorded_approval_id: None,
+            recorded_run_id: None,
+            recorded_attempt: None,
+            recorded_fence: None,
+            recorded_binding_origin: None,
         });
     }
     let dir = tempdir().unwrap();
@@ -6308,6 +6312,10 @@ fn shared_identity_artifact_bindings_are_constant_time() {
             recorded_policy_binding_mode: None,
             recorded_policy_authorization_id: None,
             recorded_approval_id: None,
+            recorded_run_id: None,
+            recorded_attempt: None,
+            recorded_fence: None,
+            recorded_binding_origin: None,
         })
         .collect();
     let dir = tempdir().unwrap();
@@ -10340,6 +10348,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("manifest_window_mismatch", 1),
     ("policy_revision_unbound", 1),
     ("var policy_trace_reason", 1),
+    ("var attempt_trace_reason", 1),
     ("withheld_count_mismatch", 1),
 ];
 

@@ -29,7 +29,15 @@ fn new(task_id: i64, title: &str) -> NewDeliverable<'_> {
 }
 
 fn rev<'a>(deliverable_id: i64, commit: &'a str, summary: Option<&'a str>) -> NewRevision<'a> {
-    NewRevision { org_id: DEFAULT_ORG, deliverable_id, commit, repo: REPO, summary, producer: "builder-1" }
+    NewRevision {
+        org_id: DEFAULT_ORG,
+        deliverable_id,
+        commit,
+        repo: REPO,
+        summary,
+        producer: "builder-1",
+        attempt: None,
+    }
 }
 
 /// `(channel, payload)` of every ledger row, in order, without the ledger's
@@ -295,6 +303,7 @@ fn non_default_org_commit_and_file_deliverables_write_to_row_org() {
                     repo: REPO,
                     summary: Some("initial"),
                     producer: "builder-b",
+                    attempt: None,
                 },
             )
         })
