@@ -50,7 +50,7 @@ impl TraceResult {
         }
     }
 
-    fn severity_rank(self) -> u8 {
+    pub(crate) fn severity_rank(self) -> u8 {
         match self {
             Self::ProvenMatch => 0,
             Self::HubAssertion => 1,
@@ -237,39 +237,34 @@ pub fn evaluate_policy_trace(
     // Verify any recorded_policy_* fields on `artifacts/index.json` agree with
     // the corresponding clear `agent.git.merged` ledger event.
     for art in artifacts {
-        if !art.has_v5_recorded_fields() {
+        if !art.has_v5_recorded_policy_fields() {
             continue;
         }
-        let matching_merge = hub_merges.iter().find(|(_, _, p)| {
-            let task_matches = manifest.class != Class::Hub || i64_field(p, "task_id") == Some(art.task_id);
-            task_matches && str_field(p, "head").is_some_and(|h| h.eq_ignore_ascii_case(&art.sha256))
-        });
-        let Some((_, _, mp)) = matching_merge else {
-            return PolicyTraceReport::new(
-                TraceResult::Mismatch,
-                "artifact_policy_binding_mismatch",
-                art.recorded_policy_revision,
-                art.recorded_policy_document_sha256.clone(),
-                art.recorded_policy_binding_mode.clone(),
-            );
-        };
-        let auth_id_matches =
-            if manifest.class == Class::Hub || art.recorded_policy_authorization_id.is_some() {
-                art.recorded_policy_authorization_id == i64_field(mp, "policy_authorization_id")
+        let matches_merge = |mp: &Value| -> bool {
+            let auth_id_matches =
+                if manifest.class == Class::Hub || art.recorded_policy_authorization_id.is_some() {
+                    art.recorded_policy_authorization_id == i64_field(mp, "policy_authorization_id")
+                } else {
+                    true
+                };
+            let approval_id_matches = if manifest.class == Class::Hub || art.recorded_approval_id.is_some() {
+                art.recorded_approval_id == i64_field(mp, "approval_id")
             } else {
                 true
             };
-        let approval_id_matches = if manifest.class == Class::Hub || art.recorded_approval_id.is_some() {
-            art.recorded_approval_id == i64_field(mp, "approval_id")
-        } else {
-            true
+            art.recorded_policy_revision == i64_field(mp, "policy_revision")
+                && art.recorded_policy_document_sha256.as_deref() == str_field(mp, "policy_document_sha256")
+                && art.recorded_policy_binding_mode.as_deref() == str_field(mp, "policy_binding_mode")
+                && auth_id_matches
+                && approval_id_matches
         };
-        if art.recorded_policy_revision != i64_field(mp, "policy_revision")
-            || art.recorded_policy_document_sha256.as_deref() != str_field(mp, "policy_document_sha256")
-            || art.recorded_policy_binding_mode.as_deref() != str_field(mp, "policy_binding_mode")
-            || !auth_id_matches
-            || !approval_id_matches
-        {
+        let agrees = hub_merges.iter().any(|(_, _, p)| {
+            let task_matches = manifest.class != Class::Hub || i64_field(p, "task_id") == Some(art.task_id);
+            task_matches
+                && str_field(p, "head").is_some_and(|h| h.eq_ignore_ascii_case(&art.sha256))
+                && matches_merge(p)
+        });
+        if !agrees {
             return PolicyTraceReport::new(
                 TraceResult::Mismatch,
                 "artifact_policy_binding_mismatch",

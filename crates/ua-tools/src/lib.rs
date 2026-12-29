@@ -34,6 +34,7 @@
 //! nothing.
 
 pub mod approvals;
+pub mod attempt_binding;
 pub mod ci;
 pub mod config_revisions;
 pub mod connect_probe;
@@ -583,6 +584,12 @@ pub fn schema_parts() -> Vec<Part> {
     // (`policy_binding.v1`, `docs/artifact-policy-attempt-binding.md`,
     // tasks `#3416` & `#3397` S1). Additive nullable columns only.
     parts.push(policy_binding::SCHEMA.into());
+    // Exact run-attempt binding columns on deliverable revisions, handoff
+    // bindings, and policy authorizations (`attempt_binding.v1`, task `#3397` S2).
+    parts.push(ua_store::attempt_binding::SCHEMA.into());
+    // The `approver` profile in organizations that never chose their own list
+    // (`organization.v2.approver_profile`, docs/profiles.md, task #3448).
+    parts.push(ua_store::org::APPROVER_PROFILE_PART.into());
     parts
 }
 

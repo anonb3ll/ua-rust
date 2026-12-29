@@ -694,6 +694,33 @@ fn resolve_person_profile_honors_membership_and_role_defaults_bounded_by_allowed
     assert_eq!(resolve(ORG_B, "usr_u4"), Profile::Developer);
     assert_eq!(resolve(ORG_B, "usr_u5"), Profile::Reviewer);
 
+    // Without coordinator an owner decides approvals (task #3448). An admin
+    // does only when its membership names the profile.
+    sql(
+        &db,
+        &format!(
+            "UPDATE orgs SET allowed_profiles = '[\"public\",\"reviewer\",\"developer\",\"lead\",\"approver\"]' \
+             WHERE id = '{ORG_B}'"
+        ),
+    );
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Approver);
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Lead);
+    assert_eq!(resolve(ORG_B, THIRD), Profile::Lead);
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET profile = 'approver' WHERE org_id = '{ORG_B}' AND user_id = '{OTHER}'"
+        ),
+    );
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Approver);
+    sql(
+        &db,
+        &format!(
+            "UPDATE orgs SET allowed_profiles = '[\"public\",\"reviewer\",\"developer\",\"lead\",\"coordinator\"]' \
+             WHERE id = '{ORG_B}'"
+        ),
+    );
+
     // Explicit membership profile narrows org_owner to reviewer.
     sql(
         &db,

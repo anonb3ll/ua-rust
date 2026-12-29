@@ -497,8 +497,7 @@ pub fn human(caller: &Caller) -> bool {
     human_kind(caller.kind)
 }
 
-/// [`human`] for an adapter that holds an actor kind rather than a
-/// [`Caller`] (the compatibility API's approval rule).
+/// [`human`] for code that holds an actor kind rather than a [`Caller`].
 pub fn human_kind(kind: ActorKind) -> bool {
     kind == ActorKind::Human
 }

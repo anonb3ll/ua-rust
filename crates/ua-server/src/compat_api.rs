@@ -152,12 +152,12 @@ fn may(state: &AppState, caller: &Caller, tool: &str) -> bool {
     state.hub.allows_tool(caller, tool)
 }
 
-/// The one "is this a human approver" rule for the compatibility API: a
-/// verified identity that `ua_org::authz` holds human (slice M2b).
-/// `approval_detail` reports what `action_approval` will actually allow, so
-/// both use this.
-fn human_approver(id: &AuthIdentity) -> bool {
-    id.verified && ua_tools::people::human_kind(id.kind)
+/// Who the approval endpoints pass on: a verified person, a hub owner or not
+/// (task #3428). It decides nothing. Which person may decide which approval is
+/// the rule of `approval_resolve` and `approval_pass_revoke`, which read the
+/// caller's membership and role on every call. An agent stops here.
+fn verified_person(id: &AuthIdentity, who: &Caller) -> bool {
+    id.verified && ua_tools::people::person(who)
 }
 
 /// Normalize an ISO 8601 date or datetime to the stored UTC form. A value
@@ -206,8 +206,11 @@ async fn all_tasks(
             args.insert("cursor".into(), json!(c));
         }
         match state.registry.call(&state.hub, caller, "task_list", Value::Object(args)).await {
-            Ok(v) => {
-                out.extend(v.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default());
+            Ok(mut v) => {
+                // Taken, not cloned: a page holds up to 500 rows.
+                if let Some(Value::Array(rows)) = v.get_mut("tasks").map(Value::take) {
+                    out.extend(rows);
+                }
                 cursor = v.get("next_cursor").and_then(Value::as_str).map(str::to_string);
                 if cursor.is_none() {
                     return (out, None, false);
@@ -312,7 +315,7 @@ async fn tasks_view(
             extra.insert("project".into(), json!(p));
         }
         let (done, e, t) = all_tasks(&state, &caller, "done", &extra).await;
-        out["completed"] = json!(done);
+        out["completed"] = Value::Array(done);
         out["completed_after"] = json!(after);
         out["completed_truncated"] = json!(t);
         if let Some(e) = e {
@@ -484,7 +487,8 @@ async fn action_approval(
     if !id.verified {
         return err(StatusCode::UNAUTHORIZED, "authenticated identity required");
     }
-    if !human_approver(&id) {
+    let caller = caller(&state, &id, &headers);
+    if !verified_person(&id, &caller) {
         return err(StatusCode::FORBIDDEN, "approval resolution requires a human identity");
     }
     let approval_id = match body.get("id") {
@@ -503,7 +507,6 @@ async fn action_approval(
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
     };
-    let caller = caller(&state, &id, &headers);
     let args = json!({ "id": approval_id, "decision": decision, "reason": reason });
     match state.registry.call(&state.hub, &caller, "approval_resolve", args.clone()).await {
         Ok(v) => {
@@ -525,7 +528,8 @@ async fn action_approval_pass(
     if !id.verified {
         return err(StatusCode::UNAUTHORIZED, "authenticated identity required");
     }
-    if !human_approver(&id) {
+    let caller = caller(&state, &id, &headers);
+    if !verified_person(&id, &caller) {
         return err(StatusCode::FORBIDDEN, "approval pass revocation requires a human identity");
     }
     let body = match object_body(&body) {
@@ -556,7 +560,6 @@ async fn action_approval_pass(
         }
         Some(_) => return err(StatusCode::BAD_REQUEST, "invalid reason; expected string"),
     }
-    let caller = caller(&state, &id, &headers);
     match state.registry.call(&state.hub, &caller, "approval_pass_revoke", args.clone()).await {
         Ok(v) => Json(v).into_response(),
         Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
@@ -775,19 +778,26 @@ async fn approval_detail(
     };
     let caller = caller(&state, &id, &headers);
     let hub = state.hub.clone();
-    let row = match state
+    let (row, refusal) = match state
         .registry
         .run_read(&state.hub, &caller, "approval_pending", json!({}), move |caller, _args| async move {
             // Only the caller's organization: another organization's approval
             // answers exactly as a missing one.
-            let org = caller.org_id;
+            let org = caller.org_id.clone();
             let cfg = hub.cfg().clone();
             hub.db()
                 .read_async(move |c| {
-                    approvals::get_with_cfg(c, &cfg, &org, approval_id).map(Some).or_else(|e| match e {
-                        UaError::NotFound(_) => Ok(None),
-                        other => Err(other),
-                    })
+                    let row = match approvals::get_with_cfg(c, &cfg, &org, approval_id) {
+                        Ok(row) => row,
+                        Err(UaError::NotFound(_)) => return Ok(None),
+                        Err(other) => return Err(other),
+                    };
+                    let refusal = if row.status == "pending" {
+                        approvals::approve_refusal(c, &cfg, &row, &caller)?
+                    } else {
+                        None
+                    };
+                    Ok(Some((row, refusal)))
                 })
                 .await
         })
@@ -808,13 +818,12 @@ async fn approval_detail(
         "revoked" => "revoked",
         _ => "none",
     };
-    let human = human_approver(&id);
     let (may_approve, why) = if row.status != "pending" {
         ("no", format!("approval is {}", row.status))
-    } else if !human {
+    } else if !verified_person(&id, &caller) {
         ("no", "only a human operator can approve".to_string())
-    } else if row.requested_by.as_deref() == Some(caller.label.as_str()) {
-        ("no", "the approver must differ from the requester".to_string())
+    } else if let Some(e) = refusal {
+        ("no", public_error_message(&e))
     } else if !state.hub.allows_tool(&caller, "approval_resolve") {
         ("no", format!("approval_resolve is not available to profile {}", caller.profile))
     } else {
@@ -1481,18 +1490,20 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
         .iter()
         .map(|(status, label)| {
             let cards = columns.remove(status).unwrap_or_default();
-            json!({
+            let mut column = json!({
                 "status": status,
                 "label": label,
                 "count": cards.len(),
-                "cards": cards,
                 "hidden_by_default": *status == "cancelled",
-            })
+            });
+            // Moved in, here and below: `json!` copies a value it names, and
+            // these hold every card.
+            column["cards"] = Value::Array(cards);
+            column
         })
         .collect();
     let mut out = json!({
         "as_of": ts_from_s(now),
-        "columns": column_rows,
         "swimlane_by": swimlane_by,
         "wip": { "lanes": wip_lanes, "agents": wip_agents, "agent_cap": null },
         "alerts": [],
@@ -1511,6 +1522,7 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
             "done_window_days": DONE_WINDOW_DAYS,
         },
     });
+    out["columns"] = Value::Array(column_rows);
     if !errors.is_empty() {
         out["error"] = json!(errors.join("; "));
         out["errors"] = json!(errors);

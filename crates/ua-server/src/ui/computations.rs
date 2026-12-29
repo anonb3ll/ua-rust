@@ -17,7 +17,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::work::MissingPage;
+use super::MissingPage;
 use super::{Outcome, PageCtx, Ui, list, non_empty, outcome, pretty, redirect, render, text};
 
 const MAX_LIST_CARDS: usize = 25;

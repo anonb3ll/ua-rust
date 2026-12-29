@@ -480,6 +480,18 @@ async fn v5_end_to_end_policy_trace_matrix_t1_t3b_t6_t7a_t8_t9() {
         })
         .unwrap();
     sign_bundle_offline(hub_v5_dir.path(), &sk, key_id);
+    // Normal verification: policy_trace is proven-match; non-dispatch merge has attempt_trace = missing-legacy.
+    let hub_v5_normal = verify_bundle_dir(hub_v5_dir.path(), &trust).unwrap();
+    assert!(hub_v5_normal.ok && hub_v5_normal.exit_code == 0, "hub v5 normal failed: {hub_v5_normal:?}");
+    let pt = hub_v5_normal.policy_trace.expect("v5 emits policy_trace");
+    assert_eq!(pt.result, TraceResult::ProvenMatch);
+    assert_eq!(pt.reason, "verified");
+    assert_eq!(pt.policy_revision, Some(1));
+    assert_eq!(pt.policy_document_sha256.as_deref(), Some(v1_sha.as_str()));
+    assert!(pt.independently_verified);
+    let at = hub_v5_normal.attempt_trace.expect("v5 emits attempt_trace");
+    assert_eq!(at.result, TraceResult::MissingLegacy);
+    // Strict `--require-proven-match` requires BOTH policy_trace and attempt_trace proven-match.
     let hub_v5_strict = verify_bundle_dir_with_options(
         hub_v5_dir.path(),
         &trust,
@@ -489,15 +501,10 @@ async fn v5_end_to_end_policy_trace_matrix_t1_t3b_t6_t7a_t8_t9() {
     )
     .unwrap();
     assert!(
-        hub_v5_strict.ok && hub_v5_strict.exit_code == 0,
-        "T1/T9 hub v5 strict failed: {hub_v5_strict:?}"
+        !hub_v5_strict.ok && hub_v5_strict.exit_code == 2,
+        "unbound merge must exit 2 under --require-proven-match: {hub_v5_strict:?}"
     );
-    let pt = hub_v5_strict.policy_trace.expect("v5 emits policy_trace");
-    assert_eq!(pt.result, TraceResult::ProvenMatch);
-    assert_eq!(pt.reason, "verified");
-    assert_eq!(pt.policy_revision, Some(1));
-    assert_eq!(pt.policy_document_sha256.as_deref(), Some(v1_sha.as_str()));
-    assert!(pt.independently_verified);
+    assert_eq!(hub_v5_strict.reason.as_deref(), Some("proven_match_required"));
 
     // 2. Org v5 (T8(b) / R2: policy document withheld -> hub-assertion, exit 2 strict).
     let org_v5_inline = hub
@@ -1197,6 +1204,10 @@ async fn v5_end_to_end_one_time_approval_and_same_digest_revisions_3a_3b() {
         })
         .unwrap();
     sign_bundle_offline(hub1_dir.path(), &sk, key_id);
+    let hub1_normal = verify_bundle_dir(hub1_dir.path(), &trust).unwrap();
+    assert!(hub1_normal.ok && hub1_normal.exit_code == 0, "approval hub v5 failed: {hub1_normal:?}");
+    assert_eq!(hub1_normal.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::ProvenMatch));
+    assert_eq!(hub1_normal.attempt_trace.as_ref().map(|a| a.result), Some(TraceResult::MissingLegacy));
     let hub1_strict = verify_bundle_dir_with_options(
         hub1_dir.path(),
         &trust,
@@ -1205,8 +1216,10 @@ async fn v5_end_to_end_one_time_approval_and_same_digest_revisions_3a_3b() {
         true,
     )
     .unwrap();
-    assert!(hub1_strict.ok && hub1_strict.exit_code == 0, "approval hub v5 strict failed: {hub1_strict:?}");
-    assert_eq!(hub1_strict.policy_trace.as_ref().map(|p| p.result), Some(TraceResult::ProvenMatch));
+    assert!(
+        !hub1_strict.ok && hub1_strict.exit_code == 2,
+        "unbound approval merge must exit 2 under strict: {hub1_strict:?}"
+    );
 
     let org1_inline = hub1
         .db()
@@ -1350,6 +1363,11 @@ async fn v5_end_to_end_one_time_approval_and_same_digest_revisions_3a_3b() {
         })
         .unwrap();
     sign_bundle_offline(dir3b.path(), &sk, key_id);
+    let v3b_normal = verify_bundle_dir(dir3b.path(), &trust).unwrap();
+    assert!(v3b_normal.ok && v3b_normal.exit_code == 0, "Case 3(b) E2E failed: {v3b_normal:?}");
+    let pt3b = v3b_normal.policy_trace.expect("policy_trace");
+    assert_eq!(pt3b.result, TraceResult::ProvenMatch);
+    assert_eq!(pt3b.policy_document_sha256.as_deref(), Some(v1_sha.as_str()));
     let v3b_strict = verify_bundle_dir_with_options(
         dir3b.path(),
         &trust,
@@ -1358,10 +1376,10 @@ async fn v5_end_to_end_one_time_approval_and_same_digest_revisions_3a_3b() {
         true,
     )
     .unwrap();
-    assert!(v3b_strict.ok && v3b_strict.exit_code == 0, "Case 3(b) E2E must prove match: {v3b_strict:?}");
-    let pt3b = v3b_strict.policy_trace.expect("policy_trace");
-    assert_eq!(pt3b.result, TraceResult::ProvenMatch);
-    assert_eq!(pt3b.policy_document_sha256.as_deref(), Some(v1_sha.as_str()));
+    assert!(
+        !v3b_strict.ok && v3b_strict.exit_code == 2,
+        "unbound Case 3(b) merge must exit 2 under strict: {v3b_strict:?}"
+    );
 }
 
 /// Devin findings #1 & #7 (red-before-green):

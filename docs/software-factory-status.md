@@ -290,7 +290,7 @@ back; see [policy](policy.md#approvals-in-the-audit-record).
 | `verify.trace-artifact-to-approval` | pass | |
 | `verify.trace-artifact-to-policy` | pass | Verified `v5` hub bundle proves the recorded policy revision and canonical SHA-256 offline under `--require-proven-match` (`proven-match`), while the `v5` organization bundle withholds the policy document and caps at `hub-assertion` ([design](artifact-policy-attempt-binding.md)). |
 | `verify.policy-reference-recorded` | pass | A label, not a resolvable policy. |
-| `verify.trace-artifact-to-run-attempt` | not-built | A merge is not recorded against a run attempt. |
+| `verify.trace-artifact-to-run-attempt` | pass | Resumed run attempts (`run_id`, `attempt`, `fence`, `binding_origin`) bind through deliverable revisions, handoffs, authorizations, and merges, and verify offline in `v5` hub and org bundles (`ua-verify` `attempt_trace`). |
 | `verify.trace-artifact-to-checks-at-revision` | pass | |
 | `verify.record-fingerprint-recomputed-offline` | pass | Detects only a record edited without updating the stated fingerprint. |
 | `verify.integrity-an-editor-cannot-recompute` | pass | The organization bundle's manifest is signed offline; recomputing the hashes without the key is refused. |

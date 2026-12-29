@@ -153,11 +153,11 @@ pub struct ActivityArgs {
     /// Exact agent label (the ledger originator). A label is local to one
     /// organization, so a hub-wide reader pairs it with `org_id`.
     pub agent: Option<String>,
-    /// Only events of this organization, for a hub-wide reader; anyone else
-    /// reads their own organization's in any case. A session or lifecycle
-    /// event of an agent outside the default organization is still recorded
-    /// in the default one, as `system`, so it is not among that
-    /// organization's.
+    /// Only events of this organization, for a hub-wide reader; any other
+    /// reader may pass only its own organization id (another is refused with
+    /// `org_forbidden`). Pre-migration session and lifecycle rows written
+    /// before `#3431` remain under `default` as `system`; new rows are
+    /// recorded in their own organization.
     pub org_id: Option<String>,
     /// ISO-8601 lower bound, e.g. `2026-07-10` or `2026-07-10T12:00:00+00:00`.
     pub since: Option<String>,
@@ -168,6 +168,7 @@ pub struct ActivityArgs {
 }
 
 fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaResult<Value> {
+    let org_filter = reader.check_org_filter(a.org_id.as_deref())?;
     let mut sql =
         String::from("SELECT seq, originator, created_at, channel, payload, org_id FROM event_log WHERE 1=1");
     let mut args: Vec<String> = Vec::new();
@@ -175,9 +176,9 @@ fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaRe
         sql.push_str(" AND originator = ?");
         args.push(agent.to_string());
     }
-    if let Some(org) = a.org_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(org) = org_filter {
         sql.push_str(" AND org_id = ?");
-        args.push(org.to_string());
+        args.push(org);
     }
     if let Some(since) = a.since.as_deref() {
         sql.push_str(" AND created_at >= ?");
@@ -240,6 +241,7 @@ fn metrics_snapshot(
     org: &str,
     reader: &EventReader,
     db_path: Option<&Path>,
+    wal_peak: Option<u64>,
     now: Timestamp,
 ) -> UaResult<Value> {
     let as_of = format_ts(now);
@@ -327,12 +329,13 @@ fn metrics_snapshot(
     let error_rate = tc_row.and_then(|r| r["value"].as_f64()).map_or(0.0, |v| round(v, 4));
     let scope_label =
         tc_res["scope_mode"].as_str().unwrap_or(if reader.unrestricted() { "all" } else { "own_calls" });
-    let size = match db_file_sizes(db_path) {
-        (Some(main), _) => main as i64,
-        _ => pragma_i64(c, "page_count")? * pragma_i64(c, "page_size")?,
+    let (main_size, wal_size) = db_file_sizes(db_path);
+    let size = match main_size {
+        Some(main) => main as i64,
+        None => pragma_i64(c, "page_count")? * pragma_i64(c, "page_size")?,
     };
     let stat = |f: fn(&[f64]) -> f64| if cycle.is_empty() { Value::Null } else { json!(round(f(&cycle), 3)) };
-    Ok(json!({
+    let mut out = json!({
         "generated_at": as_of,
         "events_last_7_days": events,
         "tasks_by_status": by_status,
@@ -349,7 +352,16 @@ fn metrics_snapshot(
             "scope": scope_label,
         },
         "db_size_bytes": size,
-    }))
+    });
+    // Shared-hub WAL telemetry is reported for the default organization only.
+    if org == ua_core::DEFAULT_ORG
+        && let Some(obj) = out.as_object_mut()
+    {
+        let peak = wal_peak.map(|p| p.max(wal_size.unwrap_or(0)));
+        obj.insert("wal_bytes".into(), json!(wal_size));
+        obj.insert("wal_peak_bytes".into(), json!(peak));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,10 +1105,11 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
         "metrics" => {
             let _: NoArgs = parse_params("observability", act, p)?;
             let path = ctx.hub.db().path().map(Path::to_path_buf);
+            let wal_peak = ctx.hub.db().wal_peak_bytes();
             let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
             let org = ctx.caller.org_id.clone();
             let now = ctx.hub.cfg().clock.timestamp();
-            read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), now)).await
+            read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await
         }
         "anomalies" => {
             let _: NoArgs = parse_params("observability", act, p)?;
@@ -1989,10 +2002,11 @@ fn neutral_ledger_check(ok: bool) -> Value {
 fn database_check(
     facts: &DbFacts,
     path: Option<&Path>,
+    wal_peak: Option<u64>,
     wal_probe: Option<ua_store::db::WalCheckpointInfo>,
 ) -> (Value, Value) {
     let (main, wal) = db_file_sizes(path);
-    database_check_with_sizes(facts, path.is_some(), main, wal, wal_probe)
+    database_check_with_sizes(facts, path.is_some(), main, wal, wal_peak, wal_probe)
 }
 
 fn database_check_with_sizes(
@@ -2000,6 +2014,7 @@ fn database_check_with_sizes(
     file_backed: bool,
     main: Option<u64>,
     wal: Option<u64>,
+    wal_peak: Option<u64>,
     wal_probe: Option<ua_store::db::WalCheckpointInfo>,
 ) -> (Value, Value) {
     let mut detail = format!(
@@ -2009,16 +2024,21 @@ fn database_check_with_sizes(
     if let Some(m) = main {
         detail.push_str(&format!("; file {m} bytes"));
     }
+    let page_bytes = facts.page_size.max(0) as u64;
     let uncheckpointed_frames = wal_probe.map(ua_store::db::WalCheckpointInfo::uncheckpointed_frames);
-    let uncheckpointed_bytes =
-        uncheckpointed_frames.map(|n| (n.max(0) as u64).saturating_mul(facts.page_size.max(0) as u64));
+    let uncheckpointed_bytes = uncheckpointed_frames.map(|n| (n.max(0) as u64).saturating_mul(page_bytes));
+    let log_bytes = wal_probe.map(|p| (p.log_frames.max(0) as u64).saturating_mul(page_bytes));
+    let effective_peak = wal_peak.map(|p| p.max(wal.unwrap_or(0)));
     if let Some(w) = wal {
+        let peak_note = effective_peak.map(|p| format!("peak {p} bytes since start; ")).unwrap_or_default();
         if let Some(p) = wal_probe {
             detail.push_str(&format!(
-                "; WAL {w} bytes ({} of {} frames uncheckpointed)",
+                "; WAL {w} bytes ({peak_note}{} of {} frames uncheckpointed)",
                 p.uncheckpointed_frames(),
                 p.log_frames
             ));
+        } else if let Some(p) = effective_peak {
+            detail.push_str(&format!("; WAL {w} bytes (peak {p} bytes since start)"));
         } else {
             detail.push_str(&format!("; WAL {w} bytes"));
         }
@@ -2033,6 +2053,9 @@ fn database_check_with_sizes(
         if unckpt > WAL_WARN_BYTES {
             status = DEGRADED;
             detail.push_str("; WAL checkpoints are lagging");
+        } else if log_bytes.unwrap_or(0) > WAL_WARN_BYTES {
+            status = DEGRADED;
+            detail.push_str("; WAL exceeds threshold (the log has not restarted yet)");
         } else if wal.unwrap_or(0) > WAL_WARN_BYTES {
             detail.push_str("; WAL file size reflects a past peak (checkpoints are current)");
         }
@@ -2119,6 +2142,7 @@ fn database_check_with_sizes(
     let stats = json!({
         "file_bytes": main,
         "wal_bytes": wal,
+        "wal_peak_bytes": effective_peak,
         "wal_frames": wal_probe.map(|p| p.log_frames),
         "wal_checkpointed_frames": wal_probe.map(|p| p.checkpointed_frames),
         "wal_uncheckpointed_frames": uncheckpointed_frames,
@@ -2726,7 +2750,8 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
     let path = ctx.hub.db().path();
     let (db_row, db_stats) = if hub_reader {
         let wal_probe = ctx.hub.db().wal_checkpoint_passive_try_async().await;
-        database_check(&facts, path, wal_probe)
+        let wal_peak = ctx.hub.db().wal_peak_bytes();
+        database_check(&facts, path, wal_peak, wal_probe)
     } else {
         (hub_resource_check(&ctx.caller, "database", "UA_DB_PATH", || Value::Null), Value::Null)
     };
@@ -3031,10 +3056,11 @@ pub fn register(r: &mut Registry) {
              and the database size.",
             |ctx: ToolCtx, _a: NoArgs| async move {
                 let path = ctx.hub.db().path().map(Path::to_path_buf);
+                let wal_peak = ctx.hub.db().wal_peak_bytes();
                 let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
                 let org = ctx.caller.org_id.clone();
                 let now = ctx.hub.cfg().clock.timestamp();
-                read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), now)).await
+                read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await
             },
         )
         .family("observability")
@@ -3239,33 +3265,63 @@ mod tests {
         facts.journal_mode = "wal".into();
         facts.page_size = 4096;
 
-        // 1. Large WAL file size (> 64 MiB), but passive checkpoint reports 0 uncheckpointed frames -> LIVE.
+        // 1. Large WAL file size (> 64 MiB), small log_frames and 0 uncheckpointed -> LIVE (past peak).
         let peak_wal = Some(73_735_672u64);
         let probe_current =
             Some(ua_store::db::WalCheckpointInfo { busy: false, log_frames: 120, checkpointed_frames: 120 });
         let (row, stats) =
-            database_check_with_sizes(&facts, true, Some(640_000_000), peak_wal, probe_current);
+            database_check_with_sizes(&facts, true, Some(640_000_000), peak_wal, peak_wal, probe_current);
         assert_eq!(row["status"], LIVE, "{row}");
         assert!(row["detail"].as_str().unwrap().contains("past peak"), "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("peak 73735672 bytes since start"), "{row}");
         assert_eq!(stats["wal_uncheckpointed_frames"], 0, "{stats}");
+        assert_eq!(stats["wal_peak_bytes"], 73_735_672, "{stats}");
 
-        // 2. Uncheckpointed frames exceed 64 MiB (17,000 * 4096 = 69.6 MiB) -> DEGRADED.
+        // 2. Large log_frames (> 64 MiB) even when passive checkpoints kept uncheckpointed_frames low -> DEGRADED.
+        let probe_unrestarted = Some(ua_store::db::WalCheckpointInfo {
+            busy: false,
+            log_frames: 18_000,
+            checkpointed_frames: 17_980,
+        });
+        let (row, stats) = database_check_with_sizes(
+            &facts,
+            true,
+            Some(640_000_000),
+            Some(75_000_000),
+            Some(80_000_000),
+            probe_unrestarted,
+        );
+        assert_eq!(row["status"], DEGRADED, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("the log has not restarted yet"), "{row}");
+        assert_eq!(stats["wal_uncheckpointed_frames"], 20, "{stats}");
+        assert_eq!(stats["wal_peak_bytes"], 80_000_000, "{stats}");
+
+        // 3. Uncheckpointed frames exceed 64 MiB (17,000 * 4096 = 69.6 MiB) -> DEGRADED.
         let probe_lagging = Some(ua_store::db::WalCheckpointInfo {
             busy: true,
             log_frames: 18_000,
             checkpointed_frames: 1_000,
         });
-        let (row, stats) =
-            database_check_with_sizes(&facts, true, Some(640_000_000), Some(80_000_000), probe_lagging);
+        let (row, stats) = database_check_with_sizes(
+            &facts,
+            true,
+            Some(640_000_000),
+            Some(80_000_000),
+            Some(80_000_000),
+            probe_lagging,
+        );
         assert_eq!(row["status"], DEGRADED, "{row}");
         assert!(row["detail"].as_str().unwrap().contains("checkpoints are lagging"), "{row}");
         assert_eq!(stats["wal_uncheckpointed_frames"], 17_000, "{stats}");
+        assert_eq!(stats["wal_peak_bytes"], 80_000_000, "{stats}");
 
-        // 3. No passive checkpoint probe available (e.g. writer busy) with large WAL -> honest peak caveat.
-        let (row, stats) = database_check_with_sizes(&facts, true, Some(640_000_000), peak_wal, None);
+        // 4. No passive checkpoint probe available (e.g. writer busy) with large WAL -> honest peak caveat.
+        let (row, stats) =
+            database_check_with_sizes(&facts, true, Some(640_000_000), peak_wal, peak_wal, None);
         assert_eq!(row["status"], DEGRADED, "{row}");
         assert!(row["detail"].as_str().unwrap().contains("size alone may be a past peak"), "{row}");
         assert!(stats["wal_uncheckpointed_frames"].is_null(), "{stats}");
+        assert_eq!(stats["wal_peak_bytes"], 73_735_672, "{stats}");
     }
 
     #[test]
