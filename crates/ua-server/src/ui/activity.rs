@@ -39,22 +39,33 @@ pub struct EventRow {
     pub payload: String,
 }
 
+fn display_originator(viewer_org: &str, event_org: &str, originator: &str) -> String {
+    if !event_org.is_empty() && event_org != viewer_org {
+        if originator.is_empty() { event_org.to_string() } else { format!("{event_org}/{originator}") }
+    } else {
+        originator.to_string()
+    }
+}
+
 impl EventRow {
-    fn from_value(v: &Value) -> Self {
+    fn from_value(v: &Value, viewer_org: &str) -> Self {
+        let org_id = text(v, "org_id");
+        let originator = display_originator(viewer_org, &org_id, &text(v, "originator"));
         Self {
             seq: int(v, "seq"),
             channel: text(v, "channel"),
-            originator: text(v, "originator"),
+            originator,
             created_at: text(v, "created_at"),
             payload: payload_text(v.get("payload").unwrap_or(&Value::Null)),
         }
     }
 
-    fn from_event(ev: &Event) -> Self {
+    fn from_event(ev: &Event, viewer_org: &str) -> Self {
+        let raw_originator = ev.originator.as_deref().unwrap_or_default();
         Self {
             seq: ev.seq,
             channel: ev.channel.clone(),
-            originator: ev.originator.clone().unwrap_or_default(),
+            originator: display_originator(viewer_org, &ev.org_id, raw_originator),
             created_at: ev.created_at.clone(),
             payload: payload_text(&ev.payload),
         }
@@ -160,7 +171,9 @@ async fn backfill(ui: &Ui, prefix: &str) -> Result<Vec<EventRow>, String> {
         args["channel_prefix"] = json!(prefix);
     }
     let v = ui.read("event_log_query", args).await?;
-    let mut rows: Vec<EventRow> = list(&v, "events").iter().map(EventRow::from_value).collect();
+    let viewer_org = ui.caller.org_id.as_str();
+    let mut rows: Vec<EventRow> =
+        list(&v, "events").iter().map(|ev| EventRow::from_value(ev, viewer_org)).collect();
     rows.reverse();
     rows.truncate(BACKFILL_SHOW);
     Ok(rows)
@@ -172,19 +185,23 @@ async fn backfill(ui: &Ui, prefix: &str) -> Result<Vec<EventRow>, String> {
 /// `auth_revoked` event ends the stream when the caller is no longer let in.
 pub async fn stream(ui: Ui, headers: HeaderMap, Query(q): Query<ActivityQuery>) -> Response {
     let prefix = clean_prefix(&q.channel_prefix);
-    let scope = EventScope { channels: None, channel_prefix: (!prefix.is_empty()).then_some(prefix) };
+    let scope =
+        EventScope { channels: None, channel_prefix: (!prefix.is_empty()).then_some(prefix), org_id: None };
     let resume = events::resume_point(&headers, None);
     let auth = events::StreamAuth::from_request(&headers, &ui.caller, "/ui/activity/stream");
+    let viewer_org = ui.caller.org_id.clone();
     match events::open(&ui.state, &ui.caller, auth, scope, resume).await {
-        Ok(stream) => Sse::new(stream.map(sse_row)).keep_alive(KeepAlive::default()).into_response(),
+        Ok(stream) => Sse::new(stream.map(move |item| sse_row(item, &viewer_org)))
+            .keep_alive(KeepAlive::default())
+            .into_response(),
         Err(e) => (crate::api::status_for(&e), super::describe("event_log_query", &e)).into_response(),
     }
 }
 
-fn sse_row(item: StreamItem) -> Result<SseEvent, Infallible> {
+fn sse_row(item: StreamItem, viewer_org: &str) -> Result<SseEvent, Infallible> {
     Ok(match item {
         StreamItem::Event(ev) => {
-            let row = EventRow::from_event(&ev);
+            let row = EventRow::from_event(&ev, viewer_org);
             let html = EventRowTpl { e: &row }.render().unwrap_or_default().replace(['\n', '\r'], " ");
             SseEvent::default().event("ledger").id(ev.seq.to_string()).data(html)
         }

@@ -772,30 +772,47 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
     }
     // Ledger order is `seq`; a store without it (a Python hub source, which
     // `ua import python-hub` points here) is read in rowid order, and an
-    // event without a `ulid` is named by its rowid.
+    // event without a `ulid` is named by its rowid. When `event_log` has an
+    // `org_id` column, key events by `(org_id, folded_label)` so one
+    // organization's registration or forget never flags a same-named agent in
+    // another organization; when absent (a legacy Python-hub DB), fall back to
+    // label-only matching across rows.
     let log_cols = columns(conn, "event_log")?;
     let order = if log_cols.contains("seq") { "seq" } else { "rowid" };
     let id = if log_cols.contains("ulid") { "ulid" } else { "'rowid:' || rowid" };
+    let has_log_org = log_cols.contains("org_id");
+    let log_org = if has_log_org { "org_id" } else { "NULL" };
     let mut stmt = conn.prepare(&format!(
         "SELECT {order}, CAST({id} AS TEXT), created_at, channel = 'agent.lifecycle', \
                 CASE WHEN channel = 'agent.lifecycle' THEN json_extract(payload, '$.agent') \
-                     ELSE json_extract(payload, '$.label') END \
+                     ELSE json_extract(payload, '$.label') END, \
+                {log_org} \
          FROM event_log \
          WHERE (channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten') \
             OR channel = 'agent.agent.registered' \
          ORDER BY {order}"
     ))?;
-    // By folded label: (ulid, at, is_forget), in ledger (`seq`) order.
-    let mut events: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    // By (Some(org_id) when event_log has org_id else None, folded label):
+    // (ulid, at, is_forget), in ledger (`seq`) order.
+    type ReuseEventKey = (Option<String>, String);
+    type ReuseEventRow = (String, String, bool);
+    let mut events: BTreeMap<ReuseEventKey, Vec<ReuseEventRow>> = BTreeMap::new();
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(1)?, r.get::<_, Value>(2)?, r.get::<_, bool>(3)?, r.get::<_, Value>(4)?))
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, Value>(2)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, Value>(4)?,
+            r.get::<_, Value>(5)?,
+        ))
     })?;
     for row in rows {
-        let (ulid, at, is_forget, label) = row?;
-        // A value that is not text names no label (and no time). Outside
-        // the default organization the hub writes no label into the event.
+        let (ulid, at, is_forget, label, ev_org) = row?;
+        // A value that is not text names no label (and no time).
         if let (Ok(label), Ok(at)) = (name_of(label), name_of(at)) {
-            events.entry(label.to_ascii_lowercase()).or_default().push((ulid, at, is_forget));
+            let org_key =
+                has_log_org.then(|| org_of(ev_org).unwrap_or_else(|| ua_core::DEFAULT_ORG.to_string()));
+            events.entry((org_key, label.to_ascii_lowercase())).or_default().push((ulid, at, is_forget));
         }
     }
     if events.is_empty() {
@@ -816,11 +833,13 @@ pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCan
         ))
     })? {
         let (rowid, label, created, row_org, has_id) = row?;
-        let default_org = org_of(row_org).as_deref() == Some(ua_core::DEFAULT_ORG);
+        let row_org_str = org_of(row_org).unwrap_or_else(|| ua_core::DEFAULT_ORG.to_string());
+        let default_org = row_org_str == ua_core::DEFAULT_ORG;
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
         };
-        let Some(history) = events.get(&label.to_ascii_lowercase()) else {
+        let lookup_key = (has_log_org.then_some(row_org_str), label.to_ascii_lowercase());
+        let Some(history) = events.get(&lookup_key) else {
             continue;
         };
         let earlier = |at: &str, is_forget: bool| -> bool {
@@ -1251,6 +1270,88 @@ mod tests {
         let with_ids = forget_reuse(&conn, true).unwrap();
         assert_eq!((with_ids.count, with_ids.dangling.count), (1, 0), "{with_ids:?}");
         assert_eq!(with_ids.forget_events, [forget]);
+    }
+
+    /// `#3431` Part B regression: once non-default organizations record their
+    /// own labels in `event_log` (with `org_id`), an earlier registration or
+    /// forget in `org-b` must NOT flag a later `default` agent with the same
+    /// label as a reuse candidate, while `org-b`'s own forget-and-reuse stays
+    /// isolated to `org-b`.
+    #[test]
+    fn org_b_events_do_not_flag_default_same_name_agent_as_reuse_candidate() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT NOT NULL, org_id TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE event_log (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ulid TEXT NOT NULL,
+                 channel TEXT NOT NULL,
+                 payload TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 org_id TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        const T0: &str = "2026-01-01T00:00:00+00:00";
+        const T1: &str = "2026-01-02T00:00:00+00:00";
+        const T2: &str = "2026-01-03T00:00:00+00:00";
+        // org-b registers `shared-x` at T0, forgets it at T1, and re-registers at T2.
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01BREG00000000000000000001",
+                "agent.agent.registered",
+                r#"{"label":"shared-x"}"#,
+                T0,
+                "org-b"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01BFORGET00000000000000002",
+                "agent.lifecycle",
+                r#"{"kind":"lifecycle.forgotten","agent":"shared-x"}"#,
+                T1,
+                "org-b"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01BREG00000000000000000003",
+                "agent.agent.registered",
+                r#"{"label":"shared-x"}"#,
+                T2,
+                "org-b"
+            ],
+        )
+        .unwrap();
+        // default registers its first-ever `shared-x` at T2 (must NOT be flagged by org-b's history).
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, org_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "01DREG00000000000000000004",
+                "agent.agent.registered",
+                r#"{"label":"shared-x"}"#,
+                T2,
+                "default"
+            ],
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO agents (label, org_id, created_at) VALUES
+                 ('shared-x', 'default', '{T2}'),
+                 ('shared-x', 'org-b',   '{T2}');"
+        ))
+        .unwrap();
+
+        let candidates = forget_reuse_candidates(&conn).unwrap();
+        assert_eq!(candidates.len(), 1, "only org-b's reused row is a candidate: {candidates:?}");
+        assert_eq!(candidates[0].rowid, 2, "default's row (rowid 1) must not be flagged: {candidates:?}");
+        assert_eq!(candidates[0].label, "shared-x");
     }
 
     #[test]

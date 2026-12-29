@@ -429,6 +429,10 @@ impl EventInput {
     }
 }
 
+fn default_org_id() -> String {
+    ua_core::DEFAULT_ORG.to_string()
+}
+
 /// A stored event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Event {
@@ -443,10 +447,10 @@ pub struct Event {
     pub dedupe_key: Option<String>,
     pub prev_hash: Option<String>,
     pub entry_hash: Option<String>,
-    /// The row's organization (omitted from wire JSON to preserve event shape;
-    /// used in memory by live event streams to enforce ordinary-channel
-    /// organization isolation without an extra SQLite read).
-    #[serde(skip, default)]
+    /// The row's organization (serialized on the wire so hub-wide readers can
+    /// tell same-named agents in different organizations apart; defaults to
+    /// `"default"` when deserializing older JSON that omitted it).
+    #[serde(default = "default_org_id")]
     pub org_id: String,
 }
 
@@ -812,6 +816,9 @@ pub struct EventQuery {
     pub after_ulid: Option<String>,
     pub after_seq: Option<i64>,
     pub originator: Option<String>,
+    /// Only events of this organization (narrows the caller's visibility
+    /// predicate; applies to both returned rows and liveness counts).
+    pub org_id: Option<String>,
     /// Only events whose payload's top-level `item_id` equals this.
     pub item_id: Option<String>,
     pub limit: Option<usize>,
@@ -876,8 +883,8 @@ impl EventQuery {
 
     /// The `WHERE` filters (without the leading `WHERE`), with their values.
     /// `cursors` adds the cursor, time, originator and item filters; without
-    /// it only the channel filter applies.
-    fn filters(&self, cursors: bool) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    /// it only the channel and organization filters apply.
+    fn filters(&self, cursors: bool, org_cols: bool) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
         let mut sql = String::from("1=1");
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some((exact, prefixes)) = self.channel_matchers() {
@@ -894,6 +901,14 @@ impl EventQuery {
                 args.push(Box::new(p.to_string()));
             }
             sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+        }
+        if let Some(org) = &self.org_id {
+            if org_cols {
+                sql.push_str(" AND org_id = ?");
+                args.push(Box::new(org.clone()));
+            } else if org != ua_core::DEFAULT_ORG {
+                sql.push_str(" AND 1=0");
+            }
         }
         if !cursors {
             return (sql, args);
@@ -939,9 +954,9 @@ pub fn query_filtered(
     predicate: &'static str,
     values: &[&dyn rusqlite::ToSql],
 ) -> UaResult<EventPage> {
-    let (filters, args) = q.filters(true);
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let org_cols = has_org_columns(conn)?;
+    let (filters, args) = q.filters(true, org_cols);
     let cols = if org_cols { COLUMNS_WITH_ORG } else { COLUMNS };
     let sql = format!("SELECT {cols} FROM event_log WHERE {filters} AND ({predicate})");
     // With a cursor, page forward: the oldest `limit` rows after it, so a
@@ -960,7 +975,7 @@ pub fn query_filtered(
     let mapper = if org_cols { from_row_with_org } else { from_row };
     let events = stmt.query_map(rusqlite::params_from_iter(bindings), mapper)?.collect::<Result<_, _>>()?;
     let liveness = if q.with_liveness {
-        let (filters, args) = q.filters(false);
+        let (filters, args) = q.filters(false, org_cols);
         let sql =
             format!("SELECT COUNT(*), MAX(created_at) FROM event_log WHERE {filters} AND ({predicate})");
         let mut stmt = conn.prepare(&sql)?;
