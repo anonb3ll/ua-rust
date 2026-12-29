@@ -514,13 +514,11 @@ Needed from the owner:
    slice 3 is built until this is decided.
 2. Confirm or change the three defaults above.
 
-For [lead grants](#lead-grants), the direction (a standing grant with limits)
-is decided. Still needed from the owner:
+For [lead grants](#lead-grants), the owner has decided the direction (a
+standing grant with limits) and that the lead writes each worker's work order
+under an approved goal, recorded but not read by a human first. Still needed
+from the owner:
 
-3. **Who writes the work orders.** The design lets the lead write them under
-   an approved goal. The stricter choice is that a worker may only be given a
-   work-proposal item a human approved. That keeps the contract-only rule
-   whole, but the lead then waits for a person whenever the plan changes.
-4. **The limits.** 10 runs, 4 at once, 1 hour a run and 8 hours in total by
+3. **The limits.** 10 runs, 4 at once, 1 hour a run and 8 hours in total by
    default; 40 runs, 8 at once and 24 hours at most; a spend limit set by
    hand each time.
