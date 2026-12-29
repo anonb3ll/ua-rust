@@ -188,13 +188,12 @@ it("asks the hub to filter, with the session's CSRF token", async () => {
   expect(calls.every((c) => c.csrf === "t0")).toBe(true);
 });
 
-it("groups the board by status and keeps the top-level Classic view link", async () => {
+it("groups the board by status and removes the retired Classic view link", async () => {
   open({ view: "board" });
   expect(await screen.findByRole("heading", { name: "Backlog (1)" })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Doing (1)" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: /^Done/ })).toBeNull();
-  const classic = screen.getByRole("link", { name: "Classic view" });
-  expect(classic.getAttribute("href")).toBe("/ui/work");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 });
 
 it("shows a refusal instead of an empty list", async () => {

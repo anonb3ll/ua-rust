@@ -9,7 +9,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::work::MissingPage;
+use super::MissingPage;
 use super::{PageCtx, Ui, clip, int, list, non_empty, render, text};
 
 // ---------------------------------------------------------------------------

@@ -48,7 +48,7 @@ async fn seed(hub: &TestHub) {
     }
 }
 
-const PAGES: [&str; 5] = ["/ui/work", "/ui/work?q=board", "/ui/plans", "/ui/memory", "/ui/activity"];
+const PAGES: [&str; 3] = ["/ui/plans", "/ui/memory", "/ui/activity"];
 
 #[tokio::test]
 async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
@@ -62,33 +62,24 @@ async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
         let resp = hub.send(get(uri, Some(&cookie), None)).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
     }
+    // `/api/board` composes `task_list`, `dependency_list`, and `delegate_list`
+    // inside `page_reads`: a human browser session writes no `tool_calls` rows.
     let board = hub.send(get("/api/board?include_cancelled=1", Some(&cookie), None)).await;
     assert_eq!(board.status(), StatusCode::OK);
     assert!(text_body(board).await.contains("Wire the board"));
     assert_eq!(total(&hub), before, "a page view wrote tool_calls rows: {:?}", rows(&hub));
 
-    // /ui/tasks/{id} also runs `task_comment` (a mixed read/write tool whose
-    // row is kept), so assert specifically that its `dependency_list` read
-    // runs inside `page_reads` and leaves no `tool_calls` row for a human
-    // browser session, while an agent caller still records `dependency_list`.
-    let detail = hub.send(get("/ui/tasks/1", Some(&cookie), None)).await;
-    assert_eq!(detail.status(), StatusCode::OK);
-    assert!(text_body(detail).await.contains("Wire the board"));
+    // An agent caller on a composed `/ui` page still records each inner read.
+    let agent_plans = hub.send(get("/ui/plans", None, Some(BUILDER))).await;
+    assert_eq!(agent_plans.status(), StatusCode::OK);
     assert!(
-        !rows(&hub).iter().any(|(tool, _, _)| tool == "dependency_list" || tool == "task_list"),
-        "human /ui/tasks/1 view wrote dependency_list or task_list row: {:?}",
-        rows(&hub)
-    );
-    let agent_detail = hub.send(get("/ui/tasks/1", None, Some(BUILDER))).await;
-    assert_eq!(agent_detail.status(), StatusCode::OK);
-    assert!(
-        rows(&hub).iter().any(|(tool, page, count)| tool == "dependency_list" && !page && *count == 1),
-        "agent /ui/tasks/1 view should record dependency_list: {:?}",
+        rows(&hub).iter().any(|(tool, page, count)| tool == "plan_list" && !page && *count == 1),
+        "agent /ui/plans view should record plan_list: {:?}",
         rows(&hub)
     );
     assert!(
-        rows(&hub).iter().any(|(tool, page, count)| tool == "task_list" && !page && *count == 1),
-        "agent /ui/tasks/1 view should record task_list: {:?}",
+        rows(&hub).iter().any(|(tool, page, count)| tool == "delegate_list" && !page && *count == 1),
+        "agent /ui/plans view should record delegate_list: {:?}",
         rows(&hub)
     );
 }
@@ -122,10 +113,10 @@ async fn an_agent_reading_the_board_leaves_one_summary_row_per_view() {
         .unwrap();
     assert_eq!(builder, 2);
 
-    // The same agent on a /ui page is recorded call by call, as before.
+    // The same agent on a /ui page is recorded call by call (`plan_list` + `delegate_list`).
     let before = total(&hub);
-    assert_eq!(hub.send(get("/ui/work", None, Some(BUILDER))).await.status(), StatusCode::OK);
-    assert_eq!(total(&hub), before + 6, "{:?}", rows(&hub));
+    assert_eq!(hub.send(get("/ui/plans", None, Some(BUILDER))).await.status(), StatusCode::OK);
+    assert_eq!(total(&hub), before + 2, "{:?}", rows(&hub));
 }
 
 /// With a policy file loaded every call reserves its row up front (rate
@@ -145,9 +136,9 @@ async fn with_a_policy_file_every_page_read_keeps_its_row() {
     seed(&hub).await;
     let cookie = hub.sign_in("operator").await;
     let before = total(&hub);
-    assert_eq!(hub.send(get("/ui/work", Some(&cookie), None)).await.status(), StatusCode::OK);
+    assert_eq!(hub.send(get("/ui/plans", Some(&cookie), None)).await.status(), StatusCode::OK);
     let after = rows(&hub);
-    assert_eq!(total(&hub), before + 6, "{after:?}");
+    assert_eq!(total(&hub), before + 2, "{after:?}");
     assert!(after.iter().all(|(_, page, _)| !page), "reserved rows are ordinary rows: {after:?}");
 }
 
@@ -235,12 +226,19 @@ async fn an_mcp_tool_call_is_tracked_and_recorded() {
     assert!(hub.state.calls.is_empty(), "the tracked call finished");
 }
 
-/// `GET /api/approvals/{id}` and `GET /ui/tasks/{id}` run through
-/// `Registry::run_read`, so policy rules and suspended organizations refuse
-/// them just like the list endpoints (#2939).
+/// `GET /api/approvals/{id}` and `POST /api/tools/task_list` run through
+/// `Registry`, so policy rules and suspended organizations refuse them
+/// without leaking rows (#2939).
 #[tokio::test]
 async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
-    // 1. Policy deny blocks both detail routes.
+    let post_task_list = |token: &str| {
+        Request::post("/api/tools/task_list")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap()
+    };
+    // 1. Policy deny blocks both read routes.
     let policy = std::env::temp_dir().join(format!("ua-read-path-deny-{}.yaml", std::process::id()));
     std::fs::write(
         &policy,
@@ -270,7 +268,7 @@ async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(!text_body(resp).await.contains("secret-approval"));
 
-    let resp = hub.send(get("/ui/tasks/1", None, Some(BUILDER))).await;
+    let resp = hub.send(post_task_list(BUILDER)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(!text_body(resp).await.contains("Wire the board"));
     let _ = std::fs::remove_file(&policy);
@@ -311,7 +309,7 @@ async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
         )
         .await
         .unwrap();
-    let task_id = hub
+    let _task_id = hub
         .state
         .registry
         .call(&hub.state.hub, &org_human, "task_add", json!({ "title": "Org B secret task" }))
@@ -338,11 +336,11 @@ async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
     let resp = hub.send(get(&format!("/api/approvals/{org_approval_id}"), None, Some(org_token))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(text_body(resp).await.contains("org-b-secret-approval"));
-    let resp = hub.send(get(&format!("/ui/tasks/{task_id}"), None, Some(org_token))).await;
+    let resp = hub.send(post_task_list(org_token)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(text_body(resp).await.contains("Org B secret task"));
 
-    // Suspend the org: both detail routes refuse with 403 and leak nothing.
+    // Suspend the org: both routes refuse with 403 and leak nothing.
     hub.state
         .hub
         .db()
@@ -354,7 +352,7 @@ async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
     let resp = hub.send(get(&format!("/api/approvals/{org_approval_id}"), None, Some(org_token))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(!text_body(resp).await.contains("org-b-secret-approval"));
-    let resp = hub.send(get(&format!("/ui/tasks/{task_id}"), None, Some(org_token))).await;
+    let resp = hub.send(post_task_list(org_token)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(!text_body(resp).await.contains("Org B secret task"));
 }
