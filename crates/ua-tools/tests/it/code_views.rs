@@ -931,6 +931,19 @@ async fn a_file_that_parses_in_part_is_indexed_and_never_looks_complete() {
     let other = t.ok("fs_index_status", json!({ "path": "app" })).await;
     assert_eq!(other["freshness"].get("partial"), None, "{other}");
 
+    // Rows from before the column existed say nothing about errors, but an older
+    // extractor wrote them: they are never current, and a refresh reads them again.
+    let before = "UPDATE code_blobs SET partial = 0, extractor_version = extractor_version - 1";
+    t.hub.db().write(|tx| Ok(tx.execute(before, [])?)).unwrap();
+    for path in [".", FIX] {
+        let f = t.freshness(path).await;
+        assert_eq!((&f["state"], &f["reason"]), (&json!("stale"), &json!("older_extractor")), "{f}");
+    }
+    t.pass().await;
+    for path in [".", FIX] {
+        named(&t.freshness(path).await);
+    }
+
     // An edit that still has the error is behind until the next refresh.
     write(&t.ws, "web/kg.ts", &format!("{src}export function late() {{}}\n"));
     let v = t.ok("fs_call_graph", json!({ "symbol": "f7" })).await;

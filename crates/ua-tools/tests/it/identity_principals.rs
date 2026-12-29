@@ -250,6 +250,7 @@ const POST_M1_PARTS: [&str; 95] = [
     ua_store::attempt_binding::SCHEMA.name,
     ua_store::org::APPROVER_PROFILE_PART.name,
     ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name,
+    ua_tools::families::code::V7_SCHEMA.name,
 ];
 
 #[test]
