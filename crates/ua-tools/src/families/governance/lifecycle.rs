@@ -1576,6 +1576,11 @@ pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value>
                         ),
                     ));
                 }
+                // A rename always takes a new name, so a token that already
+                // holds a reserved one makes no exception here.
+                if ua_store::identity::is_reserved_agent_label(&new_label) {
+                    return Err(agents::hub_sender_label(&new_label));
+                }
                 agents::require_label_free(tx, &reserved, &org, &new_label)?;
                 if agents::holder_id(tx, &org, &new_label)?.is_some_and(|other| other != agent_id)
                     || load_in(tx, &org, &new_label, None)?.is_some()

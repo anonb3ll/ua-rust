@@ -856,6 +856,33 @@ fn check_rehearsal(db_path: &Path) -> CheckResult {
     }
 }
 
+/// Agents holding a name the hub sends its own messages under. New ones are
+/// refused; these were stored before that rule and keep working, so the owner
+/// is told which mail could be mistaken for the hub's.
+fn check_reserved_labels(db_path: &Path, cfg: &Config) -> CheckResult {
+    let found = open_ro(db_path).and_then(|c| {
+        // A hub owner's own token is a person's, as the server judges it.
+        let person = |l: &str| ua_tools::people::hub_owner_label(&c, cfg, l).unwrap_or(false);
+        Ok(ua_store::identity::stored_reserved_labels(&c, &ua_core::time::now(), person)?)
+    });
+    match found {
+        Ok(l) if l.is_empty() => {
+            check("reserved_labels", Status::Pass, "no agent holds a name kept for the hub's own messages")
+        }
+        Ok(l) => check(
+            "reserved_labels",
+            Status::Warn,
+            format!(
+                "agent label(s) {} look like the hub's own senders; they keep working, but rename or retire \
+                 them (coordination_manage agent_rename / agent_retire) so their messages are not mistaken \
+                 for the hub's",
+                l.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        ),
+        Err(e) => check("reserved_labels", Status::Warn, format!("could not read agent labels: {e}")),
+    }
+}
+
 fn check_schema(db_path: &Path) -> CheckResult {
     if !db_path.is_file() {
         return check("schema", Status::Warn, "database does not exist yet");
@@ -1075,6 +1102,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                     ));
                     checks.push(check_schema(&db_path));
                     checks.push(check_rehearsal(&db_path));
+                    checks.push(check_reserved_labels(&db_path, &cfg));
                     checks.push(match h.ledger {
                         None => check("ledger", Status::Fail, "database is missing the event_log table"),
                         Some(l) if l.ok => check(
@@ -1339,6 +1367,25 @@ mod tests {
         .unwrap();
         assert_eq!(count_active_tokens_ro(&db_path).unwrap(), Some(1));
         assert_eq!(check_auth_lockout(&cfg).status, Status::Pass);
+    }
+
+    #[test]
+    fn reserved_labels_names_the_agents_that_look_like_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ua.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default');",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let clean = check_reserved_labels(&db_path, &cfg);
+        assert_eq!(clean.status, Status::Pass, "{}", clean.detail);
+        conn.execute("INSERT INTO agents VALUES ('hub-old', 'default')", []).unwrap();
+        let found = check_reserved_labels(&db_path, &cfg);
+        assert_eq!(found.status, Status::Warn, "{}", found.detail);
+        assert!(found.detail.contains("hub-old") && !found.detail.contains("builder-1"), "{}", found.detail);
     }
 
     #[test]

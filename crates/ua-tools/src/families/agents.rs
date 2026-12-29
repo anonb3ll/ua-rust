@@ -264,26 +264,40 @@ impl Reserved {
 /// organization's rows are never read: a label is local to its organization
 /// (slice I9).
 pub(crate) fn label_holder(c: &Connection, org: &str, label: &str) -> UaResult<Option<Option<String>>> {
+    label_held_by(c, org, label, false)
+}
+
+/// [`label_holder`], or with `speaking` only what an agent speaks as today: no
+/// lifecycle row, and no token bound to an agent, which speaks as that agent's
+/// current label (its own row) whatever label the token row recorded.
+fn label_held_by(c: &Connection, org: &str, label: &str, speaking: bool) -> UaResult<Option<Option<String>>> {
     let now = ua_core::time::now();
     let two: &[&dyn rusqlite::ToSql] = &[&org, &label];
-    let three: &[&dyn rusqlite::ToSql] = &[&org, &label, &now];
-    for (sql, params) in [
+    let four: &[&dyn rusqlite::ToSql] = &[&org, &label, &now, &speaking];
+    for (counts, sql, params) in [
         (
+            true,
             "SELECT agent_id FROM agents WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE \
              ORDER BY (label = ?2) DESC LIMIT 1",
             two,
         ),
         (
+            !speaking,
             // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
             "SELECT NULL FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2",
             two,
         ),
         (
+            true,
             "SELECT NULL FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 COLLATE NOCASE \
-             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) LIMIT 1",
-            three,
+             AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) \
+             AND (NOT ?4 OR agent_id IS NULL) LIMIT 1",
+            four,
         ),
     ] {
+        if !counts {
+            continue;
+        }
         let held: Option<Option<String>> = c.query_row(sql, params, |r| r.get(0)).optional()?;
         if held.is_some() {
             return Ok(held);
@@ -338,6 +352,44 @@ pub(crate) fn label_reserved(label: &str) -> UaError {
     )
 }
 
+/// `reserved_sender`: `label` is a name the hub sends its own messages under.
+pub(crate) fn hub_sender_label(label: &str) -> UaError {
+    UaError::denied(
+        "reserved_sender",
+        format!(
+            "agent label {label:?} is reserved for the hub's own messages; use another label. Nothing was changed"
+        ),
+    )
+}
+
+/// Refuse `label` for an agent when it is a name the hub sends its own
+/// messages under ([`ua_store::identity::is_reserved_agent_label`]), so no
+/// agent's mail can pass as the hub's. Hub configuration naming the label
+/// makes no exception. A label an agent row of `org` already holds, or an
+/// active, unexpired managed token bound to no agent yet, was stored before
+/// this rule and keeps working (`ua doctor` lists those). A lifecycle row
+/// alone holds nothing here: pausing a name does not open it. Nor does the
+/// token of an agent renamed away from the name.
+pub fn require_unreserved(c: &Connection, org: &str, label: &str) -> UaResult<()> {
+    if ua_store::identity::is_reserved_agent_label(label) && label_held_by(c, org, label, true)?.is_none() {
+        return Err(hub_sender_label(label));
+    }
+    Ok(())
+}
+
+/// Refuse `label` for an agent of `org`: a name kept for the hub's own
+/// messages ([`require_unreserved`]), then everything
+/// [`require_principal_label_free`] refuses.
+pub(crate) fn require_label_free(
+    c: &Connection,
+    reserved: &Reserved,
+    org: &str,
+    label: &str,
+) -> UaResult<()> {
+    require_unreserved(c, org, label)?;
+    require_principal_label_free(c, reserved, org, label)
+}
+
 /// Refuse `label` when hub configuration reserves it and `org` is not the
 /// default organization (`label_reserved`), or when `org` does not hold it
 /// yet and so it would be a new name outside the §3 charset ([`new_label`]).
@@ -348,7 +400,10 @@ pub(crate) fn label_reserved(label: &str) -> UaError {
 /// organization a label `org` does not already hold is refused
 /// (`policy_unavailable`): fail closed rather than let another organization
 /// take a label the broken file may name.
-pub(crate) fn require_label_free(
+///
+/// The part of [`require_label_free`] that also holds for a person, whose
+/// name may start with `hub-`.
+pub(crate) fn require_principal_label_free(
     c: &Connection,
     reserved: &Reserved,
     org: &str,
@@ -391,6 +446,7 @@ fn new_label(label: &str) -> UaResult<()> {
 /// row for a label that never registered).
 pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, org: &str, label: &str) -> UaResult<()> {
     if !reserved.contains(label) && label_holder(c, org, label)?.is_none() {
+        require_unreserved(c, org, label)?;
         new_label(label)?;
     }
     Ok(())
