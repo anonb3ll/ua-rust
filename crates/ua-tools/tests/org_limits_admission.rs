@@ -1020,3 +1020,101 @@ async fn a_refused_claim_changes_nothing_and_the_item_is_claimed_after_the_refil
     assert_eq!(h.err(&me, "node_claim", bad).await.code(), "invalid_argument");
     assert_eq!(h.drain(&me).await, 1);
 }
+
+// ---------------------------------------------------------------------------
+// What an organization sees of its limits.
+
+/// The doctor's lines about limits, as `(capability, status, detail, usage)`.
+async fn doctor(h: &Harness, who: &Caller) -> Vec<(String, String, String, Value)> {
+    let out = h.ok(who, "system_doctor", json!({})).await;
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let rows = out["checks"].as_array().unwrap().iter();
+    rows.filter(|c| c["capability"].as_str().unwrap().starts_with("organization_limits"))
+        .map(|c| (text(&c["capability"]), text(&c["status"]), text(&c["detail"]), c["usage"].clone()))
+        .collect()
+}
+
+/// Both ways to the metrics.
+async fn metrics(h: &Harness, who: &Caller) -> [Value; 2] {
+    let direct = h.ok(who, "metrics_snapshot", json!({})).await;
+    let args = json!({ "action": "metrics", "params": {} });
+    [direct, h.ok(who, "observability_manage", args).await]
+}
+
+#[tokio::test]
+async fn an_organization_sees_its_own_use_and_no_other() {
+    let h = setup(&limits(3, 3));
+    add_org(&h.hub, "org-b", "active");
+    // Reads every organization's events, and still only its own limits.
+    let (hub_wide, theirs) = (unrestricted(), Caller { enforce_profile: false, ..dev_in("org-b") });
+    h.err(&hub_wide, "task_list", json!({})).await;
+    h.err(&hub_wide, "task_list", json!({})).await;
+    h.advance(3);
+    let slot = h.take(&theirs, Work::Write).await;
+
+    let mine = json!({ "revision": 1, "in_flight": 0, "writes_in_flight": 0, "refused": { "requests": 2 } });
+    let rows = doctor(&h, &hub_wide).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((&*rows[0].0, &*rows[0].1, &rows[0].3), ("organization_limits", "LIVE", &mine));
+    assert!(rows[0].2.contains("2 refused"), "{rows:?}");
+    assert_eq!((&*rows[1].0, &*rows[1].1), ("organization_limits_file", "LIVE"));
+    for out in metrics(&h, &hub_wide).await {
+        // The call that asks is itself running.
+        let want =
+            json!({ "revision": 1, "in_flight": 1, "writes_in_flight": 0, "refused": { "requests": 2 } });
+        assert_eq!(out["organization_limits"], want);
+    }
+
+    let rows = doctor(&h, &theirs).await;
+    let want = json!({ "revision": 1, "in_flight": 1, "writes_in_flight": 1, "refused": {} });
+    assert_eq!(rows[0].3, want);
+    assert_eq!((&*rows[1].1, &*rows[1].2), ("DORMANT", "not available to this organization"));
+    for out in metrics(&h, &theirs).await {
+        let want = json!({ "revision": 1, "in_flight": 2, "writes_in_flight": 1, "refused": {} });
+        assert_eq!(out["organization_limits"], want);
+    }
+    drop(slot);
+
+    // A fault is the operator's to read, and what was in force stays so.
+    h.rewrite("enabled: true\n");
+    let rows = doctor(&h, &hub_wide).await;
+    assert_eq!((&*rows[0].1, &rows[0].3), ("LIVE", &mine));
+    assert_eq!(rows[1].1, "MISCONFIGURED");
+    assert_eq!(Some(rows[1].2.clone()), h.hub.org_limits_fault());
+    assert_eq!(doctor(&h, &theirs).await[1].2, "not available to this organization");
+}
+
+#[tokio::test]
+async fn limits_nobody_turned_on_are_not_reported() {
+    let me = unrestricted();
+    let theirs = Caller { enforce_profile: false, ..dev_in("org-b") };
+    for text in ["", "enabled: false\n"] {
+        let h = setup_with((!text.is_empty()).then_some(text), |_, cfg| {
+            if text.is_empty() {
+                cfg.organization_limits_file = None;
+            }
+        });
+        add_org(&h.hub, "org-b", "active");
+        assert!(doctor(&h, &me).await.is_empty());
+        for out in metrics(&h, &me).await {
+            assert!(out.get("organization_limits").is_none());
+        }
+        if !text.is_empty() {
+            // A file that no longer reads: the operator learns why it does
+            // not apply, another organization learns nothing.
+            h.rewrite("enabled: true\n");
+            let rows = doctor(&h, &me).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!((&*rows[0].0, &*rows[0].1), ("organization_limits_file", "MISCONFIGURED"));
+            assert!(doctor(&h, &theirs).await.is_empty());
+        }
+    }
+    // Enabled and never valid: everyone is told, the operator also why.
+    let h = setup("enabled: true\n");
+    add_org(&h.hub, "org-b", "active");
+    for (who, file) in [(&me, "MISCONFIGURED"), (&theirs, "DORMANT")] {
+        let rows = doctor(&h, who).await;
+        assert_eq!((&*rows[0].0, &*rows[0].1), ("organization_limits", "MISCONFIGURED"));
+        assert_eq!((&*rows[1].0, &*rows[1].1), ("organization_limits_file", file));
+    }
+}

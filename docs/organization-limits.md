@@ -1,11 +1,13 @@
 # Proposed limits for organizations sharing a hub
 
-**Partly built.** Request, write and in-flight budgets (step 1 of the
-[implementation order](#implementation-order), task #3452) apply to governed
-tool calls and are off unless configured; see
-[Turning them on](#turning-them-on). HTTP 429 mapping, a doctor check, stream
-slots and stored bytes are still design (task #3442). Keep limits off by
-default, including on a self-hosted hub. No existing feature requires a plan,
+**Partly built.** Step 1 of the [implementation order](#implementation-order)
+is built and off unless configured (task #3452): request, write and in-flight
+budgets on every tool call, HTTP route, page and MCP method, the refusal
+response, and each organization's own numbers in `system_doctor` and
+`metrics_snapshot`. See [Turning them on](#turning-them-on). Stream slots,
+stored bytes, the [ledger summary](#keep-control-actions-reachable) of
+refusals and the reserve for control traffic are still design (task #3442).
+Keep limits off by default, including on a self-hosted hub. No existing feature requires a plan,
 a license or an external service. Enabling limits on a shared hub needs a
 separate decision and review.
 
@@ -43,9 +45,21 @@ new version beside the file and rename it into place, so the hub never reads
 half of one.
 
 A changed file applies from the next call. It never refills a budget or stops
-a running call. Budgets start empty when `ua serve` starts. Only the process
-holding the database's serve lock counts; `ua` commands beside it are not
-limited. On a platform without that lock, enabled limits count as invalid.
+a running call. Budgets start empty when `ua serve` starts.
+
+Limits need one serving process per database. Only the process holding the
+database's [serve lock](operations.md#one-ua-serve-per-database) counts.
+`ua call` and `ua mcp` run in a process of their own, outside the budgets, so
+do not give an organization's callers a shell with the hub's database. On a
+platform without that lock, enabled limits count as invalid.
+
+### What is charged
+
+The organization of the authenticated caller pays. On a hub that does not
+enforce authentication every caller is the default organization; on one that
+does, a request that is not signed in is refused before it reaches a budget,
+and an unknown or suspended organization never gets one. Work the hub does on
+its own behalf is not charged.
 
 Calls the same caller makes inside a request share its budget entry, unless a
 write is nested in a read. A call the profile or policy then refuses has still
@@ -54,7 +68,55 @@ write, because it records what it served. Unknown tools and arguments a tool
 would not accept are charged as writes, and so is every action of a manager
 tool that is not known to only read.
 
-These controls are never charged. In this step nothing else is set aside for
+| Request | Charged as |
+| --- | --- |
+| A tool call over HTTP or MCP, or a route that makes one | That call: a read or a write |
+| `/api/tasks`, `/api/board`, `/api/nodes`, a `/ui` page | One read, however many calls it makes. A refused one records nothing |
+| A `/ui` action, `POST /api/inbox/session`, a memory search page, the agents page (it closes stale sessions), a delegation page | One write |
+| `POST /api/approvals/request` | The call it asks for, held while the approval is filed |
+| An event stream | One read for its setup. It holds nothing while it delivers, and its authorization re-checks are free |
+| MCP `tools/call` | Its call. A task it creates keeps the slot until the work ends; for `dispatch_task` that is the end of the launch, not of the run |
+| MCP `tasks/get` | One read. It also expires or settles that one task, which needs no write budget |
+| MCP `tasks/update` | One write, carried into the resumed work. A refused one leaves the task waiting for input |
+| `node_claim` | One write for each look at the queue, and nothing while it waits |
+| Health, sign-in, OAuth, webhooks, static files, tool lists, MCP `tasks/cancel` | Nothing |
+
+A claim that finds the budget used up keeps waiting for it, within the wait
+the runner asked for. If the wait ends while it is still refused, the answer
+is `organization_limited` and not an empty claim, so a runner can tell "no
+work" from "not allowed to look".
+
+`crates/ua-server/tests/route_guard.rs` lists every route and MCP method with
+how it reaches the budget; a new one without its row fails the test.
+
+### What a refused caller sees
+
+An HTTP request gets status 429, a `Retry-After` header and exactly this body.
+MCP puts the same three fields in its usual error result. A `/ui` page says so
+in HTML, with the same status and header. A Slack command answers with the
+reason as its text.
+
+```json
+{"error":"organization_limited","resource":"requests","retry_after_seconds":2}
+```
+
+`resource` is `requests`, `writes`, `in_flight` or `writes_in_flight`. While
+limits are enabled and invalid the status is 503 with
+`{"error":"organization_limits_unavailable"}` and no `Retry-After`.
+
+### Seeing them
+
+While limits are in force, `system_doctor` has an `organization_limits` line
+and `metrics_snapshot` an `organization_limits` object: the caller's own
+organization's running calls and writes, its refusals by resource since the
+process started, and the revision of the settings. Neither ever shows another
+organization's numbers, whatever the reader may otherwise see. A fault in the
+file is on the `organization_limits_file` line, which only the default
+organization can read.
+
+### What is never charged
+
+These controls work with every budget spent. In this step nothing else is set aside for
 them: only the existing authentication, policy and rate rules bound them, and a
 reserve for control traffic is later work.
 

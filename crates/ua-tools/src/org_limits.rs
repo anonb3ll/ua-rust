@@ -331,7 +331,7 @@ fn principal_of(caller: &Caller) -> Option<(PrincipalKind, String)> {
 }
 
 /// One organization's refusal counts, for its own doctor and metrics view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Usage {
     /// The configuration revision the counts were read under.
     pub revision: u64,
