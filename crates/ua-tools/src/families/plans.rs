@@ -236,6 +236,7 @@ pub(crate) fn ledger_text(org: &str, text: &str) -> Value {
 /// An optional caller-supplied label under the same interim rule as
 /// [`ledger_text`]: another organization's label is `null` in the default
 /// ledger until its family converts to row-org events (#2954).
+#[cfg(test)]
 pub(crate) fn ledger_label(org: &str, label: Option<&str>) -> Value {
     match label {
         Some(l) => ledger_text(org, l),

@@ -2123,6 +2123,7 @@ async fn collect_okf_supplement(
                     after_seq: None,
                     originator: None,
                     item_id: None,
+                    org_id: None,
                     limit: Some(raw_log_limit),
                     with_liveness: false,
                 },

@@ -153,11 +153,11 @@ pub struct ActivityArgs {
     /// Exact agent label (the ledger originator). A label is local to one
     /// organization, so a hub-wide reader pairs it with `org_id`.
     pub agent: Option<String>,
-    /// Only events of this organization, for a hub-wide reader; anyone else
-    /// reads their own organization's in any case. A session or lifecycle
-    /// event of an agent outside the default organization is still recorded
-    /// in the default one, as `system`, so it is not among that
-    /// organization's.
+    /// Only events of this organization, for a hub-wide reader; any other
+    /// reader may pass only its own organization id (another is refused with
+    /// `org_forbidden`). Pre-migration session and lifecycle rows written
+    /// before `#3431` remain under `default` as `system`; new rows are
+    /// recorded in their own organization.
     pub org_id: Option<String>,
     /// ISO-8601 lower bound, e.g. `2026-07-10` or `2026-07-10T12:00:00+00:00`.
     pub since: Option<String>,
@@ -168,6 +168,7 @@ pub struct ActivityArgs {
 }
 
 fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaResult<Value> {
+    let org_filter = reader.check_org_filter(a.org_id.as_deref())?;
     let mut sql =
         String::from("SELECT seq, originator, created_at, channel, payload, org_id FROM event_log WHERE 1=1");
     let mut args: Vec<String> = Vec::new();
@@ -175,9 +176,9 @@ fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaRe
         sql.push_str(" AND originator = ?");
         args.push(agent.to_string());
     }
-    if let Some(org) = a.org_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(org) = org_filter {
         sql.push_str(" AND org_id = ?");
-        args.push(org.to_string());
+        args.push(org);
     }
     if let Some(since) = a.since.as_deref() {
         sql.push_str(" AND created_at >= ?");
