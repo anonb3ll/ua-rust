@@ -108,6 +108,10 @@ pub struct UiSession {
     pub(crate) id_hash: String,
     /// The membership generation the cookie's session id ends in.
     pub(crate) generation: i64,
+    /// Ephemeral `#3457` non-owner `approval_resolve` capability computed live
+    /// in [`live_session`] (false for hub owners, default org, and non-eligible
+    /// roles).
+    pub(crate) narrow_approval_resolve: bool,
 }
 
 impl UiSession {
@@ -119,6 +123,7 @@ impl UiSession {
             generation: self.generation,
             user_id: self.user_id.clone(),
             org_id: self.org_id.clone(),
+            narrow_approval_resolve: self.narrow_approval_resolve,
         }
     }
 }
@@ -290,6 +295,7 @@ enum Resolved {
 fn live_session(
     c: &rusqlite::Connection,
     cfg: &ua_core::Config,
+    hub: Option<&ua_tools::Hub>,
     id_hash: &str,
     generation: i64,
 ) -> UaResult<Resolved> {
@@ -300,6 +306,17 @@ fn live_session(
         return Ok(Resolved::Ended);
     };
     let hub_owner = ua_tools::people::is_hub_owner(c, cfg, &m.user_id)?;
+    let narrow_approval_resolve = if let Some(hub) = hub
+        && !hub_owner
+        && m.org_id != ua_core::DEFAULT_ORG
+    {
+        hub.org_profile_catalog_on_conn(c, &m.org_id)
+            .and_then(|cat| ua_tools::people::resolve_person_access_for_member(c, &m, &cat))
+            .map(|a| a.narrow_approval_resolve)
+            .unwrap_or(false)
+    } else {
+        false
+    };
     Ok(Resolved::Live(UiSession {
         label: m.name,
         csrf_token: row.csrf,
@@ -309,6 +326,7 @@ fn live_session(
         hub_owner,
         id_hash: id_hash.to_string(),
         generation,
+        narrow_approval_resolve,
     }))
 }
 
@@ -339,7 +357,7 @@ pub fn session_in_tx(
     cfg: &ua_core::Config,
     sess: &UiSession,
 ) -> UaResult<Option<UiSession>> {
-    Ok(match live_session(c, cfg, &sess.id_hash, sess.generation)? {
+    Ok(match live_session(c, cfg, None, &sess.id_hash, sess.generation)? {
         Resolved::Live(now) => (now.user_id == sess.user_id && now.org_id == sess.org_id).then_some(now),
         _ => None,
     })
@@ -357,7 +375,13 @@ pub async fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Opti
     let key = cookie_key(state).await.ok()?;
     let (id_hash, generation) = session_id_hash(headers, key)?;
     let (hub, hash) = (state.hub.clone(), id_hash.clone());
-    match state.hub.db().read_async(move |c| live_session(c, hub.cfg(), &hash, generation)).await.ok()? {
+    match state
+        .hub
+        .db()
+        .read_async(move |c| live_session(c, hub.cfg(), Some(&hub), &hash, generation))
+        .await
+        .ok()?
+    {
         Resolved::Live(s) => Some(s),
         Resolved::Missing => None,
         Resolved::Ended => {
@@ -377,7 +401,8 @@ pub fn session_from_headers_blocking(state: &AppState, headers: &HeaderMap) -> O
     let key = cookie_key_blocking(state).ok()?;
     let (id_hash, generation) = session_id_hash(headers, key)?;
     let cfg = state.hub.cfg();
-    match state.hub.db().read(|c| live_session(c, cfg, &id_hash, generation)).ok()? {
+    let hub = &state.hub;
+    match state.hub.db().read(|c| live_session(c, cfg, Some(hub), &id_hash, generation)).ok()? {
         Resolved::Live(s) => Some(s),
         Resolved::Missing => None,
         Resolved::Ended => {

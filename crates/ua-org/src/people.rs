@@ -47,7 +47,6 @@
 use rusqlite::Connection;
 use ua_core::{ActorKind, Config, DEFAULT_ORG, Profile, UaResult, UserId};
 use ua_store::WriteTx;
-use ua_store::org::{OrgRead, SqliteOrg};
 use ua_store::people::{self as store, Bootstrapped};
 
 pub use ua_store::people::Membership;
@@ -243,8 +242,120 @@ pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
     kind == ActorKind::Human && org_id == DEFAULT_ORG
 }
 
+/// Per-request person capability resolution (task `#3457`): the base profile
+/// plus whether this verified non-default person session receives the narrow
+/// ephemeral `approval_resolve`-only capability (never persisted, never widens
+/// to `LEAD_EXTRA_TOOLS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonAccess {
+    pub profile: Profile,
+    pub narrow_approval_resolve: bool,
+}
+
+/// Whether `profile` meets the `Developer` floor required for the narrow
+/// non-owner `approval_resolve` capability (`#3457` Q2: an organization that
+/// excludes `developer` chose read-only members and does not widen them).
+fn meets_developer_floor(profile: &Profile) -> bool {
+    matches!(profile, Profile::Coordinator | Profile::Approver | Profile::Lead | Profile::Developer)
+}
+
+/// Whether `allowed` admits at least one profile whose org-overlaid definition
+/// in `overlaid` allows `approval_resolve` (`orgs.allowed_profiles` ceiling).
+fn allowed_admits_decider(org_id: &str, allowed: &[String], overlaid: &ua_core::ProfileCatalog) -> bool {
+    allowed.iter().any(|raw| {
+        Profile::parse_org_assignable_id(raw.trim()).is_ok_and(|p| {
+            p.org_assignable()
+                && overlaid.resolve_for_org(org_id, &p).is_some_and(|r| r.allows_tool("approval_resolve"))
+        })
+    })
+}
+
+/// Pure person capability calculation shared by runtime session resolution and
+/// `require_a_decider` (`#3457`, `#3458`).
+///
+/// - If `explicit_profile` names a valid org-assignable profile admitted by
+///   `allowed`, it is honoured verbatim with `narrow_approval_resolve = false`.
+/// - Otherwise `role_profile_for_org(role, allowed, approval_roles)` selects
+///   the base profile (`org_admin` derives `Approver` only when in
+///   `approval_roles` and `lead` is admitted).
+/// - For non-default organizations, if the base profile does not already allow
+///   `approval_resolve`, `role ∈ {OrgAdmin, TeamLead, Member}` (never
+///   `Auditor`), `role ∈ approval_roles`, base profile meets the `Developer`
+///   floor, and `allowed` admits a deciding profile under `overlaid`, grants
+///   ephemeral `narrow_approval_resolve = true`.
+pub fn person_access_from_membership(
+    role: crate::authz::OrgRole,
+    explicit_profile: Option<&str>,
+    org_id: &str,
+    allowed: &[String],
+    approval_roles: &[String],
+    overlaid: &ua_core::ProfileCatalog,
+) -> PersonAccess {
+    if let Some(raw) = explicit_profile.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(explicit) = Profile::parse_org_assignable_id(raw)
+        && admits(allowed, &explicit)
+    {
+        return PersonAccess { profile: explicit, narrow_approval_resolve: false };
+    }
+    let profile = role_profile_for_org(role, allowed, approval_roles);
+    if org_id == DEFAULT_ORG
+        || overlaid.resolve_for_org(org_id, &profile).is_some_and(|p| p.allows_tool("approval_resolve"))
+    {
+        return PersonAccess { profile, narrow_approval_resolve: false };
+    }
+    let narrow_approval_resolve = matches!(
+        role,
+        crate::authz::OrgRole::OrgAdmin | crate::authz::OrgRole::TeamLead | crate::authz::OrgRole::Member
+    ) && approval_roles.iter().any(|r| r == role.as_str())
+        && meets_developer_floor(&profile)
+        && allowed_admits_decider(org_id, allowed, overlaid);
+    PersonAccess { profile, narrow_approval_resolve }
+}
+
+/// Resolve both profile and narrow `approval_resolve` eligibility for an
+/// already-loaded [`Membership`] in one `orgs` row lookup (task `#3457`).
+pub fn resolve_person_access_for_member(
+    c: &Connection,
+    m: &Membership,
+    overlaid: &ua_core::ProfileCatalog,
+) -> UaResult<PersonAccess> {
+    if !signs_in(m) {
+        return Ok(PersonAccess { profile: Profile::Reviewer, narrow_approval_resolve: false });
+    }
+    let Some(role) = crate::authz::OrgRole::parse(&m.role) else {
+        return Ok(PersonAccess { profile: Profile::Reviewer, narrow_approval_resolve: false });
+    };
+    let (allowed, approval_roles) = ua_store::org::approval_policy_lists(c, &m.org_id)?;
+    let mut access = person_access_from_membership(
+        role,
+        m.profile.as_deref(),
+        &m.org_id,
+        &allowed,
+        &approval_roles,
+        overlaid,
+    );
+    if !m.org_active {
+        access.narrow_approval_resolve = false;
+    }
+    Ok(access)
+}
+
+/// Resolve both profile and narrow `approval_resolve` eligibility for
+/// `(org_id, user_id)` against a precompiled org-overlaid catalog (`#3457`).
+pub fn resolve_person_access(
+    c: &Connection,
+    org_id: &str,
+    user_id: &str,
+    overlaid: &ua_core::ProfileCatalog,
+) -> UaResult<PersonAccess> {
+    let Some(m) = store::membership_of(c, org_id, user_id)?.filter(signs_in) else {
+        return Ok(PersonAccess { profile: Profile::Reviewer, narrow_approval_resolve: false });
+    };
+    resolve_person_access_for_member(c, &m, overlaid)
+}
+
 /// Resolve the session profile for a verified person membership in `org_id`
-/// (tasks #3084, #3096):
+/// (tasks #3084, #3096, #3457):
 ///
 /// 1. If `org_memberships.profile` is set, org-assignable (never `acp-session`
 ///    or hub-owner-only `operator`), and in `orgs.allowed_profiles`, use it.
@@ -252,7 +363,8 @@ pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
 ///    default ladder that is in `orgs.allowed_profiles`:
 ///    - `org_owner`: `coordinator`, `approver`, `lead`, `developer`,
 ///      `reviewer`, `public`
-///    - `org_admin`: `coordinator`, `lead`, `developer`, `reviewer`, `public`
+///    - `org_admin`: `coordinator`, (`approver` when named in `approval_roles`
+///      and `lead` is admitted), `lead`, `developer`, `reviewer`, `public`
 ///    - `team_lead`: `lead`, `developer`, `reviewer`, `public`
 ///    - `member`: `developer`, `reviewer`, `public`
 ///    - `auditor`: `reviewer`, `public`
@@ -270,14 +382,14 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
     let Some(role) = crate::authz::OrgRole::parse(&m.role) else {
         return Ok(Profile::Reviewer);
     };
-    let allowed = SqliteOrg::new(c).allowed_profiles(org_id)?;
+    let (allowed, approval_roles) = ua_store::org::approval_policy_lists(c, org_id)?;
     if let Some(raw) = m.profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Ok(explicit) = Profile::parse_org_assignable_id(raw)
         && admits(&allowed, &explicit)
     {
         return Ok(explicit);
     }
-    Ok(role_profile(role, &allowed))
+    Ok(role_profile_for_org(role, &allowed, &approval_roles))
 }
 
 /// Whether an organization's `allowed_profiles` admit `p` for a membership.
@@ -289,6 +401,18 @@ fn admits(allowed: &[String], p: &Profile) -> bool {
 /// The profile a membership holding `role` gets when it names none: step 2 of
 /// [`resolve_person_profile`], under the organization's `allowed_profiles`.
 pub fn role_profile(role: crate::authz::OrgRole, allowed: &[String]) -> Profile {
+    role_profile_for_org(role, allowed, &[])
+}
+
+/// [`role_profile`] taking the organization's configured `approval_roles`
+/// (task `#3457`): `org_admin` derives [`Profile::Approver`] when named in
+/// `approval_roles` and `lead` is admitted (adding only `approval_resolve`
+/// without widening a `lead`-excluded admin to `LEAD_EXTRA_TOOLS`).
+pub fn role_profile_for_org(
+    role: crate::authz::OrgRole,
+    allowed: &[String],
+    approval_roles: &[String],
+) -> Profile {
     let ladder: &[Profile] = match role {
         crate::authz::OrgRole::OrgOwner => &[
             Profile::Coordinator,
@@ -299,7 +423,18 @@ pub fn role_profile(role: crate::authz::OrgRole, allowed: &[String]) -> Profile 
             Profile::Public,
         ],
         crate::authz::OrgRole::OrgAdmin => {
-            &[Profile::Coordinator, Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
+            if approval_roles.iter().any(|r| r == "org_admin") && admits(allowed, &Profile::Lead) {
+                &[
+                    Profile::Coordinator,
+                    Profile::Approver,
+                    Profile::Lead,
+                    Profile::Developer,
+                    Profile::Reviewer,
+                    Profile::Public,
+                ]
+            } else {
+                &[Profile::Coordinator, Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
+            }
         }
         crate::authz::OrgRole::TeamLead => {
             &[Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
@@ -335,4 +470,98 @@ pub fn hub_owner_member(c: &Connection, cfg: &Config, name: &str) -> UaResult<Op
 /// session may switch to, shown to that person only.
 pub fn sign_in_memberships(c: &Connection, user_id: &str) -> UaResult<Vec<Membership>> {
     Ok(store::memberships_of(c, user_id)?.into_iter().filter(signs_in).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use ua_core::{ProfileCatalog, ProfileDef, ProfileMode, ToolUniverse};
+
+    #[test]
+    fn org_owner_never_receives_non_owner_narrow_approval_resolve() {
+        let mut custom_defs = BTreeMap::new();
+        custom_defs.insert(
+            "custom-decider".to_string(),
+            ProfileDef {
+                mode: Some(ProfileMode::AllowList),
+                allow_tools: vec!["approval_resolve".into()],
+                ..Default::default()
+            },
+        );
+        let mut universe = ToolUniverse::default();
+        universe.registered_tools.insert("approval_resolve".into());
+        universe.registered_tools.insert("task_list".into());
+        let allowed_custom = vec!["custom-decider".to_string(), "developer".to_string()];
+        let base = ProfileCatalog::compile(&BTreeMap::new(), universe).unwrap();
+        let catalog = base.with_org_overlay(
+            "org-custom",
+            &custom_defs,
+            &std::collections::BTreeSet::new(),
+            &allowed_custom,
+        );
+        let roles = vec!["org_owner".to_string(), "member".to_string()];
+
+        // Under a list with only a custom profile + `developer` (no
+        // `coordinator` or `approver`), `org_owner` stays at `developer` with
+        // `narrow_approval_resolve = false` (and the non-default org ceiling
+        // prevents the custom profile from granting `approval_resolve` to
+        // anyone, preserving `#3458` lockout semantics).
+        let owner_custom = person_access_from_membership(
+            crate::authz::OrgRole::OrgOwner,
+            None,
+            "org-custom",
+            &allowed_custom,
+            &roles,
+            &catalog,
+        );
+        assert_eq!(owner_custom.profile, Profile::Developer);
+        assert!(!owner_custom.narrow_approval_resolve);
+        let member_custom = person_access_from_membership(
+            crate::authz::OrgRole::Member,
+            None,
+            "org-custom",
+            &allowed_custom,
+            &roles,
+            &catalog,
+        );
+        assert_eq!(member_custom.profile, Profile::Developer);
+        assert!(!member_custom.narrow_approval_resolve);
+
+        // Under default `approver` + `developer`, `org_owner` gets `approver`
+        // directly (or honours explicit `developer` verbatim with
+        // `narrow_approval_resolve = false`), while `member` gets ephemeral
+        // `narrow_approval_resolve = true`.
+        let allowed_default = vec!["approver".to_string(), "developer".to_string()];
+        let owner_default = person_access_from_membership(
+            crate::authz::OrgRole::OrgOwner,
+            None,
+            "org-custom",
+            &allowed_default,
+            &roles,
+            &base,
+        );
+        assert_eq!(owner_default.profile, Profile::Approver);
+        assert!(!owner_default.narrow_approval_resolve);
+        let owner_explicit = person_access_from_membership(
+            crate::authz::OrgRole::OrgOwner,
+            Some("developer"),
+            "org-custom",
+            &allowed_default,
+            &roles,
+            &base,
+        );
+        assert_eq!(owner_explicit.profile, Profile::Developer);
+        assert!(!owner_explicit.narrow_approval_resolve);
+        let member_default = person_access_from_membership(
+            crate::authz::OrgRole::Member,
+            None,
+            "org-custom",
+            &allowed_default,
+            &roles,
+            &base,
+        );
+        assert_eq!(member_default.profile, Profile::Developer);
+        assert!(member_default.narrow_approval_resolve);
+    }
 }
