@@ -334,7 +334,12 @@ pub fn check_slug(field: &str, value: &str) -> UaResult<String> {
 /// Whether `text` carries `marker` (case-insensitive) with no backtick
 /// touching either side. A backticked marker is a quotation, not a marker.
 pub(crate) fn has_marker(text: &str, marker: &str) -> bool {
-    let hay = text.to_ascii_lowercase();
+    has_marker_in(&text.to_ascii_lowercase(), marker)
+}
+
+/// [`has_marker`] in text already in ASCII lowercase, for a reader that looks
+/// for several markers in one body.
+fn has_marker_in(hay: &str, marker: &str) -> bool {
     let needle = marker.to_ascii_lowercase();
     let bytes = hay.as_bytes();
     let mut from = 0;
@@ -352,8 +357,11 @@ pub(crate) fn has_marker(text: &str, marker: &str) -> bool {
 }
 
 /// `[urgency: now|next|later]` from the notes; the most urgent wins.
-pub(crate) fn urgency(notes: &str) -> Option<&'static str> {
-    ["now", "next", "later"].into_iter().find(|level| has_marker(notes, &format!("[urgency: {level}]")))
+/// `notes` is in ASCII lowercase.
+fn urgency(notes: &str) -> Option<&'static str> {
+    [("now", "[urgency: now]"), ("next", "[urgency: next]"), ("later", "[urgency: later]")]
+        .into_iter()
+        .find_map(|(level, marker)| has_marker_in(notes, marker).then_some(level))
 }
 
 pub(crate) fn urgency_rank(level: Option<&str>) -> i64 {
@@ -536,9 +544,9 @@ pub(crate) struct Undecorated {
 /// the page's lineage is resolved and the reply keeps its key order.
 pub(crate) fn decorate_notes(row: &mut Map<String, Value>) -> Undecorated {
     let id = int_field(row, "id").unwrap_or_default();
-    let notes = str_field(row, "notes").unwrap_or_default();
-    let level = urgency(notes);
-    let project_spec = has_marker(notes, PROJECT_SPEC_MARKER);
+    let notes = str_field(row, "notes").unwrap_or_default().to_ascii_lowercase();
+    let level = urgency(&notes);
+    let project_spec = has_marker_in(&notes, PROJECT_SPEC_MARKER);
     row.insert("urgency".into(), json!(level));
     row.insert("urgency_rank".into(), json!(urgency_rank(level)));
     row.insert("lineage".into(), Value::Null);

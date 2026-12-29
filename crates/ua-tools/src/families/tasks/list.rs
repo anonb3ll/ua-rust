@@ -157,11 +157,12 @@ fn decode_cursor(cursor: &str) -> UaResult<(i64, String, i64)> {
 }
 
 /// Live `[waiting-for: review]`: present and not a forward-looking mention.
+/// `notes` is in ASCII lowercase.
 fn waiting_for_review(notes: &str, status: &str) -> bool {
-    if is_terminal(status) {
+    if is_terminal(status) || !notes.contains(REVIEW_MARKER) {
         return false;
     }
-    let mut stripped = notes.to_ascii_lowercase();
+    let mut stripped = notes.to_string();
     for q in [" when done", " once shipped"] {
         stripped = stripped.replace(&format!("{REVIEW_MARKER}{q}"), "");
     }
@@ -176,8 +177,9 @@ fn compact(row: &mut Map<String, Value>) {
     };
     let status = str_field(row, "status").unwrap_or_default().to_string();
     row.insert("notes_chars".into(), json!(notes.chars().count()));
+    let notes = notes.to_ascii_lowercase();
     row.insert("waiting_for_review".into(), json!(waiting_for_review(&notes, &status)));
-    row.insert("notes_archived".into(), json!(notes.to_ascii_lowercase().contains("[archived")));
+    row.insert("notes_archived".into(), json!(notes.contains("[archived")));
 }
 
 /// Shape one decoded row as far as it goes without the rest of the page:
@@ -390,8 +392,10 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     };
     let mut page: Vec<(Undecorated, Map<String, Value>)> = rows.into_iter().map(|(_, p, r)| (p, r)).collect();
     decorate_page(conn, org, &mut page)?;
-    let tasks: Vec<Value> = page.into_iter().map(|(_, r)| Value::Object(r)).collect();
-    Ok(json!({ "tasks": tasks, "truncated": truncated, "next_cursor": next_cursor, "limit": effective }))
+    let mut out = json!({ "truncated": truncated, "next_cursor": next_cursor, "limit": effective });
+    // Moved in, not named inside `json!`, which would copy every row.
+    out["tasks"] = page.into_iter().map(|(_, r)| Value::Object(r)).collect();
+    Ok(out)
 }
 
 /// OR-join query tokens as quoted FTS5 phrases, neutralizing FTS syntax.
