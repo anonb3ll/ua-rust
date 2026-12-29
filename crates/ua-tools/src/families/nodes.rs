@@ -1623,6 +1623,7 @@ fn reassign(
     if reserved.refuses(org, to) {
         return Err(super::agents::label_reserved(to));
     }
+    super::agents::require_unreserved(tx, org, to)?;
     refuse_open_work(tx, org, name, node_id.as_deref(), "reassigning")?;
     let now = ua_core::time::now();
     // The stored beat was the previous owner's: the new owner's node is not

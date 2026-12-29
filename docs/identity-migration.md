@@ -311,6 +311,7 @@ ratchet (slice I2) keeps any of them from becoming a key (open question 4).
 | A create whose name another organization holds | succeeds: there is no such state under org-local names (§3) |
 | A configuration-reserved label in a non-default organization | `label_reserved` (reveals hub configuration, never another organization's rows) |
 | A name outside the charset | `invalid_label` |
+| A new agent label the hub sends its own messages under (`system`, `pr-watch`, `hub-…`) | `reserved_sender` |
 | Hub recovery naming a label instead of `(org_id, id)` | `ambiguous_target` (§10 row 17) |
 | A caller with no organization | `caller_without_org` (§7) |
 | An unknown or suspended organization | `unknown_organization`, `organization_suspended` (open question 6) |

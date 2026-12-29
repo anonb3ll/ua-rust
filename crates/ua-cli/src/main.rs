@@ -216,7 +216,11 @@ pub(crate) fn issue_agent_token(
         // tokens; whether another organization holds the same label is
         // nothing to this one.
         // A label the default organization does not hold yet is a new name:
-        // the §3 charset applies.
+        // the §3 charset applies, and an agent takes none the hub sends its
+        // own messages under (a person's name may look like one).
+        if !ua_tools::families::tokens::is_human_label(cfg, label) {
+            ua_tools::families::agents::require_unreserved(tx, ua_core::DEFAULT_ORG, label)?;
+        }
         ua_tools::families::agents::require_new_label_clean(tx, &reserved, ua_core::DEFAULT_ORG, label)?;
         tx.execute(
             "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
