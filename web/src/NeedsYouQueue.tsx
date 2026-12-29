@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { answerQuestion, needsYouKey, needsYouQuery, type NeedsYouRow, type Question } from "./needsYou";
+import { answerQuestion, hasNoQueue, needsYouKey, needsYouQuery, type NeedsYouRow, type Question } from "./needsYou";
 import { Problem } from "./Problem";
 import { timeAgo } from "./time";
 
@@ -57,7 +57,13 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
           Loading what waits for you…
         </p>
       )}
-      {queue.isError && (
+      {queue.isError && hasNoQueue(queue.error) && (
+        <p className="mt-2 text-sm text-muted">
+          Your access to this organization does not include answering questions or deciding approvals, so nothing waits
+          for you here.
+        </p>
+      )}
+      {queue.isError && !hasNoQueue(queue.error) && (
         <p role="alert" className="my-2 text-sm text-danger">
           Could not load what waits for you: {queue.error.message}{" "}
           <button type="button" className="btn ml-2" onClick={() => void queue.refetch()}>

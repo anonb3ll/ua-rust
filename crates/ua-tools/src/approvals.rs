@@ -1432,24 +1432,44 @@ pub(crate) fn resolvable_by(
     let mut out = Vec::new();
     for id in ua_store::approvals::pending_ids(c, org)? {
         let row = stored(c, org, id)?;
-        if may_approve(c, cfg, &row, caller)? {
+        if row_refusal(c, cfg, &row, caller)?.is_none() {
             out.push(row);
         }
     }
     Ok(out)
 }
 
-/// Whether the row's own rules let `caller`, a decider of its organization,
+/// Why `caller` may not approve pending `row`, or `None` when it may. For a
+/// page only: it follows the checks of [`resolve`] for a one-shot approval,
+/// which decides again when the person acts.
+pub fn approve_refusal(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
+    match approver_refusal(c, row, caller)? {
+        Some(e) => Ok(Some(e)),
+        None => row_refusal(c, cfg, row, caller),
+    }
+}
+
+/// Why the row's own rules do not let `caller`, a decider of its organization,
 /// approve pending `row`: who asked, and what a release or a budget override
 /// also needs.
-fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller: &Caller) -> UaResult<bool> {
+fn row_refusal(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
     let requester =
         is_requester(c, row, caller)? || row.requested_by.as_deref() == Some(caller.label.as_str());
     if requester
         && (crate::families::profiles::is_profile_definition_write_tool(&row.tool)
             || !is_org_owner_of(c, caller, &row.org_id)?)
     {
-        return Ok(false);
+        return Ok(Some(UaError::denied("self_approval", "the approver must differ from the requester")));
     }
     if row.tool == crate::families::deliverables::RELEASE_TOOL {
         let requested_by = row.requested_by.as_deref().unwrap_or_default();
@@ -1458,20 +1478,26 @@ fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller
             requested_by,
             &caller.label,
         )
-        .is_ok());
+        .err());
     }
     if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL {
-        return if row.org_id == ua_core::DEFAULT_ORG {
-            Ok(ua_org::authz::Authz::new(cfg).holds(
+        let allowed = if row.org_id == ua_core::DEFAULT_ORG {
+            ua_org::authz::Authz::new(cfg).holds(
                 caller,
                 &[ua_org::authz::Authority::Operator],
                 &caller.org_id,
-            ))
+            )
         } else {
-            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)
+            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)?
         };
+        if !allowed {
+            return Ok(Some(UaError::denied(
+                "operator_authorization_required",
+                "approving a budget override needs an operator, or an owner of the organization",
+            )));
+        }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Set `expires_at` on an approved pass and report whether it is past its TTL.
