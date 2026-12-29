@@ -93,11 +93,13 @@
 //! only `{agent_id, org_id, changed, retired or forgotten, hub_recovery}`. It
 //! also reaches a row another organization keeps for a label hub
 //! configuration has since reserved; that row's own credentials are refused
-//! meanwhile, and it holds nothing up in the default organization. Events
-//! about another organization's agent carry no label, reason or actor
-//! (`ORG-EVENT-DEFAULT`, through `agents::emit`), cross-org hub recovery records `"system"` in the
-//! target organization's `agent_lifecycle.actor` and `imposed_by` (and on
-//! side-effect cancellations/revocations), and emits a matching
+//! meanwhile, and it holds nothing up in the default organization. Same-org
+//! lifecycle events write to the agent's own organization ledger with the
+//! caller's real actor and originator. Cross-org hub recovery writes the target
+//! `agent.lifecycle` event to the target organization's own ledger with
+//! `"system"` in `originator`, `agent_lifecycle.actor`, and `imposed_by` (and
+//! redacted `reason`/`owner`, with no default-org operator text, and `"system"`
+//! on side-effect cancellations/revocations), and emits a matching
 //! `agent.governance.hub_recovery` audit event in the default organization
 //! carrying the actor, target `org_id` and `agent_id`, verb, and target
 //! `event_ulid` with no target-organization content.
@@ -107,12 +109,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
-use ua_store::{WriteTx, org::OrgWrite};
+use ua_store::{EventInput, WriteTx, ledger, org::OrgWrite};
 
 use super::{clean_reason, now, verified_actor};
 use crate::families::agents;
 use crate::families::dispatch;
-use crate::families::plans::{ledger_label, ledger_text};
 use crate::families::{node_queue, tokens};
 use crate::hub::Hub;
 use crate::registry::ToolCtx;
@@ -666,12 +667,12 @@ fn revoke_credentials(
     let session_credentials = crate::families::node_queue::revoke_for_agent(tx, org, agent, id, why, who)?;
     let context_handles = revoke_context_handles(tx, org, id, at)?;
     if !token_ids.is_empty() {
-        agents::emit(
+        agents::emit_for_org(
             tx,
             org,
             "agent.token.revoked",
             json!({
-                "agent": ledger_text(org, agent), "token_ids": token_ids, "reason": why,
+                "agent": agent, "token_ids": token_ids, "reason": why,
                 "revoked_at": at,
             }),
             who,
@@ -679,12 +680,12 @@ fn revoke_credentials(
         )?;
     }
     if !families.is_empty() {
-        agents::emit(
+        agents::emit_for_org(
             tx,
             org,
             "agent.oauth.sessions_revoked",
             json!({
-                "identity": ledger_text(org, agent),
+                "identity": agent,
                 "revoked_sessions": families.len(),
                 "revoked_tokens": oauth_tokens,
                 "reason": why,
@@ -970,10 +971,11 @@ fn resolve(
     }
 }
 
-/// The lifecycle event payload of a change in organization `org`: another
-/// organization's carries no label, reason, actor or owner.
-fn redact_stops(org: &str, stops: &[Value]) -> Value {
-    if org == ua_core::DEFAULT_ORG {
+/// Redact free-text details from `stops` on cross-org hub recovery so a
+/// default-organization operator's text never enters another organization's
+/// ledger row.
+fn redact_stops(cross_org: bool, stops: &[Value]) -> Value {
+    if !cross_org {
         return json!(stops);
     }
     json!(stops
@@ -1058,25 +1060,35 @@ async fn change(
                 current = load_in(tx, &org, &label, Some(id))?;
             }
             if verb == Verb::Forget {
-                let (changed, target_event_ulid) =
-                    forget(tx, &reserved, &org, &label, id.as_deref(), target_actor, &reason, current.as_ref())?;
+                let (changed, target_event_ulid) = forget(
+                    tx,
+                    &reserved,
+                    &org,
+                    &label,
+                    id.as_deref(),
+                    target_actor,
+                    &reason,
+                    cross_org,
+                    current.as_ref(),
+                )?;
                 if cross_org
                     && let Some(target_event_ulid) = target_event_ulid.as_deref()
                 {
-                    agents::emit(
+                    ledger::append(
                         tx,
-                        ua_core::DEFAULT_ORG,
-                        HUB_RECOVERY_CHANNEL,
-                        json!({
-                            "kind": "hub_recovery",
-                            "verb": verb.as_str(),
-                            "actor_label": who,
-                            "target_org_id": org,
-                            "target_id": id,
-                            "target_event_ulid": target_event_ulid,
-                        }),
-                        &who,
-                        None,
+                        EventInput::new(
+                            ua_core::DEFAULT_ORG,
+                            HUB_RECOVERY_CHANNEL,
+                            json!({
+                                "kind": "hub_recovery",
+                                "verb": verb.as_str(),
+                                "actor_label": who,
+                                "target_org_id": org,
+                                "target_id": id,
+                                "target_event_ulid": target_event_ulid,
+                            }),
+                        )
+                        .by(who.clone()),
                     )?;
                 }
                 return Ok(changed);
@@ -1181,36 +1193,37 @@ async fn change(
             }
             let mut payload = json!({
                 "kind": "lifecycle.changed",
-                "agent": ledger_text(&org, &stored),
+                "agent": stored,
                 "state": target,
                 "previous": state,
                 "action": verb.as_str(),
-                "reason": ledger_label(&org, (!reason.is_empty()).then_some(reason.as_str())),
-                "imposed_by": ledger_label(&org, imposed_by.as_deref()),
+                "reason": if cross_org || reason.is_empty() { Value::Null } else { json!(reason.as_str()) },
+                "imposed_by": imposed_by,
                 "at": at,
             });
             if verb == Verb::Retire {
-                payload["owner"] = ledger_label(&org, owner.as_deref());
+                payload["owner"] = if cross_org { Value::Null } else { json!(owner.as_deref()) };
                 payload["revoked"] = revoked.clone().unwrap_or(Value::Null);
             }
             let target_event_ulid = agents::emit_ulid(tx, &org, CHANNEL, payload, target_actor, None)?;
             if cross_org
                 && let Some(target_event_ulid) = target_event_ulid.as_deref()
             {
-                agents::emit(
+                ledger::append(
                     tx,
-                    ua_core::DEFAULT_ORG,
-                    HUB_RECOVERY_CHANNEL,
-                    json!({
-                        "kind": "hub_recovery",
-                        "verb": verb.as_str(),
-                        "actor_label": who,
-                        "target_org_id": org,
-                        "target_id": id,
-                        "target_event_ulid": target_event_ulid,
-                    }),
-                    &who,
-                    None,
+                    EventInput::new(
+                        ua_core::DEFAULT_ORG,
+                        HUB_RECOVERY_CHANNEL,
+                        json!({
+                            "kind": "hub_recovery",
+                            "verb": verb.as_str(),
+                            "actor_label": who,
+                            "target_org_id": org,
+                            "target_id": id,
+                            "target_event_ulid": target_event_ulid,
+                        }),
+                    )
+                    .by(who.clone()),
                 )?;
             }
 
@@ -1265,15 +1278,19 @@ async fn change(
     }
     if out.changed && !stops.is_empty() {
         let org = out.org.clone();
+        let cross_org = org != caller_org;
         let (by, payload) = (
             stop_actor.to_string(),
             json!({
                 "kind": "lifecycle.stops_requested",
-                "agent": ledger_text(&org, &out.label),
-                "stops": redact_stops(&org, &stops),
+                "agent": out.label,
+                "stops": redact_stops(cross_org, &stops),
             }),
         );
-        ctx.hub.db().write_async(move |tx| agents::emit(tx, &org, CHANNEL, payload, &by, None)).await?;
+        ctx.hub
+            .db()
+            .write_async(move |tx| agents::emit_for_org(tx, &org, CHANNEL, payload, &by, None))
+            .await?;
     }
     // Hub recovery of another organization's agent answers without the
     // agent's own fields (its reasons, actors, owner, stops, credentials).
@@ -1331,6 +1348,7 @@ fn forget(
     id: Option<&str>,
     who: &str,
     reason: &str,
+    cross_org: bool,
     current: Option<&Row>,
 ) -> UaResult<(Changed, Option<String>)> {
     // The refusal protects the default organization's configured
@@ -1435,8 +1453,8 @@ fn forget(
         CHANNEL,
         json!({
             "kind": "lifecycle.forgotten",
-            "agent": ledger_text(org, &stored),
-            "reason": ledger_text(org, reason),
+            "agent": stored,
+            "reason": if cross_org { Value::Null } else { json!(reason) },
             "agent_rows": agents_deleted,
             "profile_bindings": profiles,
             "seats_removed": seats,
@@ -1604,9 +1622,9 @@ pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value>
                 json!({
                     "kind": "lifecycle.renamed",
                     "agent_id": agent_id,
-                    "old_label": ledger_text(&org, &stored.label),
-                    "new_label": ledger_text(&org, &new_label),
-                    "reason": ledger_label(&org, (!reason.is_empty()).then_some(reason.as_str())),
+                    "old_label": stored.label,
+                    "new_label": new_label,
+                    "reason": (!reason.is_empty()).then_some(reason.as_str()),
                     "at": at,
                 }),
                 &who,

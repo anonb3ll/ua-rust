@@ -1046,12 +1046,36 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     );
     h.ok(&agent(B_SQUAT, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
     assert_eq!(h.text(&format!("SELECT org_id FROM agents WHERE label = '{B_SQUAT}'")), DEFAULT_ORG);
-    // The ledger names neither the squatted label nor the reason.
+    // Cross-org hub recovery writes the `agent.lifecycle` rows onto the target
+    // organization's own ledger partition (`org-b`) with `originator = "system"`,
+    // redacted `reason`/`owner`, and zero default-org operator text, while
+    // default's ledger holds only the `agent.governance.hub_recovery` audit rows
+    // and names neither B's squatted label nor its reason.
     let ledger = h.ledger_text();
-    let lifecycle: Vec<&str> = ledger.lines().filter(|l| l.starts_with("agent.lifecycle ")).collect();
-    assert_eq!(lifecycle.len(), 2, "{ledger}");
-    for l in lifecycle {
-        assert!(l.contains(" system ") && !l.contains(B_SQUAT) && !l.contains(B_REASON), "{l}");
+    let default_lifecycle: Vec<&str> = ledger.lines().filter(|l| l.starts_with("agent.lifecycle ")).collect();
+    assert_eq!(default_lifecycle.len(), 0, "{ledger}");
+    assert!(!ledger.contains(B_REASON), "{ledger}");
+    let b_lifecycle: Vec<(Option<String>, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT originator, payload FROM event_log \
+                 WHERE org_id = ?1 AND channel = 'agent.lifecycle' ORDER BY seq",
+            )?;
+            let rows =
+                stmt.query_map([ORG_B], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(b_lifecycle.len(), 2, "{b_lifecycle:?}");
+    for (originator, payload) in &b_lifecycle {
+        assert_eq!(originator.as_deref(), Some("system"), "{payload}");
+        let v: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(v["agent"], B_SQUAT, "{payload}");
+        assert!(v["reason"].is_null(), "{payload}");
+        assert!(v.get("owner").is_none_or(Value::is_null), "{payload}");
+        assert!(!payload.contains("fleet-bot") && !payload.contains(B_REASON), "{payload}");
     }
     // Default org gets an `agent.governance.hub_recovery` audit event for each
     // mutating cross-org recovery (retire + forget, not the idempotent re-retire),
@@ -1601,12 +1625,24 @@ async fn no_label_host_path_or_text_of_another_organization_reaches_the_ledger()
     )
     .await;
     let ledger = h.ledger_text();
-    assert_no_b(&ledger, "the ledger");
-    // Every B event uses the neutral originator.
-    let b_events = h.count(&format!(
-        "SELECT COUNT(*) FROM event_log WHERE originator IN ('{B_AGENT}', '{B_PEER}', 'b-human-not-real')"
+    assert_no_b(&ledger, "the default ledger");
+    // No B label ever reaches the default ledger's originator column (unconverted
+    // families still use the neutral `"system"` originator in `default`).
+    let b_events_in_default = h.count(&format!(
+        "SELECT COUNT(*) FROM event_log WHERE org_id = '{DEFAULT_ORG}' \
+         AND originator IN ('{B_AGENT}', '{B_PEER}', 'b-human-not-real')"
     ));
-    assert_eq!(b_events, 0, "{ledger}");
+    assert_eq!(b_events_in_default, 0, "{ledger}");
+    // B's converted agents-family and lifecycle events land on `org-b`'s own
+    // ledger partition with B's real originator.
+    let b_events_in_org_b = h.count(&format!(
+        "SELECT COUNT(*) FROM event_log WHERE org_id = '{ORG_B}' \
+         AND originator IN ('{B_AGENT}', '{B_PEER}')"
+    ));
+    assert!(
+        b_events_in_org_b >= 5,
+        "expected org-b attributed agents/lifecycle events, got {b_events_in_org_b}"
+    );
     // The idempotency key of another organization is its own row of the
     // `(org_id, key)` table, beside the default organization's same key.
     assert_eq!(
