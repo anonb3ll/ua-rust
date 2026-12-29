@@ -31,6 +31,7 @@ fn agent(org: &str, label: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -45,6 +46,7 @@ fn human(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -60,6 +62,7 @@ fn person(org: &str, name: &str, user: &str) -> Caller {
         org_id: org.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user.into()),
+        oauth: None,
     }
 }
 

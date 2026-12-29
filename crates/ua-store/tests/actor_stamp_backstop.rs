@@ -38,6 +38,7 @@ fn bound_caller() -> Caller {
         org_id: "default".into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(AGENT_ID.into()),
+        oauth: None,
     }
 }
 

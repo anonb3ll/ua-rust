@@ -584,6 +584,7 @@ pub struct DeferredCall {
     hub: Hub,
     caller: Caller,
     actor: Option<ua_store::ledger::LedgerActor>,
+    oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
     def: ToolDef,
     name: String,
     args: Value,
@@ -700,6 +701,7 @@ impl DeferredCall {
             hub,
             caller,
             actor,
+            oauth_ctx,
             def,
             name,
             args,
@@ -826,7 +828,11 @@ impl DeferredCall {
             }
         };
 
-        let result = ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())).await;
+        let result = ua_store::ledger::scope_oauth_context(
+            oauth_ctx,
+            ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())),
+        )
+        .await;
         record_span_outcome(&span, &result);
         result
     }
@@ -846,6 +852,7 @@ impl DeferredCall {
             hub,
             caller,
             actor,
+            oauth_ctx,
             def,
             name,
             args,
@@ -1079,7 +1086,11 @@ impl DeferredCall {
             }
         };
 
-        let result = ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())).await;
+        let result = ua_store::ledger::scope_oauth_context(
+            oauth_ctx,
+            ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())),
+        )
+        .await;
         match &result {
             Some(res) => record_span_outcome(&span, res),
             None => record_span_cancelled(&span),
@@ -1277,14 +1288,18 @@ impl Registry {
         args: Value,
     ) -> UaResult<DeferredCall> {
         let actor = ua_store::ledger::LedgerActor::of(caller);
+        let oauth_ctx = approvals::oauth_context_for_caller(caller)?;
         let Some(def) = self.tools.get(name).cloned() else {
             return Err(crate::routes::missing_tool(name));
         };
         let span = tool_call_span(&def, caller);
-        let prepared = ua_store::ledger::scope_actor(
-            actor.clone(),
-            Box::pin(self.prepare_call(hub, caller, actor, def, name, args, span.clone()))
-                .instrument(span.clone()),
+        let prepared = ua_store::ledger::scope_oauth_context(
+            oauth_ctx.clone(),
+            ua_store::ledger::scope_actor(
+                actor.clone(),
+                Box::pin(self.prepare_call(hub, caller, actor, oauth_ctx, def, name, args, span.clone()))
+                    .instrument(span.clone()),
+            ),
         )
         .await;
         match prepared {
@@ -1303,26 +1318,12 @@ impl Registry {
         hub: &Hub,
         caller: &Caller,
         actor: Option<ua_store::ledger::LedgerActor>,
+        oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
         def: ToolDef,
         name: &str,
         mut args: Value,
         span: tracing::Span,
     ) -> UaResult<DeferredCall> {
-        // Fail closed if an OAuth-authenticated caller reached the registry
-        // without its authoritative `OAuthCallContext` task-local (`#3425` Slice 2),
-        // so a missed spawn propagation is an explicit refusal rather than an
-        // unattributed call or silent fallback to non-OAuth `IS NULL` matching.
-        if caller.transport.is_oauth()
-            && ua_store::ledger::current_oauth_context()
-                .filter(|ctx| ctx.matches_caller(&caller.org_id, &caller.label))
-                .is_none()
-        {
-            return Err(UaError::denied(
-                "oauth_grant_context_missing",
-                "OAuth-authenticated request reached the tool gateway without an authoritative \
-                 OAuth grant context; refusing fail-closed",
-            ));
-        }
         // Strip the presentation flag before `admit` so route resolution and
         // approval payloads never carry it (a retry with `full_output` toggled
         // matches the same one-time approval). Defer an invalid-type error
@@ -1517,6 +1518,7 @@ impl Registry {
             hub: hub.clone(),
             caller,
             actor,
+            oauth_ctx,
             def,
             name: name.to_string(),
             args,
@@ -1610,6 +1612,7 @@ impl Registry {
         name: &str,
         args: Value,
     ) -> UaResult<ApprovalRequest> {
+        let _ = approvals::require_oauth_grant_digest(caller)?;
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
@@ -3331,6 +3334,7 @@ mod tests {
                 org_id: ua_core::DEFAULT_ORG.into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             };
             let authed_b = ua_core::Caller {
                 label: "builder-b".into(),
@@ -3493,6 +3497,7 @@ mod family_org_guards {
             org_id: GHOST.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         }
     }
 

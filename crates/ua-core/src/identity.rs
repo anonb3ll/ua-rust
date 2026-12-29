@@ -34,21 +34,12 @@ pub enum ActorKind {
 }
 
 /// Which adapter a call came through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Transport {
     Stdio,
     Http,
-    /// HTTP API request authenticated with an OAuth access token (`#3425` Slice 2).
-    /// Serializes identically to [`Self::Http`] (`"http"`), is never accepted
-    /// by `Deserialize`, and preserves the OAuth authentication boundary on
-    /// [`Caller`] across task spawns so any missing `OAuthCallContext` fails
-    /// closed rather than falling back to non-OAuth `NULL` approval matching.
-    HttpOAuth,
     Mcp,
-    /// MCP request authenticated with an OAuth access token (`#3425` Slice 2).
-    /// Serializes identically to [`Self::Mcp`] (`"mcp"`), is never accepted by
-    /// `Deserialize`, and preserves the OAuth boundary across task spawns.
-    McpOAuth,
     Cli,
     Ui,
     Internal,
@@ -58,59 +49,23 @@ pub enum Transport {
     Slack,
 }
 
-impl Transport {
-    /// Wire/audit transport name (`"http"`, `"mcp"`, etc.). OAuth variants map
-    /// to their underlying adapter name so wire shapes and receipts stay unchanged.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stdio => "stdio",
-            Self::Http | Self::HttpOAuth => "http",
-            Self::Mcp | Self::McpOAuth => "mcp",
-            Self::Cli => "cli",
-            Self::Ui => "ui",
-            Self::Internal => "internal",
-            Self::Slack => "slack",
-        }
-    }
-
-    /// True when this caller was authenticated via an OAuth access token.
-    pub const fn is_oauth(self) -> bool {
-        matches!(self, Self::HttpOAuth | Self::McpOAuth)
-    }
-
-    /// Mark an HTTP or MCP transport as OAuth-authenticated.
-    pub const fn as_oauth(self) -> Self {
-        match self {
-            Self::Http | Self::HttpOAuth => Self::HttpOAuth,
-            Self::Mcp | Self::McpOAuth => Self::McpOAuth,
-            other => other,
-        }
-    }
-}
-
-impl Serialize for Transport {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Transport {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        match s.as_str() {
-            "stdio" => Ok(Self::Stdio),
-            "http" => Ok(Self::Http),
-            "mcp" => Ok(Self::Mcp),
-            "cli" => Ok(Self::Cli),
-            "ui" => Ok(Self::Ui),
-            "internal" => Ok(Self::Internal),
-            "slack" => Ok(Self::Slack),
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &["stdio", "http", "mcp", "cli", "ui", "internal", "slack"],
-            )),
-        }
-    }
+/// Verified OAuth grant attribution carried on [`Caller`] (`#3425` Slice 2).
+///
+/// Built exclusively where a verified OAuth `AuthIdentity` becomes a [`Caller`]
+/// (`ua-server/src/auth.rs::caller_for`), carried automatically across every
+/// `tokio::spawn`, `/mcp` handle/routed call, and MCP `tasks/*` background
+/// path, and never serialized or deserialized so wire shapes stay unchanged
+/// and external inputs cannot forge it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerOAuth {
+    /// Verified OAuth grant family identifier (`oauth_grants.family_id`).
+    pub grant_id: String,
+    /// Domain-separated 64-char lowercase hex SHA-256 digest of
+    /// `(org_id, grant_id)` used to scope one-shot approvals
+    /// (`approvals.requested_by_oauth_grant_digest`).
+    pub grant_digest: String,
+    /// Verified OAuth client identifier (DCR id or canonical CIMD URL).
+    pub client_id: String,
 }
 
 /// How client-asserted caller provenance was observed (`docs/approvals.md` §3,
@@ -273,6 +228,12 @@ pub struct Caller {
     /// neither: read it through [`Caller::principal`].
     #[serde(default, skip_deserializing)]
     pub principal_id: Option<String>,
+    /// Verified OAuth grant attribution (`#3425` Slice 2), set only where a
+    /// verified OAuth `AuthIdentity` becomes a `Caller` (`ua-server`'s
+    /// `caller_for`). Never serialized or deserialized so non-OAuth wire shapes
+    /// stay byte-identical and external input cannot forge an OAuth grant.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub oauth: Option<CallerOAuth>,
 }
 
 fn default_org() -> String {
@@ -296,6 +257,7 @@ impl Caller {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         }
     }
 
@@ -318,7 +280,34 @@ impl Caller {
             org_id: org_id.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         }
+    }
+
+    /// True when this caller was authenticated via an OAuth access token.
+    pub fn is_oauth(&self) -> bool {
+        self.oauth.is_some()
+    }
+
+    /// Return this caller's validated 64-character lowercase hex OAuth grant
+    /// digest (`Ok(Some(digest))`), or `Ok(None)` for a genuinely non-OAuth
+    /// caller (`self.oauth.is_none()`).
+    ///
+    /// Fails closed with `Err("oauth_grant_missing")` when `self.oauth` is
+    /// `Some` but `grant_id` is blank or `grant_digest` is missing, blank, or
+    /// not 64 lowercase ASCII hex characters — never falling back to `None`
+    /// (`IS NULL`).
+    pub fn oauth_grant_digest(&self) -> Result<Option<&str>, &'static str> {
+        let Some(ref oa) = self.oauth else {
+            return Ok(None);
+        };
+        if oa.grant_id.trim().is_empty()
+            || oa.grant_digest.len() != 64
+            || !oa.grant_digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("oauth_grant_missing");
+        }
+        Ok(Some(oa.grant_digest.as_str()))
     }
 
     /// The verified principal, both halves or neither: a caller with one
@@ -398,6 +387,46 @@ mod tests {
         });
         let back: Caller = serde_json::from_value(forged).unwrap();
         assert_eq!((back.principal_kind, back.principal_id), (None, None));
+    }
+
+    #[test]
+    fn caller_oauth_is_never_serialized_or_deserialized_and_validates_digest() {
+        let non_oauth = Caller::local("builder-1", Transport::Http);
+        let non_oauth_json = serde_json::to_value(&non_oauth).unwrap();
+        assert!(non_oauth_json.get("oauth").is_none());
+        assert_eq!(non_oauth.oauth_grant_digest(), Ok(None));
+
+        let mut with_oauth = Caller::local("builder-1", Transport::Http);
+        let valid_digest = "a".repeat(64);
+        with_oauth.oauth = Some(CallerOAuth {
+            grant_id: "fam-1".into(),
+            grant_digest: valid_digest.clone(),
+            client_id: "client-1".into(),
+        });
+        assert!(with_oauth.is_oauth());
+        assert_eq!(with_oauth.oauth_grant_digest(), Ok(Some(valid_digest.as_str())));
+        // Wire representation is byte-identical to non-OAuth callers.
+        assert_eq!(serde_json::to_value(&with_oauth).unwrap(), non_oauth_json);
+
+        // Forged JSON cannot inject `oauth`.
+        let forged = serde_json::json!({
+            "label": "builder-1", "kind": "agent", "profile": "developer", "enforce_profile": true,
+            "session_key": null, "transport": "http",
+            "oauth": { "grant_id": "fam-1", "grant_digest": valid_digest, "client_id": "client-1" },
+        });
+        let back: Caller = serde_json::from_value(forged).unwrap();
+        assert_eq!(back.oauth, None);
+
+        // Missing/blank/malformed grant digest or blank grant_id fails closed (`oauth_grant_missing`).
+        for bad in [
+            CallerOAuth { grant_id: "fam-1".into(), grant_digest: "".into(), client_id: "c".into() },
+            CallerOAuth { grant_id: "fam-1".into(), grant_digest: "not-hex".into(), client_id: "c".into() },
+            CallerOAuth { grant_id: "   ".into(), grant_digest: "b".repeat(64), client_id: "c".into() },
+        ] {
+            let mut c = Caller::local("builder-1", Transport::Mcp);
+            c.oauth = Some(bad);
+            assert_eq!(c.oauth_grant_digest(), Err("oauth_grant_missing"));
+        }
     }
 
     #[test]

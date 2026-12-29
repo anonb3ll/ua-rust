@@ -645,7 +645,7 @@ pub struct WriteTx<'c> {
     /// Authoritative OAuth grant context captured from the calling task
     /// (`#3425` Slice 2) for one-shot approval grant binding and ledger
     /// provenance stamping.
-    pub(crate) oauth: Option<crate::ledger::OAuthCallContext>,
+    pub(crate) oauth_ctx: Option<crate::ledger::OAuthCallContext>,
     /// The stamping boundary once this transaction has looked it up or
     /// written it (`crate::ledger`, `ACTOR_MARKER_CHANNEL`), so later
     /// appends in the same transaction skip the lookup.
@@ -673,13 +673,13 @@ impl WriteTx<'_> {
     /// Authoritative OAuth grant context scoped on the task that opened this
     /// write transaction (`#3425` Slice 2).
     pub fn oauth_context(&self) -> Option<&crate::ledger::OAuthCallContext> {
-        self.oauth.as_ref()
+        self.oauth_ctx.as_ref()
     }
 
     /// Domain-separated `ua-oauth-grant-v1` digest when this write transaction
     /// runs under an authoritative OAuth grant matching `(org_id, label)`.
     pub fn oauth_grant_digest_for(&self, org_id: &str, label: &str) -> Option<&str> {
-        self.oauth
+        self.oauth_ctx
             .as_ref()
             .filter(|ctx| ctx.matches_caller(org_id, label))
             .map(|ctx| ctx.grant_digest.as_str())
@@ -768,7 +768,7 @@ fn run_write<T>(
             surviving: Vec::new(),
             actor: actor.clone(),
             provenance,
-            oauth: oauth.clone(),
+            oauth_ctx: oauth.clone(),
             actor_marker: None,
             savepoint_depth: 0,
             poisoned: None,
@@ -817,7 +817,7 @@ fn record_surviving(
             surviving: Vec::new(),
             actor,
             provenance: None,
-            oauth,
+            oauth_ctx: oauth,
             actor_marker: None,
             savepoint_depth: 0,
             poisoned: None,

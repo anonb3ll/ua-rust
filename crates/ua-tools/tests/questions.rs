@@ -25,6 +25,7 @@ fn agent(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

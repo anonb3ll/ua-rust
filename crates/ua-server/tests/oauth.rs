@@ -829,6 +829,7 @@ async fn client_credentials_refuses_a_retired_identity() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let manage = |action: &'static str| json!({ "action": action, "params": { "agent": "svc-agent", "reason": "decommissioned" } });
     hub.state
@@ -893,6 +894,7 @@ async fn a_code_for_an_identity_retired_after_consent_is_refused() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     hub.state
         .registry
@@ -1899,13 +1901,13 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
     let client_a = public_client(&hub).await;
     let code_a = authorize(&hub, &cookie, &client_a, VERIFIER, None).await;
     let (st_a, tok_a) = exchange(&hub, &client_a, &code_a, VERIFIER).await;
-    assert_eq!(st_a, StatusCode::OK, "{tok_a}");
+    assert_eq!(st_a, StatusCode::OK);
     let bearer_a = tok_a["access_token"].as_str().unwrap().to_string();
 
     let client_b = public_client(&hub).await;
     let code_b = authorize(&hub, &cookie, &client_b, VERIFIER, None).await;
     let (st_b, tok_b) = exchange(&hub, &client_b, &code_b, VERIFIER).await;
-    assert_eq!(st_b, StatusCode::OK, "{tok_b}");
+    assert_eq!(st_b, StatusCode::OK);
     let bearer_b = tok_b["access_token"].as_str().unwrap().to_string();
 
     let cimd_id = "https://clients.example.com/oauth/mcp-client-b.json";
@@ -1929,11 +1931,10 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
         })
     };
     let extract_approval_id = |rpc: &Value| -> i64 {
-        let text = rpc["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("expected approval_required tool error text: {rpc}"));
-        let v: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("expected JSON text: {text}"));
-        assert_eq!(v["error"], "approval_required", "{v}");
+        let text =
+            rpc["result"]["content"][0]["text"].as_str().expect("expected approval_required tool error text");
+        let v: Value = serde_json::from_str(text).expect("expected JSON error text");
+        assert_eq!(v["error"], "approval_required");
         v["approval_id"].as_i64().expect("approval_id")
     };
     let approve = |id: i64| {
@@ -2042,7 +2043,7 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
 
     // Neither Grant A nor Grant B may consume the `NULL`-digest pass over sessionful `/mcp`.
     let null_a = sessionful_call(&bearer_a, &sid_a, 2, "task_add", null_args.clone()).await;
-    assert_eq!(null_a["result"]["isError"], true, "Grant A must NOT spend NULL pass over /mcp: {null_a}");
+    assert_eq!(null_a["result"]["isError"], true, "Grant A must NOT spend NULL pass over /mcp");
     let null_a_id = extract_approval_id(&null_a);
     assert_ne!(null_a_id, legacy_null_id);
     assert_eq!(
@@ -2058,23 +2059,17 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
     // Grant A parks a sessionful approval -> human approves -> Grant B cannot spend it -> Grant A spends it.
     let s1_args = json!({ "title": "mcp-sessionful-isolated" });
     let s1_park_a = sessionful_call(&bearer_a, &sid_a, 3, "task_add", s1_args.clone()).await;
-    assert_eq!(s1_park_a["result"]["isError"], true, "{s1_park_a}");
+    assert_eq!(s1_park_a["result"]["isError"], true);
     let s1_id_a = extract_approval_id(&s1_park_a);
     approve(s1_id_a).await;
 
     let s1_try_b = sessionful_call(&bearer_b, &sid_b, 4, "task_add", s1_args.clone()).await;
-    assert_eq!(
-        s1_try_b["result"]["isError"], true,
-        "Grant B must NOT spend Grant A's sessionful /mcp pass: {s1_try_b}"
-    );
+    assert_eq!(s1_try_b["result"]["isError"], true, "Grant B must NOT spend Grant A's sessionful /mcp pass");
     let s1_id_b = extract_approval_id(&s1_try_b);
     assert_ne!(s1_id_b, s1_id_a);
 
     let s1_ok_a = sessionful_call(&bearer_a, &sid_a, 5, "task_add", s1_args.clone()).await;
-    assert_ne!(
-        s1_ok_a["result"]["isError"], true,
-        "Grant A must spend its own sessionful /mcp pass: {s1_ok_a}"
-    );
+    assert_ne!(s1_ok_a["result"]["isError"], true, "Grant A must spend its own sessionful /mcp pass");
 
     // --- Path 2: Stateless `2026-07-28` MCP ---
     let stateless_call = |bearer: &str, id: u64, tool: &str, args: Value, caps: Value| {
@@ -2115,31 +2110,22 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
 
     let s2_args = json!({ "title": "mcp-stateless-isolated" });
     let s2_park_a = stateless_call(&bearer_a, 10, "task_add", s2_args.clone(), json!({})).await;
-    assert_eq!(s2_park_a["result"]["isError"], true, "{s2_park_a}");
+    assert_eq!(s2_park_a["result"]["isError"], true);
     let s2_id_a = extract_approval_id(&s2_park_a);
     approve(s2_id_a).await;
 
     let s2_try_b = stateless_call(&bearer_b, 11, "task_add", s2_args.clone(), json!({})).await;
-    assert_eq!(
-        s2_try_b["result"]["isError"], true,
-        "Grant B must NOT spend Grant A's stateless /mcp pass: {s2_try_b}"
-    );
+    assert_eq!(s2_try_b["result"]["isError"], true, "Grant B must NOT spend Grant A's stateless /mcp pass");
     assert_ne!(extract_approval_id(&s2_try_b), s2_id_a);
 
     let s2_ok_a = stateless_call(&bearer_a, 12, "task_add", s2_args.clone(), json!({})).await;
-    assert_ne!(
-        s2_ok_a["result"]["isError"], true,
-        "Grant A must spend its own stateless /mcp pass: {s2_ok_a}"
-    );
+    assert_ne!(s2_ok_a["result"]["isError"], true, "Grant A must spend its own stateless /mcp pass");
 
     // --- Path 3: MCP `tasks` (`io.modelcontextprotocol/tasks`) on a gated task-eligible tool (`run_cmd`) ---
     let task_caps = json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } });
-    let cmd_args = json!({ "command": ["echo", "oauth-task-s2"] });
+    let cmd_args = json!({ "command": "echo oauth-task-s2" });
     let t_park_a = stateless_call(&bearer_a, 20, "run_cmd", cmd_args.clone(), task_caps.clone()).await;
-    assert_eq!(
-        t_park_a["result"]["isError"], true,
-        "MCP task gate must park approval for Grant A: {t_park_a}"
-    );
+    assert_eq!(t_park_a["result"]["isError"], true, "MCP task gate must park approval for Grant A");
     let t_id_a = extract_approval_id(&t_park_a);
     assert!(
         hub.state
@@ -2154,19 +2140,73 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
     approve(t_id_a).await;
 
     let t_try_b = stateless_call(&bearer_b, 21, "run_cmd", cmd_args.clone(), task_caps.clone()).await;
-    assert_eq!(
-        t_try_b["result"]["isError"], true,
-        "Grant B must NOT spend Grant A's MCP task pass: {t_try_b}"
-    );
+    assert_eq!(t_try_b["result"]["isError"], true, "Grant B must NOT spend Grant A's MCP task pass");
     assert_ne!(extract_approval_id(&t_try_b), t_id_a);
 
-    let t_ok_a = stateless_call(&bearer_a, 22, "run_cmd", cmd_args.clone(), task_caps).await;
-    assert!(
-        t_ok_a["result"]["task"]["taskId"].as_str().is_some(),
-        "Grant A must consume its own pass and spawn an MCP task: {t_ok_a}"
-    );
+    let t_ok_a = stateless_call(&bearer_a, 22, "run_cmd", cmd_args.clone(), task_caps.clone()).await;
+    assert_eq!(t_ok_a["result"]["resultType"], "task");
+    let task_id_a = t_ok_a["result"]["taskId"]
+        .as_str()
+        .expect("Grant A must consume its own pass and spawn an MCP task")
+        .to_string();
 
-    // Verify ledger rows written across `/mcp` carry both DCR (`client_a`) and CIMD (`cimd_id`) ids + grant ids.
+    // Exercise `tasks/get`, `tasks/update`, and `tasks/cancel` through `/mcp` across both grants:
+    // Grant A owns `task_id_a`; Grant B sharing `remote-agent` must be refused on every method.
+    let task_rpc = |bearer: &str, id: u64, method: &str, mut params: Value| {
+        let hub_ref = &hub;
+        let auth = format!("Bearer {bearer}");
+        let method_owned = method.to_string();
+        let tid_owned = params["taskId"].as_str().unwrap_or("").to_string();
+        params.as_object_mut().unwrap().insert(
+            "_meta".into(),
+            json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": task_caps,
+                "io.modelcontextprotocol/clientInfo": { "name": "mcp-2026-s2", "version": "1.0" }
+            }),
+        );
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method_owned, "params": params });
+        async move {
+            let resp = hub_ref
+                .send(post_json(
+                    "/mcp",
+                    &req,
+                    &[
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-protocol-version", "2026-07-28"),
+                        ("mcp-method", &method_owned),
+                        ("mcp-name", &tid_owned),
+                        ("host", "localhost"),
+                    ],
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            parse_rpc(&text_body(resp).await)
+        }
+    };
+
+    let get_a = task_rpc(&bearer_a, 23, "tasks/get", json!({ "taskId": task_id_a })).await;
+    assert_eq!(get_a["result"]["taskId"], task_id_a, "Grant A must read its own MCP task");
+    let get_b = task_rpc(&bearer_b, 24, "tasks/get", json!({ "taskId": task_id_a })).await;
+    assert!(get_b.get("error").is_some(), "Grant B must be refused tasks/get on Grant A's task");
+
+    let upd_b =
+        task_rpc(&bearer_b, 25, "tasks/update", json!({ "taskId": task_id_a, "inputResponses": {} })).await;
+    assert!(upd_b.get("error").is_some(), "Grant B must be refused tasks/update on Grant A's task");
+
+    let can_b = task_rpc(&bearer_b, 26, "tasks/cancel", json!({ "taskId": task_id_a })).await;
+    assert!(can_b.get("error").is_some(), "Grant B must be refused tasks/cancel on Grant A's task");
+
+    // Grant A calling tasks/cancel on its own task reaches its own row (never "not found" as foreign).
+    let can_a = task_rpc(&bearer_a, 27, "tasks/cancel", json!({ "taskId": task_id_a })).await;
+    if let Some(err) = can_a.get("error") {
+        let msg = err["message"].as_str().unwrap_or("");
+        assert!(!msg.contains("unknown task"), "Grant A should reach its own task on cancel");
+    }
+
+    // Verify ledger rows written across `/mcp` carry both DCR (`client_a`) and CIMD (`cimd_id`)
+    // ids + grant ids ONLY (never client_name or bearer tokens) and export in clear.
     let events: Vec<(String, Value)> = hub
         .state
         .hub
@@ -2189,8 +2229,22 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
     let mut saw_dcr_cons = 0usize;
     let mut saw_cimd_req = 0usize;
     for (ch, p) in &events {
+        assert_eq!(
+            ua_store::evidence_bundle::export_schema::schema_stub_class(
+                ch,
+                p,
+                ua_store::evidence::CheckpointClass::Hub,
+            ),
+            None,
+            "MCP OAuth approval event must export in clear"
+        );
+        let serialized = p.to_string();
+        assert!(!serialized.contains(&bearer_a), "ledger payload must never contain bearer token");
+        assert!(!serialized.contains(&bearer_b), "ledger payload must never contain bearer token");
         let gid = p.get("oauth_grant_id").and_then(Value::as_str);
         let cid = p.get("oauth_client_id").and_then(Value::as_str);
+        assert_ne!(cid, Some("mcp-s2"));
+        assert_ne!(cid, Some("mcp-2026-s2"));
         if ch == "agent.approval.requested" && cid == Some(client_a.as_str()) && gid.is_some() {
             saw_dcr_req += 1;
         }
@@ -2201,7 +2255,7 @@ async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() 
             saw_cimd_req += 1;
         }
     }
-    assert!(saw_dcr_req >= 4, "expected DCR requested rows across /mcp paths: {events:?}");
-    assert!(saw_dcr_cons >= 3, "expected DCR consumed rows across /mcp paths: {events:?}");
-    assert!(saw_cimd_req >= 3, "expected CIMD requested rows across /mcp paths: {events:?}");
+    assert!(saw_dcr_req >= 4, "expected DCR requested rows across /mcp paths");
+    assert!(saw_dcr_cons >= 3, "expected DCR consumed rows across /mcp paths");
+    assert!(saw_cimd_req >= 3, "expected CIMD requested rows across /mcp paths");
 }

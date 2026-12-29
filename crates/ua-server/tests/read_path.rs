@@ -299,6 +299,7 @@ async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
         org_id: "org-b".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let org_token = "org-b-managed-token-value-0123456789";
     hub.state

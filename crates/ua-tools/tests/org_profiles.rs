@@ -51,6 +51,7 @@ fn default_human(hub: &Hub, name: &str) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(uid),
+        oauth: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn seed_org_with_two_owners(hub: &Hub, org_id: &str, allowed_profiles: &[&str]) 
         org_id: org_id.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(u1),
+        oauth: None,
     };
     let c2 = Caller {
         label: "bob".into(),
@@ -108,6 +110,7 @@ fn seed_org_with_two_owners(hub: &Hub, org_id: &str, allowed_profiles: &[&str]) 
         org_id: org_id.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(u2),
+        oauth: None,
     };
     (c1, c2)
 }
@@ -428,6 +431,7 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
         org_id: "org-fc".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(!hub.allows_tool(&bound_caller, "task_list"), "broken bound profile must deny");
 
@@ -458,6 +462,7 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(!broken_hub.allows_tool(&dev_caller, "task_list"));
     let denied = broken_reg.call(&broken_hub, &dev_caller, "task_list", json!({})).await.unwrap_err();
@@ -1164,6 +1169,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let list_err = reg.call(&hub, &caller, "profile_definition_list", json!({})).await.unwrap_err();
         assert_eq!(list_err.reason_code(), Some("profile_denied"), "{label}: {list_err:?}");
@@ -1187,6 +1193,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         assert!(reg.call(&hub, &caller, "profile_definition_list", json!({})).await.is_ok());
         assert!(
@@ -1220,6 +1227,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         org_id: "org-3259".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     for target in ["research", "triage-narrow"] {
         let err =
@@ -1285,6 +1293,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         org_id: "org-3259".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(!hub.allows_tool(&stale_caller, "task_list"), "disallowed bound row must fail closed");
     let call_err = reg.call(&hub, &stale_caller, "task_list", json!({})).await.unwrap_err();
@@ -1318,6 +1327,7 @@ async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_prof
         org_id: "org-badjson".into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     assert!(
         reg.call(&hub, &bad_caller, "profile_activate", json!({ "profile": "developer" })).await.is_err()

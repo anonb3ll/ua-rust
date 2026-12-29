@@ -34,6 +34,7 @@ fn agent(label: &str, profile: Profile) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -252,6 +253,7 @@ async fn custom_profile_subset_containment_and_visible_call_parity() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     reg.call(&hub, &owner, "profile_activate", json!({ "profile": "operator" })).await.unwrap();
     assert_eq!(
@@ -438,6 +440,7 @@ async fn behavioral_constraints_inherit_and_auditor_ceiling_wins() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some("u-aud".into()),
+        oauth: None,
     };
     assert!(reg.call(&hub, &auditor, "task_list", json!({})).await.is_ok());
     let err =
@@ -721,6 +724,7 @@ async fn builtin_catalog_parity_and_deny_tools_blocks_routed_actions() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     for act in ["dependency_list", "agent_list", "agent_context", "handoff_list", "lineage"] {
         let err = reg

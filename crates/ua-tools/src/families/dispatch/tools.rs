@@ -924,7 +924,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => {
                     let (kind, id) = approvals::requester_pair(tx, &caller)?;
-                    let oauth_grant_digest = approvals::require_oauth_grant_digest(tx, &caller)?;
+                    let oauth_grant_digest = approvals::require_oauth_grant_digest(&caller)?;
                     let stale = stale_pass(
                         tx,
                         hub.cfg(),

@@ -622,6 +622,28 @@ fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)], axum::Json(body)).into_response()
 }
 
+/// Build the verified [`ua_core::CallerOAuth`] carried on [`ua_core::Caller`]
+/// for an OAuth-authenticated [`AuthIdentity`] (`#3425` Slice 2).
+///
+/// Returns `None` only for genuinely non-OAuth identities (neither
+/// `oauth_grant_id` nor `oauth_client_id` set). If either OAuth field is set
+/// with a blank or missing grant id, returns `Some` with an empty digest so
+/// [`ua_core::Caller::oauth_grant_digest`] fails closed (`oauth_grant_missing`)
+/// rather than silently falling back to non-OAuth `IS NULL` matching.
+pub fn caller_oauth_for(id: &AuthIdentity) -> Option<ua_core::CallerOAuth> {
+    if id.oauth_grant_id.is_none() && id.oauth_client_id.is_none() {
+        return None;
+    }
+    let grant_id = id.oauth_grant_id.as_deref().unwrap_or("").trim().to_string();
+    let client_id = id.oauth_client_id.as_deref().unwrap_or("").trim().to_string();
+    let grant_digest = if grant_id.is_empty() {
+        String::new()
+    } else {
+        ua_store::mcp_handles::oauth_grant_digest(&id.org_id, &grant_id)
+    };
+    Some(ua_core::CallerOAuth { grant_id, grant_digest, client_id })
+}
+
 /// Build the authoritative [`ua_store::ledger::OAuthCallContext`] for an
 /// OAuth-authenticated [`AuthIdentity`] (`#3425` Slice 2). Single source of
 /// truth shared by HTTP middleware (`authenticate`), MCP handlers (`mcp.rs`),
@@ -645,7 +667,6 @@ pub fn caller_for(
     session_key: Option<String>,
     transport: ua_core::identity::Transport,
 ) -> ua_core::Caller {
-    let transport = if id.oauth_grant_id.is_some() { transport.as_oauth() } else { transport };
     // A session credential runs under its fixed profile; no client session
     // key can rebind it.
     if id.grant.is_some() {
@@ -659,6 +680,7 @@ pub fn caller_for(
             org_id: id.org_id.clone(),
             principal_kind: id.principal.as_ref().map(|p| p.0),
             principal_id: id.principal.as_ref().map(|p| p.1.clone()),
+            oauth: caller_oauth_for(id),
         };
     }
     let agent_id = match &id.principal {
@@ -698,6 +720,7 @@ pub fn caller_for(
         // row's own type (`AuthIdentity::principal`), never from a request.
         principal_kind: id.principal.as_ref().map(|p| p.0),
         principal_id: id.principal.as_ref().map(|p| p.1.clone()),
+        oauth: caller_oauth_for(id),
     }
 }
 

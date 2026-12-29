@@ -1598,10 +1598,7 @@ pub fn check_prod_action(cfg: &ua_core::Config, caller: &Caller, tool: &str) -> 
     use ua_core::identity::Transport;
     let action = prod_action(tool);
     if ua_org::authz::anonymous(caller)
-        && matches!(
-            caller.transport,
-            Transport::Http | Transport::HttpOAuth | Transport::Mcp | Transport::McpOAuth | Transport::Slack
-        )
+        && matches!(caller.transport, Transport::Http | Transport::Mcp | Transport::Slack)
     {
         return Err(Refusal::new(
             "anonymous_prod_action",

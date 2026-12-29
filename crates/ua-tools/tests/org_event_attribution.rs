@@ -71,6 +71,7 @@ fn hub_operator() -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn org_owner_b() -> Caller {
         org_id: ORG_B.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some("usr_b_owner".into()),
+        oauth: None,
     }
 }
 
@@ -99,6 +101,7 @@ fn agent_in(org: &str, label: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 

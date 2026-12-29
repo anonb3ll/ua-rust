@@ -621,6 +621,7 @@ mod tests {
                 org_id: "org-b".into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
             resolved_profile: None,
         };
@@ -798,6 +799,7 @@ mod tests {
                 org_id: "org-b".into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
             resolved_profile: None,
         };

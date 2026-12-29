@@ -71,6 +71,7 @@ fn agent(label: &str) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -191,6 +192,7 @@ fn session_caller(v: &credentials::Verified) -> Caller {
         org_id: v.org.clone(),
         principal_kind: v.principal.as_ref().map(|p| p.0),
         principal_id: v.principal.as_ref().map(|p| p.1.clone()),
+        oauth: None,
     }
 }
 

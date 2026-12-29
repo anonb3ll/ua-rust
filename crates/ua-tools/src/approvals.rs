@@ -571,24 +571,53 @@ fn jiff_now_s() -> i64 {
     ua_core::time::now_ms() / 1000
 }
 
-/// Resolve the caller's authoritative OAuth grant digest inside a write
-/// transaction (`#3425` Slice 2).
+/// Resolve the caller's authoritative OAuth grant digest directly from
+/// [`Caller::oauth`] (`#3425` Slice 2).
 ///
-/// Fails closed (`oauth_grant_context_missing`) whenever `caller` was
-/// authenticated via OAuth (`caller.transport.is_oauth()`) but `tx` carries no
-/// matching `OAuthCallContext` — ensuring a missed task-local propagation
-/// across a spawn is an explicit refusal rather than a silent fallback to
-/// non-OAuth `IS NULL` approval matching.
-pub fn require_oauth_grant_digest(tx: &WriteTx<'_>, caller: &Caller) -> UaResult<Option<String>> {
-    let digest = tx.oauth_grant_digest_for(&caller.org_id, &caller.label).map(str::to_owned);
-    if caller.transport.is_oauth() && digest.is_none() {
+/// Approval matching never relies on an ambient task-local: a genuinely
+/// non-OAuth caller (`caller.oauth.is_none()`) yields `Ok(None)` (`IS NULL`),
+/// while an OAuth caller yields `Ok(Some(digest))` or fails closed with
+/// `oauth_grant_missing` when its grant id or digest is missing, blank, or
+/// malformed.
+pub fn require_oauth_grant_digest(caller: &Caller) -> UaResult<Option<String>> {
+    caller.oauth_grant_digest().map(|opt| opt.map(str::to_owned)).map_err(|code| {
+        UaError::denied(
+            code,
+            "OAuth-authenticated request is missing a valid OAuth grant digest; refusing fail-closed",
+        )
+    })
+}
+
+/// Derive the authoritative [`ua_store::ledger::OAuthCallContext`] for ledger
+/// provenance stamping from [`Caller::oauth`] (`#3425` Slice 2).
+///
+/// Fails closed with `oauth_grant_missing` before policy/approval when an OAuth
+/// caller carries a missing, blank, or malformed grant id/digest. Returns
+/// `Ok(None)` for genuinely non-OAuth callers.
+pub fn oauth_context_for_caller(caller: &Caller) -> UaResult<Option<ua_store::ledger::OAuthCallContext>> {
+    let _digest = require_oauth_grant_digest(caller)?;
+    let Some(ref oa) = caller.oauth else {
+        return Ok(None);
+    };
+    let ctx = ua_store::ledger::OAuthCallContext::new(
+        &caller.org_id,
+        &caller.label,
+        &oa.grant_id,
+        &oa.client_id,
+    )
+    .ok_or_else(|| {
+        UaError::denied(
+            "oauth_grant_missing",
+            "OAuth-authenticated request is missing required OAuth grant attribution; refusing fail-closed",
+        )
+    })?;
+    if ctx.grant_digest != oa.grant_digest {
         return Err(UaError::denied(
-            "oauth_grant_context_missing",
-            "OAuth-authenticated request reached the approval gate without an authoritative \
-             OAuth grant context; refusing fail-closed",
+            "oauth_grant_missing",
+            "OAuth-authenticated caller grant digest does not match its grant id; refusing fail-closed",
         ));
     }
-    Ok(digest)
+    Ok(Some(ctx))
 }
 
 /// Evaluate the gate for one call inside the caller's write transaction.
@@ -729,7 +758,7 @@ pub(crate) fn gate_via_with_policy_detail(
         ));
     }
     let (requester_kind, requester_id) = requester_pair(tx, caller)?;
-    let oauth_grant_digest = require_oauth_grant_digest(tx, caller)?;
+    let oauth_grant_digest = require_oauth_grant_digest(caller)?;
 
     // A recorded denial of this exact call wins.
     let denied: Option<(i64, Option<String>)> = tx
@@ -1044,7 +1073,7 @@ fn park(
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
     let approval_id = tx.last_insert_rowid();
-    if let Some(dig) = require_oauth_grant_digest(tx, caller)? {
+    if let Some(dig) = require_oauth_grant_digest(caller)? {
         ua_store::approvals::stamp_approval_oauth_grant_request(tx, org, approval_id, &dig)?;
     }
     if let Some(snap) = policy_snap {
@@ -1312,7 +1341,7 @@ pub fn request_with_options(
 ) -> UaResult<RequestState> {
     require_org(tx, &caller.org_id)?;
     let (kind, id) = requester_pair(tx, caller)?;
-    let oauth_grant_digest = require_oauth_grant_digest(tx, caller)?;
+    let oauth_grant_digest = require_oauth_grant_digest(caller)?;
     if let Some(state) = peek_with_oauth_grant(
         tx,
         cfg,

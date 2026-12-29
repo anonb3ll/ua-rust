@@ -25,6 +25,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Calle
         org_id: org_id.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -89,6 +90,7 @@ fn provision_org_b(hub: &Hub) -> (Caller, Caller) {
         org_id: "org-b".into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(owner_id),
+        oauth: None,
     };
     let agent_b = Caller {
         label: "builder-b".into(),
@@ -100,6 +102,7 @@ fn provision_org_b(hub: &Hub) -> (Caller, Caller) {
         org_id: "org-b".into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(agent_id),
+        oauth: None,
     };
     (owner, agent_b)
 }

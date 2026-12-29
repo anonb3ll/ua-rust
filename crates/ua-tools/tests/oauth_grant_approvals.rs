@@ -9,8 +9,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::params;
 use serde_json::{Value, json};
 use ua_core::{
-    ActorKind, Caller, CallerProvenance, Config, DEFAULT_ORG, PrincipalKind, Profile, ProvenanceSource,
-    identity::Transport,
+    ActorKind, Caller, CallerOAuth, CallerProvenance, Config, DEFAULT_ORG, PrincipalKind, Profile,
+    ProvenanceSource, identity::Transport,
 };
 use ua_store::evidence::{Checkpoint, CheckpointClass, checkpoint_attach, checkpoint_write, key_add};
 use ua_store::evidence_bundle::{
@@ -43,6 +43,16 @@ fn agent_caller(agent_id: &str) -> Caller {
     c.enforce_profile = true;
     c.principal_kind = Some(PrincipalKind::Agent);
     c.principal_id = Some(agent_id.to_string());
+    c
+}
+
+fn oauth_agent_caller(agent_id: &str, grant_id: &str, client_id: &str) -> Caller {
+    let mut c = agent_caller(agent_id);
+    c.oauth = Some(CallerOAuth {
+        grant_id: grant_id.to_string(),
+        grant_digest: oauth_grant_digest(DEFAULT_ORG, grant_id),
+        client_id: client_id.to_string(),
+    });
     c
 }
 
@@ -152,28 +162,27 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
 
     let agent_id = register_agent(&hub);
     let caller = agent_caller(&agent_id);
+    let caller_a = oauth_agent_caller(&agent_id, "fam-a", DCR_CLIENT_ID);
+    let caller_b = oauth_agent_caller(&agent_id, "fam-b", CIMD_CLIENT_ID);
     let args = json!({ "title": "shared remote payload", "task_id": 42 });
     let mutated_args = json!({ "title": "mutated remote payload", "task_id": 42 });
 
-    let ctx_a = OAuthCallContext::new(DEFAULT_ORG, AGENT, "fam-a", DCR_CLIENT_ID).unwrap();
-    let ctx_b = OAuthCallContext::new(DEFAULT_ORG, AGENT, "fam-b", CIMD_CLIENT_ID).unwrap();
     let dig_a = oauth_grant_digest(DEFAULT_ORG, "fam-a");
     let dig_b = oauth_grant_digest(DEFAULT_ORG, "fam-b");
     assert_ne!(dig_a, dig_b);
 
-    // 1. Grant A parks a pending one-shot request.
-    let state_a = scope_oauth_context(Some(ctx_a.clone()), async {
+    // 1. Grant A parks a pending one-shot request (carried directly on `Caller`, no task-local required).
+    let state_a = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_a.clone();
         let a = args.clone();
         hub.db()
             .write_async(move |tx| approvals::request_with_options(tx, h.cfg(), &c, TOOL, &a, false))
             .await
-    })
-    .await
-    .unwrap();
+            .unwrap()
+    };
     let RequestState::Pending { approval_id: id_a } = state_a else {
-        panic!("expected pending for grant A, got {state_a:?}");
+        panic!("expected pending for grant A");
     };
     assert_eq!(
         hub.db().read(|c| ua_store::approvals::approval_oauth_grant_fields(c, DEFAULT_ORG, id_a)).unwrap(),
@@ -197,18 +206,17 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
         .unwrap();
     assert_eq!(peek_b, None, "grant B must not see grant A's pending row");
 
-    let state_b = scope_oauth_context(Some(ctx_b.clone()), async {
+    let state_b = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_b.clone();
         let a = args.clone();
         hub.db()
             .write_async(move |tx| approvals::request_with_options(tx, h.cfg(), &c, TOOL, &a, false))
             .await
-    })
-    .await
-    .unwrap();
+            .unwrap()
+    };
     let RequestState::Pending { approval_id: id_b_v1 } = state_b else {
-        panic!("expected pending for grant B, got {state_b:?}");
+        panic!("expected pending for grant B");
     };
     assert_ne!(id_b_v1, id_a, "grant B must park its own pending row, never reuse A's");
 
@@ -219,16 +227,15 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
         .await
         .unwrap();
 
-    let state_b_v2 = scope_oauth_context(Some(ctx_b.clone()), async {
+    let state_b_v2 = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_b.clone();
         let a = args.clone();
         hub.db()
             .write_async(move |tx| approvals::request_with_options(tx, h.cfg(), &c, TOOL, &a, false))
             .await
-    })
-    .await
-    .unwrap();
+            .unwrap()
+    };
     let RequestState::Pending { approval_id: id_b_v2 } = state_b_v2 else {
         panic!("expected fresh pending under policy v2 for grant B");
     };
@@ -284,16 +291,14 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
         .unwrap();
     assert!(stale_b.is_none(), "grant B must not observe grant A's approved pass via stale_pass");
 
-    let gate_b = scope_oauth_context(Some(ctx_b.clone()), async {
+    let gate_b = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_b.clone();
         let a = args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     let GateOutcome::Pending { approval_id: id_b_fresh } = gate_b else {
-        panic!("grant B must not consume grant A's pass, got {gate_b:?}");
+        panic!("grant B must not consume grant A's pass");
     };
     assert_ne!(id_b_fresh, id_a);
     assert_eq!(
@@ -337,14 +342,12 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
         .unwrap();
     assert_eq!(stale_a.map(|s| s.approval_id), Some(id_a));
 
-    let gate_a = scope_oauth_context(Some(ctx_a.clone()), async {
+    let gate_a = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_a.clone();
         let a = args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     assert_eq!(gate_a, GateOutcome::Pass { approval_id: id_a });
     assert_eq!(
         hub.db().read(|c| ua_store::approvals::approval_oauth_grant_fields(c, DEFAULT_ORG, id_a)).unwrap(),
@@ -353,14 +356,12 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
 
     // 6. Grant B's own approval works independently.
     approve_row(&hub, id_b_fresh).await;
-    let gate_b_ok = scope_oauth_context(Some(ctx_b.clone()), async {
+    let gate_b_ok = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_b.clone();
         let a = args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     assert_eq!(gate_b_ok, GateOutcome::Pass { approval_id: id_b_fresh });
     assert_eq!(
         hub.db()
@@ -371,40 +372,34 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
 
     // 7. Denial isolation: denying Grant A does not block Grant B on the same payload.
     let deny_args = json!({ "title": "grant-specific denial" });
-    let pending_a_deny = scope_oauth_context(Some(ctx_a.clone()), async {
+    let pending_a_deny = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_a.clone();
         let a = deny_args.clone();
-        hub.db().write_async(move |tx| approvals::request(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::request(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     let RequestState::Pending { approval_id: deny_id_a } = pending_a_deny else {
         panic!("expected pending");
     };
     deny_row(&hub, deny_id_a).await;
 
-    let gate_a_denied = scope_oauth_context(Some(ctx_a), async {
+    let gate_a_denied = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_a.clone();
         let a = deny_args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     assert!(matches!(gate_a_denied, GateOutcome::Denied { approval_id, .. } if approval_id == deny_id_a));
 
-    let gate_b_unaffected = scope_oauth_context(Some(ctx_b), async {
+    let gate_b_unaffected = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_b.clone();
         let a = deny_args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     assert!(
         matches!(gate_b_unaffected, GateOutcome::Pending { approval_id } if approval_id != deny_id_a),
-        "denying grant A must not deny grant B: {gate_b_unaffected:?}"
+        "denying grant A must not deny grant B"
     );
 }
 
@@ -527,10 +522,10 @@ async fn legacy_old_store_null_grant_rows_fail_closed_for_oauth_and_stay_usable_
     });
     assert!(bad_check.is_err(), "CHECK constraint must reject non-64-hex digest");
 
-    // 3. OAuth caller FAILS CLOSED on legacy NULL approved and pending rows.
+    // 3. OAuth caller FAILS CLOSED on legacy NULL approved and pending rows (carried directly on `Caller`).
     let caller = agent_caller(&agent_id);
-    let ctx_a = OAuthCallContext::new(DEFAULT_ORG, AGENT, "fam-legacy-check", DCR_CLIENT_ID).unwrap();
-    let dig_a = ctx_a.grant_digest.clone();
+    let caller_a = oauth_agent_caller(&agent_id, "fam-legacy-check", DCR_CLIENT_ID);
+    let dig_a = oauth_grant_digest(DEFAULT_ORG, "fam-legacy-check");
 
     let oauth_peek_approved = hub
         .db()
@@ -548,32 +543,28 @@ async fn legacy_old_store_null_grant_rows_fail_closed_for_oauth_and_stay_usable_
         .unwrap();
     assert_eq!(oauth_peek_approved, None, "OAuth caller must not see legacy NULL approved row");
 
-    let oauth_gate_approved = scope_oauth_context(Some(ctx_a.clone()), async {
+    let gate_res_approved = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_a.clone();
         let a = approved_args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
-    let GateOutcome::Pending { approval_id: fresh_oauth_id } = oauth_gate_approved else {
-        panic!("OAuth caller must fail closed on legacy NULL approved row, got {oauth_gate_approved:?}");
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
     };
-    assert_ne!(fresh_oauth_id, legacy_approved_id);
+    let GateOutcome::Pending { approval_id: fresh_id } = gate_res_approved else {
+        panic!("OAuth caller must fail closed on legacy NULL approved row");
+    };
+    assert_ne!(fresh_id, legacy_approved_id);
     assert_eq!(
         hub.db().read(|c| approvals::get(c, DEFAULT_ORG, legacy_approved_id)).unwrap().status,
         "approved",
         "legacy NULL approved row must stay untouched for non-OAuth callers"
     );
 
-    let oauth_gate_pending = scope_oauth_context(Some(ctx_a), async {
+    let oauth_gate_pending = {
         let h = hub.clone();
-        let c = caller.clone();
+        let c = caller_a.clone();
         let a = pending_args.clone();
-        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
-    })
-    .await
-    .unwrap();
+        hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap()
+    };
     assert!(
         matches!(oauth_gate_pending, GateOutcome::Pending { approval_id } if approval_id != legacy_pending_id),
         "OAuth caller must not reuse legacy NULL pending row"
@@ -634,16 +625,64 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
         OAuthCallContext::new(DEFAULT_ORG, AGENT, "fam-bad-3", "Invalid Client Name").unwrap();
     let prov = CallerProvenance::new(ProvenanceSource::McpClientInfo, "my-client", Some("1.0"), None);
 
-    // Park -> approve -> consume for BOTH DCR and CIMD clients, with actor + provenance + OAuth context scoped.
-    for (ctx, title) in [(&dcr_ctx, "dcr-op"), (&cimd_ctx, "cimd-op")] {
+    // Park -> approve -> consume for BOTH DCR and CIMD clients via Registry::call
+    // WITHOUT manually calling `scope_oauth_context` — proving `Registry` seeds
+    // `WriteTx` ledger provenance directly from `Caller.oauth`.
+    let reg = builtin_registry();
+    let mut cfg_reg = Config::for_home(dir.path());
+    cfg_reg.db_path = Some(dir.path().join("ua-reg.db"));
+    cfg_reg.human_identities = vec!["operator".into()];
+    cfg_reg.approval_tools = vec![TOOL.into()];
+    let hub_reg = Hub::open(cfg_reg).unwrap();
+    let reg_agent_id = register_agent(&hub_reg);
+    for (grant_id, client_id, title) in
+        [("fam-dcr-1", DCR_CLIENT_ID, "dcr-op"), ("fam-cimd-2", CIMD_CLIENT_ID, "cimd-op")]
+    {
         let args = json!({ "title": title });
+        let oa_caller = oauth_agent_caller(&reg_agent_id, grant_id, client_id);
+        let err = reg.call(&hub_reg, &oa_caller, TOOL, args.clone()).await.unwrap_err();
+        let ua_core::UaError::ApprovalRequired { approval_id, .. } = err else {
+            panic!("expected ApprovalRequired from Registry::call");
+        };
+        approve_row(&hub_reg, approval_id).await;
+        let ok = reg.call(&hub_reg, &oa_caller, TOOL, args).await.unwrap();
+        assert!(ok.get("id").is_some(), "expected task creation result");
+    }
+    let reg_rows: Vec<(String, Value)> = hub_reg
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT channel, payload FROM event_log \
+                 WHERE channel IN ('agent.approval.requested', 'agent.approval.consumed') ORDER BY seq ASC",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    let ch: String = r.get(0)?;
+                    let p: String = r.get(1)?;
+                    Ok((ch, serde_json::from_str::<Value>(&p).unwrap()))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(reg_rows.len(), 4);
+    assert!(
+        reg_rows.iter().all(|(_, p)| p.get("oauth_grant_id").is_some() && p.get("oauth_client_id").is_some())
+    );
+
+    // Park -> approve -> consume for BOTH DCR and CIMD clients on the bundle-export hub.
+    for (ctx, grant_id, client_id, title) in [
+        (&dcr_ctx, "fam-dcr-1", DCR_CLIENT_ID, "dcr-op"),
+        (&cimd_ctx, "fam-cimd-2", CIMD_CLIENT_ID, "cimd-op"),
+    ] {
+        let args = json!({ "title": title });
+        let oa_caller = oauth_agent_caller(&agent_id, grant_id, client_id);
         let parked = scope_actor(
             actor.clone(),
             scope_oauth_context(
                 Some(ctx.clone()),
                 approvals::with_caller_provenance(prov.clone(), async {
                     let h = hub.clone();
-                    let c = caller.clone();
+                    let c = oa_caller.clone();
                     let a = args.clone();
                     hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
                 }),
@@ -659,7 +698,7 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
                 Some(ctx.clone()),
                 approvals::with_caller_provenance(prov.clone(), async {
                     let h = hub.clone();
-                    let c = caller.clone();
+                    let c = oa_caller.clone();
                     let a = args.clone();
                     hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await
                 }),
@@ -671,11 +710,12 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
     }
 
     // Invalid client_id (free text with spaces) is NOT stamped onto the ledger event (only valid grant_id is).
+    let bad_caller = oauth_agent_caller(&agent_id, "fam-bad-3", "Invalid Client Name");
     let _ = scope_actor(
         actor.clone(),
         scope_oauth_context(Some(bad_client_ctx), async {
             let h = hub.clone();
-            let c = caller.clone();
+            let c = bad_caller.clone();
             hub.db()
                 .write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &json!({ "title": "bad-cid" })))
                 .await
@@ -852,7 +892,7 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
 }
 
 #[tokio::test]
-async fn oauth_transport_without_scoped_context_fails_closed_at_approval_gate_and_registry() {
+async fn oauth_caller_without_valid_grant_digest_fails_closed_at_gate_and_registry() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::for_home(dir.path());
     cfg.human_identities = vec!["operator".into()];
@@ -860,17 +900,8 @@ async fn oauth_transport_without_scoped_context_fails_closed_at_approval_gate_an
     let hub = Hub::open(cfg).unwrap();
     let agent_id = register_agent(&hub);
 
-    // OAuth transports serialize identically to their underlying adapters and
-    // cannot be forged via serde Deserialize.
-    assert_eq!(serde_json::to_value(Transport::HttpOAuth).unwrap(), json!("http"));
-    assert_eq!(serde_json::to_value(Transport::McpOAuth).unwrap(), json!("mcp"));
-    assert_eq!(serde_json::from_value::<Transport>(json!("http")).unwrap(), Transport::Http);
-    assert_eq!(serde_json::from_value::<Transport>(json!("mcp")).unwrap(), Transport::Mcp);
-    assert!(serde_json::from_value::<Transport>(json!("http_oauth")).is_err());
-    assert!(serde_json::from_value::<Transport>(json!("mcp_oauth")).is_err());
-
     // Seed a legacy NULL-digest approved pass for the agent.
-    let args = json!({ "title": "must-never-bypass-on-dropped-scope" });
+    let args = json!({ "title": "must-never-bypass-on-missing-digest" });
     let canon = approvals::canonical_payload(&args);
     let now = ua_core::time::now();
     let legacy_id: i64 = hub
@@ -886,34 +917,61 @@ async fn oauth_transport_without_scoped_context_fails_closed_at_approval_gate_an
         })
         .unwrap();
 
-    for transport in [Transport::McpOAuth, Transport::HttpOAuth] {
-        let mut oauth_caller = agent_caller(&agent_id);
-        oauth_caller.transport = transport;
+    let reg = builtin_registry();
+    let invalid_cases = [
+        CallerOAuth {
+            grant_id: "fam-missing".into(),
+            grant_digest: "".into(),
+            client_id: DCR_CLIENT_ID.into(),
+        },
+        CallerOAuth {
+            grant_id: "fam-short".into(),
+            grant_digest: "deadbeef".into(),
+            client_id: DCR_CLIENT_ID.into(),
+        },
+        CallerOAuth { grant_id: "   ".into(), grant_digest: "a".repeat(64), client_id: DCR_CLIENT_ID.into() },
+    ];
 
-        // 1. Direct approval gate with NO OAuthCallContext scoped fails closed (never matches NULL row).
+    for bad in invalid_cases {
+        let mut caller_under_test = agent_caller(&agent_id);
+        caller_under_test.oauth = Some(bad);
+
+        // 1. Direct approval gate refuses fail-closed (`oauth_grant_missing`), never matching NULL.
         let h = hub.clone();
-        let c = oauth_caller.clone();
+        let c = caller_under_test.clone();
         let a = args.clone();
         let gate_err =
             hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap_err();
-        assert_eq!(gate_err.reason_code(), Some("oauth_grant_context_missing"), "{gate_err}");
+        assert_eq!(gate_err.reason_code(), Some("oauth_grant_missing"));
 
-        // 2. Approval request with NO OAuthCallContext scoped also fails closed.
+        // 2. Approval request refuses fail-closed.
         let h = hub.clone();
-        let c = oauth_caller.clone();
+        let c = caller_under_test.clone();
         let a = args.clone();
         let req_err = hub
             .db()
             .write_async(move |tx| approvals::request_with_options(tx, h.cfg(), &c, TOOL, &a, false))
             .await
             .unwrap_err();
-        assert_eq!(req_err.reason_code(), Some("oauth_grant_context_missing"), "{req_err}");
+        assert_eq!(req_err.reason_code(), Some("oauth_grant_missing"));
 
-        // 3. Registry::call with NO OAuthCallContext scoped fails closed before admission/tool execution.
-        let reg = builtin_registry();
-        let reg_err = reg.call(&hub, &oauth_caller, TOOL, args.clone()).await.unwrap_err();
-        assert_eq!(reg_err.reason_code(), Some("oauth_grant_context_missing"), "{reg_err}");
+        // 3. Registry::call and Registry::approval_request refuse before policy/approval.
+        let reg_err = reg.call(&hub, &caller_under_test, TOOL, args.clone()).await.unwrap_err();
+        assert_eq!(reg_err.reason_code(), Some("oauth_grant_missing"));
+
+        let pre_err = reg.approval_request(&hub, &caller_under_test, TOOL, args.clone()).await.unwrap_err();
+        assert_eq!(pre_err.reason_code(), Some("oauth_grant_missing"));
     }
+
+    // Mismatched digest vs grant_id also fails closed at Registry::call.
+    let mut mismatch_caller = agent_caller(&agent_id);
+    mismatch_caller.oauth = Some(CallerOAuth {
+        grant_id: "fam-real".into(),
+        grant_digest: oauth_grant_digest(DEFAULT_ORG, "fam-other"),
+        client_id: DCR_CLIENT_ID.into(),
+    });
+    let mis_err = reg.call(&hub, &mismatch_caller, TOOL, args.clone()).await.unwrap_err();
+    assert_eq!(mis_err.reason_code(), Some("oauth_grant_missing"));
 
     // Legacy NULL pass remains completely untouched (`approved`).
     assert_eq!(hub.db().read(|c| approvals::get(c, DEFAULT_ORG, legacy_id)).unwrap().status, "approved");

@@ -160,6 +160,7 @@ impl H {
             org_id: org.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         self.ok(&bare, "agent_heartbeat", json!({})).await;
         let org_s = org.to_string();
@@ -191,6 +192,7 @@ impl H {
             org_id: org.into(),
             principal_kind: Some(PrincipalKind::User),
             principal_id: Some(id.into()),
+            oauth: None,
         }
     }
 

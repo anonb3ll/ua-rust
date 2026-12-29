@@ -413,6 +413,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile) -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1528,6 +1529,7 @@ async fn mcp_servers_records_principal_ids_and_enforces_pair_agreement() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user_id_1.clone()),
+        oauth: None,
     };
     let verified_user_2 = Caller {
         label: "ops-user-2".into(),
@@ -1539,6 +1541,7 @@ async fn mcp_servers_records_principal_ids_and_enforces_pair_agreement() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(PrincipalKind::User),
         principal_id: Some(user_id_2.clone()),
+        oauth: None,
     };
     let local_human = Caller {
         label: "human-op".into(),
@@ -1550,6 +1553,7 @@ async fn mcp_servers_records_principal_ids_and_enforces_pair_agreement() {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let approver = Caller { label: "approver".into(), ..local_human.clone() };
 

@@ -441,7 +441,7 @@ fn mark_actor_from(tx: &mut WriteTx<'_>, seq: i64) -> UaResult<()> {
     }
     // The marker is the hub's own fact: never stamped with the caller.
     let actor = tx.actor.take();
-    let oauth = tx.oauth.take();
+    let oauth_ctx = tx.oauth_ctx.take();
     let out = append(
         tx,
         EventInput::new(ua_core::DEFAULT_ORG, ACTOR_MARKER_CHANNEL, serde_json::json!({ "from_seq": seq }))
@@ -449,7 +449,7 @@ fn mark_actor_from(tx: &mut WriteTx<'_>, seq: i64) -> UaResult<()> {
             .dedupe(ACTOR_MARKER_CHANNEL),
     );
     tx.actor = actor;
-    tx.oauth = oauth;
+    tx.oauth_ctx = oauth_ctx;
     out.map(|_| ())
 }
 
@@ -797,7 +797,7 @@ pub fn append(tx: &mut WriteTx<'_>, mut input: EventInput) -> UaResult<Option<Ev
         }
     }
     stamp_actor(tx.actor.as_ref(), &mut input)?;
-    stamp_oauth(tx.oauth.as_ref(), &mut input)?;
+    stamp_oauth(tx.oauth_ctx.as_ref(), &mut input)?;
     let payload_str = serde_json::to_string(&input.payload)?;
     let created_at = ua_core::time::now();
     let ulid = mint_ulid(tx)?;

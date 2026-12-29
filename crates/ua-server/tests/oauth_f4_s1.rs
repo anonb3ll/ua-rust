@@ -530,6 +530,7 @@ async fn two_oauth_grants_on_same_identity_are_isolated_across_sessions_handles_
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // 4a. Stateless `hdl:` session pass: Client A requests & gets approved.

@@ -2682,6 +2682,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let now = "2026-12-27T10:00:00+00:00";
@@ -2830,6 +2831,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let now = "2026-12-27T10:00:00+00:00";
@@ -2932,6 +2934,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
 
         let now = "2026-12-27T10:00:00+00:00";
@@ -3353,6 +3356,7 @@ mod tests {
             org_id: DEFAULT_ORG.into(),
             principal_kind: Some(PrincipalKind::Agent),
             principal_id: Some("ag-target".into()),
+            oauth: None,
         };
 
         let outcome = bridge
