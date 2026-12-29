@@ -139,15 +139,26 @@ for redacted `sdk.*` ledger rows whose channel passes `FieldType::Label`:
   never from the untrusted client payload).
 - `created_at`: the ledger row's timestamp.
 - Zero payload text, zero user-controlled free text.
-- **Default-partition ownership rule (`ORG-EVENT-DEFAULT`):** in an `org`
-  bundle for `default`, a `sdk.*` row in the `default` ledger partition emits a
-  `client_asserted` row only when its server-recorded `originator` is uniquely
-  owned by `default` in the frozen export snapshot (`sdk_originators` —
-  registered in `default` and in no other organization). Because `sdk.*`
-  payloads are client-written and never server-stamped, payload fields
-  (`org_id`, `actor.org_id`, etc.) never decide ownership; foreign, ambiguous,
-  or missing-originator `sdk.*` rows stay bare `unlisted_payload` hash stubs so
-  pre-upgrade non-default `sdk.*` rows never leak into a `default` bundle.
+- **Default-partition ownership rule (`ORG-EVENT-DEFAULT`) and colliding
+  org-local labels:** in an `org` bundle for `default`, a `sdk.*` row in the
+  `default` ledger partition emits a `client_asserted` row only when its
+  server-recorded `originator` is uniquely owned by `default` in the frozen
+  export snapshot (`sdk_originators` — registered in `default` and in no other
+  organization, matched case-insensitively on ASCII across `agents`,
+  `org_memberships`, `agent_tokens`, `agent_sessions`, and `principal_names`).
+  Because `sdk.*` payloads are client-written and never server-stamped, payload
+  fields (`org_id`, `actor.org_id`, etc.) never decide ownership; foreign,
+  ambiguous, or missing-originator `sdk.*` rows stay bare `unlisted_payload`
+  hash stubs so pre-upgrade non-default `sdk.*` rows never leak into a
+  `default` bundle. Under org-local agent labels, if both `default` and a
+  non-default organization hold the same label (or ASCII case variant), any
+  `default`-partition `sdk.*` row from that originator deterministically fails
+  closed in `default`'s `org` bundle (no `client_asserted` row is emitted in
+  `evidence/rows.jsonl`, while the `unlisted_payload` stub in
+  `ledger/events.jsonl` keeps the chain intact). Non-default `org` bundles
+  (whose `sdk.*` rows already live in their own `org_id` ledger partition) and
+  `hub` bundles (which emit every organization's `sdk.*` metadata rows with
+  their distinct `org_id`) are unaffected by label collisions.
 - `verify.rs` cross-checks that every `client_asserted` row in
   `evidence/rows.jsonl` references an existing `redacted: true`,
   `redacted_class: "unlisted_payload"` row in `ledger/events.jsonl` with the
