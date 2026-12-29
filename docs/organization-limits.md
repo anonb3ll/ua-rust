@@ -145,13 +145,29 @@ operational counts, not an exact audit of every attempt. Record
 configuration changes and privileged actions through normal audited
 paths.
 
+## Implementation order
+
+1. Add in-memory request, write and in-flight budgets and the refusal
+   response. Keep them off by default. This needs no schema change.
+2. Add subscriber slots and test stream recovery and revocation. Measure
+   fairness with these first two changes before taking on storage.
+3. Decide separately whether to add stored-byte limits. They require a
+   usage inventory, a new schema part and crash recovery. Their migration
+   can proceed independently of request and stream limits.
+
 ## Demonstrate fairness before rollout
+
+**Merge the WAL fix (#3441) before rerunning the quiet and burst cases.**
+Admission limits alone cannot guarantee the 64 MiB peak while overlapping
+readers prevent a checkpoint from resetting the WAL. Without that fix, a
+WAL failure cannot tell us whether the limits protect other organizations.
 
 First exercise a fake clock, simultaneous last-slot acquisitions, cancelled
 requests, multiple credentials, routed calls, retry storms, stream teardown,
 storage rollback and restart. With every budget exhausted, prove approval
 and revocation still work, and prove rejected writes have zero effects.
-Run the same tests with limits off to check existing self-hosted behavior.
+Run the applicable tests at each step and repeat with limits off
+to check existing self-hosted behavior.
 
 Then repeat the zero-cost [mixed workload](../crates/ua-server/examples/bench_mixed.rs)
 on one pinned release build with fixed seed `0x55414d4958454431`. Run the
@@ -171,13 +187,13 @@ Keep 30-second buckets and scheduled-time latency.
 
 For a first experiment only, try four requests per second (burst eight),
 of which up to three per second may be writes (burst four), four calls in
-flight including two writes, and eight subscribers per organization. Set
-storage above the largest seeded corpus plus the expected run growth.
+flight including two writes, and eight subscribers per organization.
+In step 3, allow for the largest seeded corpus plus expected run growth.
 Test storage exhaustion separately. Record the exact settings before
 measuring. First run with limits off, then repeat all three with
 identical limits on. Require the quiet workload to fit and the busy
 organization to complete writes in every measurement bucket. Never count
-a throttled request as successful or omit its requests from the
+a throttled request as successful or omit it from the
 denominator. Compare against the matching quiet control and publish both
 baselines to prevent a slower control hiding a regression.
 
