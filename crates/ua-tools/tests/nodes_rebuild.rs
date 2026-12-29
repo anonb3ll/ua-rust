@@ -5,9 +5,9 @@
 //! The upgrade keeps every row, rowid and value and every index and trigger it
 //! does not name; an interrupted or refused rebuild changes nothing; and two
 //! organizations can each hold a `node-1` with its own queue item, claim
-//! operation, acceptance, credential and session wake. The tools still refuse
-//! the second one (slice I9), so those rows are written by SQL here. Every
-//! value is fake.
+//! operation, acceptance, credential and session wake. The rows are
+//! written by SQL here; that the tools write them too (slice I9) has its own
+//! test. Every value is fake.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -168,8 +168,7 @@ fn the_upgrade_keeps_every_row_rowid_and_value_under_the_new_keys() {
         assert!(bad.is_empty() || bad == ["ok"], "{check}: {bad:?}");
     }
 
-    // The lookups the old keys served still search an index, the hub-wide ones
-    // slice I9 has yet to scope among them.
+    // The lookups the old keys served still search an index.
     for (sql, index) in [
         ("SELECT * FROM nodes WHERE node = 'node-1'", "idx_nodes_node (node=?)"),
         ("SELECT * FROM nodes WHERE org_id = 'default' AND node = 'node-1'", "org_id=? AND node=?"),
@@ -469,12 +468,12 @@ fn a_stranded_name_blocks_only_its_own_organization() {
     assert!(insert(DEFAULT_ORG).unwrap_err().contains("stranded"));
 }
 
-/// The storage can hold a node name twice; `node_register` still refuses to
-/// put it there (slice I9 lifts that) and leaves the holder's row as it was.
+/// The storage can hold a node name twice, and `node_register` puts it there
+/// (slice I9): two nodes, neither changed by the other's registration.
 /// Inside one organization it updates the row under the stored spelling, and
 /// refuses another letter case rather than updating the row under it.
 #[tokio::test]
-async fn node_register_still_keeps_node_names_hub_wide_and_one_spelling() {
+async fn two_organizations_register_the_same_node_name_and_each_keeps_one_spelling() {
     let h = H::new();
     let reg = builtin_registry();
     let register = async |org: &str, node: &str, os: &str| -> Result<Value, UaError> {
@@ -493,15 +492,16 @@ async fn node_register_still_keeps_node_names_hub_wide_and_one_spelling() {
     };
     register(DEFAULT_ORG, "node-1", "linux").await.unwrap();
     let row = "SELECT org_id || ' ' || node || ' ' || node_id || ' ' || json_extract(facts_json, '$.os')
-               FROM nodes";
+               FROM nodes WHERE org_id = 'default'";
     let first = h.text(row).unwrap();
-    for (org, node, code) in
-        [(ORG_B, "node-1", "node_owned_elsewhere"), (DEFAULT_ORG, "NODE-1", "name_taken")]
-    {
+    // Another letter case is another organization's own business too.
+    register(ORG_B, "NODE-1", "macos").await.unwrap();
+    assert_eq!(h.text(row).unwrap(), first);
+    for (org, node) in [(DEFAULT_ORG, "NODE-1"), (ORG_B, "node-1")] {
         let e = register(org, node, "macos").await.unwrap_err();
-        assert_eq!(e.reason_code(), Some(code), "{org} {node}: {e:?}");
+        assert_eq!(e.reason_code(), Some("name_taken"), "{org} {node}: {e:?}");
         assert_eq!(h.text(row).unwrap(), first);
-        assert_eq!(h.text("SELECT CAST(COUNT(*) AS TEXT) FROM nodes").as_deref(), Some("1"));
+        assert_eq!(h.text("SELECT CAST(COUNT(DISTINCT node_id) AS TEXT) FROM nodes").as_deref(), Some("2"));
     }
     register(DEFAULT_ORG, "node-1", "macos").await.unwrap();
     assert_eq!(h.text(row).unwrap(), first.replace("linux", "macos"), "updated in place, the id kept");

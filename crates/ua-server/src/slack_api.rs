@@ -276,20 +276,7 @@ async fn execute(
     // (`ua_org::people::hub_owner_label`, slice M2b).
     let id = AuthIdentity::in_default(identity.clone(), ActorKind::Human, true);
     let caller = caller_for(&state, &id, None, Transport::Slack);
-    // Refused, like a static token, while a row of another organization
-    // holds the identity's label. Defence in depth: it cannot fire today,
-    // because a Slack identity is a configuration-reserved label
-    // (`agents::Reserved`), always the default organization's. It stays so
-    // a later change to the reservation cannot quietly let one through.
-    let held = crate::auth::held_outside_default(&state, &identity).await;
     let (tool, outcome) = match slack::command_call(&parsed, &d.delivery_id) {
-        _ if held => (
-            None,
-            Err(ua_core::UaError::denied(
-                "agent_label_taken",
-                "this Slack identity's label is held outside the default organization; nothing was run",
-            )),
-        ),
         Ok(Some(call)) => {
             let provenance =
                 ua_core::CallerProvenance::new(ua_core::ProvenanceSource::Slack, "slack", None, None);

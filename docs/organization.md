@@ -187,21 +187,18 @@ hub owner's credential label therefore never names someone else, wherever
 the name is read.
 
 
-**Compatibility, not the contract.** Until `#2790`, agent labels and node names still use hub-wide,
-case-insensitive keys (`#129`), and a
-foreign holder is refused (`agent_label_taken`, or the node equivalent). That
-behavior is kept for existing data and the default organization during the
-migration, and it carries two known costs, both closed by `#2790`:
+**Built by `#2790`** (slices I8a, I8b and I9 of `docs/identity-migration.md`).
+Until then agent labels and node names used hub-wide, case-insensitive keys
+(`#129`), and a foreign holder was refused (`agent_label_taken`, or the node
+equivalent). That had two costs, both closed now:
 
-- **Squatting.** One organization can hold a name another needs, including a
-  name it never uses (`#2790` acceptance input).
-- **Existence.** A refusal reveals that a name exists somewhere in the hub,
+- **Squatting.** One organization could hold a name another needs, including a
+  name it never uses.
+- **Existence.** A refusal revealed that a name exists somewhere in the hub,
   which is a cross-organization probe.
 
-The compatibility scope is bounded twice: it applies only to existing data and
-the default organization, and **no second organization is enrolled under it**
-(`#2800` keeps customer-admin enrolment and token issuance off until the §10
-proofs pass). It is not a promise to a second organization.
+A second organization's enrolment is still off: `#2800` keeps customer-admin
+enrolment and token issuance off until the §10 proofs pass.
 
 ### 4. One verified active organization per request
 
@@ -337,8 +334,9 @@ today (*Bootstrap and single-operator parity*, acceptance 1).
   `users.id` the bootstrap created and `human_identities` names by id (§6, *Hub
   owners*).
   `policy.md`'s "the default organization's lifecycle operators" and acceptance
-  10's "a `'default'` agent or a hub owner" describe today's compatibility set;
-  when `#2790` lands, a `'default'` lifecycle-operator label that is an agent or a
+  10's "a `'default'` agent or a hub owner" describe today's compatibility set.
+  `#2790` made the target an id (slice I9) and left that set as it is; once the
+  authority is narrowed, a `'default'` lifecycle-operator label that is an agent or a
   tenant-created user loses `any_org`, because neither is a hub owner.
 - **Hub operator and organization operator are different authorities.** A hub
   owner may suspend an organization, restore a backup, and perform exactly the two
@@ -418,11 +416,9 @@ The contract prefers a refusal to a guess at every boundary.
   `'default'`.
 - **Foreign and absent are indistinguishable.** Every read by id returns the
   same `not_found` for another organization's row as for a missing id, and a
-  create that would collide with a foreign row answers as if it would not. Once
-  §3 lands no key spans two organizations, so the second half is structural
-  rather than a check. Today the hub-wide label namespace is the one exception —
-  which is exactly why `agent_label_taken` is compatibility (§3), and why
-  `#2790` removes it.
+  create that would collide with a foreign row answers as if it would not. No
+  agent or node key spans two organizations (§3), so for those names the second
+  half is structural rather than a check.
 - **Filesystem and process effects happen after the check.** A family that
   touches the workspace, the skill store, the audit files or a cycle refuses a
   caller outside its organization **before** any filesystem access.
@@ -1658,27 +1654,24 @@ token issuance off until these proofs pass.
   the row's detail) and `other_org_unsent_command_notices`, and a provider
   account's recent runs list only the default organization's and add
   `other_org_runs`.
-  **Hub recovery (compatibility namespace).** Node names are one hub namespace
-  today, so a name another
-  organization registered (by mistake, or to squat it) would otherwise be
-  stuck: its lifecycle operators are not admitted yet, and every operator
-  action is scoped to the caller's organization. A default-organization
+  **Hub recovery.** Every operator action is scoped to the caller's
+  organization. A default-organization
   lifecycle operator (`Authz` over `default`, which no other
-  organization's caller holds) passes `any_org=true` to `node_retire` and
-  `node_forget`: the node of whichever organization holds the name is
-  retired, then forgotten, in that organization, through the ordinary
+  organization's caller holds) passes `any_org=true` with `org_id` and
+  `node_id` to `node_retire` and `node_forget`: that node is
+  retired, then forgotten, in its own organization, through the ordinary
   retire and forget code (open work still refuses it, and a suspended
-  organization's node is refused until it is active again). The ledger
+  organization's node is refused until it is active again). A name is refused
+  as the target (`ambiguous_target`), since two organizations may hold it. The ledger
   entry is that code's `node_queue::emit` in the node's organization, so
   another organization's node gets the `system` originator and only its
-  ids, and the answer carries only `{node, org_id, changed, retired or
-  forgotten, event_ulid, hub_recovery}`, none of the node's agent or
+  ids, and the answer carries only `{node_id, org_id, changed, retired or
+  forgotten, event_ulid, hub_recovery}`, none of the node's name, agent or
   history. `node_unretire` and `node_reassign` take no `any_org`, and
   without it every operator action stays in the caller's organization.
-  `node_reassign` keeps a node in its organization: it refuses a
-  `to_agent` of another one (`agent_org_mismatch`): an agent row there
-  (`agents.org_id`, since the agents family converted), or for a label
-  with no agent row, a node, node work or a dispatch run there.
+  `node_reassign` keeps a node in its organization: `to_agent` is a label
+  there, registered or not, and one hub configuration reserves is refused
+  outside the default organization (`label_reserved`).
   **Parts.** `organization.v1.tools.dispatch` gives `dispatch_runs` and
   `dispatch_receipts` `org_id` and the organization triggers;
   `dispatch.v4.org_scope` adds `idx_dispatch_runs_org_created`,
@@ -1706,10 +1699,9 @@ token issuance off until these proofs pass.
   dropped or rewritten:** every existing row lands in `default`, because no
   caller outside it could be authenticated before (`org_guard`), so no
   dropped-row record or doctor count is needed.
-  **Keys.** Only the launch key needed the organization. `nodes.node` stays
-  one hub namespace, like agent labels (a second organization registering a
-  taken name is refused `node_owned_elsewhere`, which reveals only that the
-  name is taken); `node_claim_ops (node, op_id)` is led by it
+  **Keys.** Only the launch key needed the organization. `nodes.node` stayed
+  one hub namespace then, like agent labels (both are local to one
+  organization since slice I9 of `docs/identity-migration.md`); `node_claim_ops (node, op_id)` is led by it
   (`identity.v2.nodes.rebuild` has since put the organization in front of it,
   and of `node_acceptance (node)`, and keyed `nodes` by its id); item,
   follow-up and run ids are hub-generated, and `node_followups (item_id,
@@ -1879,19 +1871,17 @@ token issuance off until these proofs pass.
   token or grant it authenticates with ("the grant carries the
   organization"); existing agents go to `default`. Its sessions, profile
   bindings, session credentials, handoff notes and wake rows belong to that
-  organization too. **Agent labels stay one hub-wide namespace** (compatibility;
-  the contract is org-local names, §3), as node
-  names do, compared without regard to case: a label is held by the
-  organization of its agent row, else of a lifecycle row for it, else of an
-  active managed token for it, and any other organization registering it
-  (a heartbeat, `session_start`, a profile binding, a token issue) is
-  refused `agent_label_taken`, which reveals only that the label is taken.
+  organization too. **Agent labels are local to one organization** (§3;
+  slice I9 of `docs/identity-migration.md`), as node names are, compared
+  without regard to case: inside an organization a label is held by its agent
+  row, else a lifecycle row for it, else an active managed token for it.
+  Another organization holding the same label is another agent, and no answer
+  says so.
   - **Hub recovery.** A **hub owner** — a bootstrap-created row named by
     `human_identities`, not merely a member of the `'default'`
     `lifecycle_operators` set (§6) — passes
-    `any_org=true` to `agent_retire` and the new `agent_forget`: the agent
-    of whichever organization's **row** holds the label (the rows, not the
-    configuration reservation, so a stale row another organization keeps
+    `any_org=true` with `org_id` and `agent_id` to `agent_retire` and
+    `agent_forget`: that agent (a stale row another organization keeps
     for a reserved label is reachable too) is retired (doing claims
     still refuse it; its managed tokens and session credentials, in its
     organization, are revoked, and so are its OAuth sign-ins when it is
@@ -1902,18 +1892,18 @@ token issuance off until these proofs pass.
     text), then forgotten (its agent row, lifecycle row and profile
     bindings deleted, so the label is free; its sessions, notes and revoked
     tokens stay in its organization as history), in that organization,
-    through the ordinary code. The answer is only `{agent, org_id, changed,
+    through the ordinary code. The answer is only `{agent_id, org_id, changed,
     retired or forgotten, hub_recovery}`, and the ledger entries are that
-    code's redacted events. Without `any_org`, a lifecycle action on a label
-    another organization holds is refused as taken.
+    code's redacted events. A label is refused as the target
+    (`ambiguous_target`), and without `any_org` a lifecycle action reads the
+    caller's organization only.
   - **Forget never revives a credential.** A retired agent's lifecycle row
     is what refuses its static configuration token, which cannot be
     revoked. So in the default organization `agent_forget` is refused
     (`agent_label_configured`) for a label hub configuration names (the
     reserved labels below); the operator removes it from configuration
     first. Another organization's stale row for a reserved label, reached
-    only through hub recovery, is forgotten normally: that is what frees
-    the label for the default credential again. A forget is also refused
+    only through hub recovery, is forgotten normally. A forget is also refused
     while the agent still owns a node in service (`agent_owns_nodes`): a
     node is keyed by its owner's label, so it would pass to whoever
     registers the label next; retire the nodes (`node_retire`) first. Refusing was chosen over a
@@ -1949,11 +1939,10 @@ token issuance off until these proofs pass.
     closed: outside the default organization a label the organization does
     not already hold is refused (`policy_unavailable`) for registration,
     token issue, `session_start` and heartbeat, until the file is fixed;
-    a label it already holds keeps working. The label
-    namespace (`label_org`, `require_label_free`, `held_outside_default`)
-    treats such a label as held by `default`: another organization's
+    a label it already holds keeps working. `agents::Reserved::refuses`
+    is that rule: another organization's
     heartbeat, `session_start`, profile binding and token issue for it are
-    refused as taken; a managed token or session credential of another
+    refused (`label_reserved`); a managed token or session credential of another
     organization for it never authenticates; and the default
     organization's static token, OAuth grant, Control Center session and
     Slack identity for it always authenticate. **Not yet built** from the
@@ -1961,16 +1950,11 @@ token issuance off until these proofs pass.
     label's row (any default writer still may), and the `system_doctor`
     `MISCONFIGURED` report for a label added to configuration while
     another organization already holds a row for it. Such a row (only
-    possible if it predates the reservation) is **not** harmless: its own
-    tokens and credentials are refused and its writers are refused as
-    taken, but a label is held once across the hub, so while it exists the
-    default credential for the label records nothing either
-    (`session_start` is refused `agent_label_blocked` and `agent_heartbeat`
-    answers `recorded: false`). A default-organization lifecycle operator
-    removes it with hub recovery, `agent_retire` then `agent_forget`, both
-    with `any_org=true`, without touching configuration. Between the two
-    the label reads as retired hub-wide (`is_retired` is not organization
-    aware), so the default credential is refused until the forget.
+    possible if it predates the reservation) holds nothing up in the default
+    organization; its own tokens and credentials are refused, and its writers
+    are refused `label_reserved`. A default-organization lifecycle operator
+    removes it with hub recovery, `agent_retire` then `agent_forget` by id, both
+    with `any_org=true`, without touching configuration.
   - **No workspace outside the default organization yet.** The hub's
     workspace root and read roots are the default organization's. Every
     workspace tool resolves its sandbox through `workspace::sandbox`
@@ -2851,17 +2835,17 @@ global key in the tree is classified:
 
 | Table and key | Class | Reason / action |
 |---|---|---|
-| `agents.label` | Compatibility namespace | One case-insensitive label namespace with users today, kept for existing data (§3). The contract replaces it with org-local agent names and immutable ids (§2–§3, `#2790`). An agent belongs to one organization (`organization.v1.tools.agents`); a label another organization holds is refused `agent_label_taken`, and hub recovery frees one (`agent_retire`, `agent_forget` with `any_org`, by id after `#2790`). `agents` is keyed by `agent_id`, and `agent_lifecycle (org_id, agent)` and `session_profiles (org_id, identity, session_key)` by the name inside its organization (`identity.v2.agents.rebuild`); the writers keep the label hub-wide until slice I9 of `docs/identity-migration.md`. |
+| `agents.label` | Local name | A name local to its organization, compared without regard to case, behind an immutable `agent_id` (§2–§3, `#2790`). An agent belongs to one organization (`organization.v1.tools.agents`); another organization may hold the same label, for another agent, and hub recovery reaches an agent by `(org_id, agent_id)` (`agent_retire`, `agent_forget` with `any_org`). `agents` is keyed by `agent_id`, and `agent_lifecycle (org_id, agent)` and `session_profiles (org_id, identity, session_key)` by the name inside its organization (`identity.v2.agents.rebuild`). |
 | `users.label` | Compatibility key | The person's *name* is org-local: unique per `(org_id, name)` on the membership, with `users.id` as the hub-level identity (§3, *People*). A person name never collides with an agent label because the resource type differs. The membership name lives on `org_memberships`; the legacy `users.label` is no longer a name key. |
 | `agent_sessions.id`, `agent_tokens.token_hash`, `session_credentials.credential_id` and `.token_sha256`, `session_handoff_notes.id`, `session_wake.session_id`, `session_wake_offers.offer_id` | Global, safe | Hub-generated ULIDs, digests of random secrets, random ids, AUTOINCREMENT ids or a session id; no rebuild (`organization.v1.tools.agents`, `agents.v2.org_scope`). The `*_org_parent` triggers keep every reference in one organization. |
-| `nodes.node` | Compatibility namespace | Node names are registered hub-wide today; the contract is a name local to `(org_id)`, with an immutable `node_id` (§2–§3, #2790). A node belongs to the one organization that registered it (`organization.v1.tools.nodes`). `nodes` is keyed by `node_id`, and `node_claim_ops (org_id, node, op_id)` and `node_acceptance (org_id, node)` by the name inside its organization (`identity.v2.nodes.rebuild`); `node_register` keeps the name hub-wide until slice I9 of `docs/identity-migration.md`. |
+| `nodes.node` | Local name | A name local to `(org_id)`, compared without regard to case, with an immutable `node_id` (§2–§3, #2790). A node belongs to the one organization that registered it (`organization.v1.tools.nodes`); another organization may hold the same name, for another node. `nodes` is keyed by `node_id`, and `node_claim_ops (org_id, node, op_id)` and `node_acceptance (org_id, node)` by the name inside its organization (`identity.v2.nodes.rebuild`). |
 | `provider_accounts.label`, `mcp_servers.name`, `dispatch_meta.key` | Hub table | Hub-scoped configuration and hub salts, managed by hub owners. |
 | `managed_secrets.name` | **Rebuild** | Key becomes `(org_id, name)`, rebuilt in the standalone procedure `managed_secrets.v2.tenant_keys`, which also adds `aad_v` so new rows bind the organization into their associated data. |
 | `skill_versions UNIQUE(name, version)` | **Rebuild** | Becomes `UNIQUE(org_id, name, version)`, rebuilt in the standalone procedure `skill_registry.v2.tenant_keys`. |
 | `skill_assignments UNIQUE(skill_name, target_type, target)` | **Rebuild** | Becomes `UNIQUE(org_id, skill_name, target_type, target)`, rebuilt in `skill_registry.v2.tenant_keys` together with `skill_versions`. |
 | `harness_config_bundles.version UNIQUE`, nullable `org_id` | **Rebuild** | `org_id NOT NULL`, `UNIQUE(org_id, version)`, rebuilt in the standalone procedure `harness_config.v3.tenant_keys`. |
 | `harness_config_proposals` nullable `org_id` | **Rebuild** | `org_id NOT NULL`, rebuilt in `harness_config.v3.tenant_keys`; the key stays a hub-global random id. |
-| `harness_config_report_window.node` | **Rebuild** | Key becomes `(org_id, node)`, rebuilt in `harness_config.v3.tenant_keys`, so the rate-limit upsert never updates another organization's window (node names are hub-wide: a name one organization forgets, including by hub recovery, can be registered again by another, which must not inherit the old window; `node_reassign` keeps a node in its organization). |
+| `harness_config_report_window.node` | **Rebuild** | Key becomes `(org_id, node)`, rebuilt in `harness_config.v3.tenant_keys`, so the rate-limit upsert never updates another organization's window (a node name is local to its organization, so two may hold one; `node_reassign` keeps a node in its organization). |
 | `idempotency_keys.key` | **Rebuild** | Key becomes `(org_id, key)`, rebuilt in the standalone procedure `idempotency.v2.tenant_keys`; every reader filters `org_id`, so a replay never returns another organization's stored result. Each pre-rebuild row is placed by its interim `org:<org>/…` prefix (else `default`) with its key text unchanged, and the writers keep the prefix, so a retry in flight across the upgrade still replays. The principal stays in the key text of every per-caller writer instead of a `principal` column (`task_add` keys stay organization-wide); see the idempotency keys family above. |
 | `node_dispatch` unique index on `launch_key` | **Rebuild** | Becomes `UNIQUE (org_id, launch_key)`, in the standalone procedure `node_queue.v2.tenant_keys`, which also makes `node_dispatch.org_id` `NOT NULL` and keeps ids and rowids. |
 | `node_dispatch.id`, `node_command.item_id`, `node_command_notice (item_id, attempt, terminal)`, `node_followups.id`, `node_followups (item_id, idempotency_key)`, `(item_id, seq)` | Global, safe | Item and follow-up ids are hub-generated, the other keys are led by one; no rebuild. The `*_org_parent` triggers keep every reference in one organization. |

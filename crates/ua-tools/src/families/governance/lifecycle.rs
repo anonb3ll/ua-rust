@@ -78,28 +78,29 @@
 //! Organizations: a lifecycle row is in its agent's organization, and every
 //! action works in the caller's organization. The stops an action requests
 //! (doing claims, node items, dispatch runs) and the doing-claim refusal of
-//! a retire read that organization only. A label another organization's
-//! agent holds reads as an agent with no lifecycle record (`agent_state`),
-//! and a change to it is refused as a taken label. Agent labels are one hub
-//! namespace, so a default-organization lifecycle operator can recover a
-//! label any organization holds: `agent_retire` and `agent_forget` with
-//! `any_org=true` act in the agent's own organization through the same code,
-//! and another organization's agent answers only
-//! `{agent, org_id, changed, retired or forgotten, hub_recovery}`. Hub
-//! recovery finds the organization from the rows, not the configuration
-//! reservation, so it also reaches another organization's stale row for a
-//! reserved label (one made before the reservation) and may retire and
-//! forget it; until it does, that row keeps the default credential for the
-//! label from recording anything (`agent_label_blocked`). Between that
-//! retire and the forget the label reads as retired hub-wide, so the
-//! default credential is refused until the forget. Events about another
-//! organization's agent carry no label, reason or actor (`ORG-EVENT-DEFAULT`,
-//! through `agents::emit`), cross-org hub recovery records `"system"` in the
+//! a retire read that organization only. A label is a name local to its
+//! organization (slice I9 of `docs/identity-migration.md`): a stop, a retire
+//! or a forget of `agent-1` in one never touches, and never reads, the
+//! `agent-1` of another, and a change to a label only another organization
+//! holds is a change to a label nobody here holds.
+//!
+//! Hub recovery: a default-organization lifecycle operator can retire and
+//! forget another organization's agent with `any_org=true`, naming it by
+//! `(org_id, agent_id)`. A label is refused as the target
+//! (`ambiguous_target`): once names are local, "which organization's
+//! `agent-1`" has no answer. The action runs in the agent's own organization
+//! through the same code, and the answer for another organization's agent is
+//! only `{agent_id, org_id, changed, retired or forgotten, hub_recovery}`. It
+//! also reaches a row another organization keeps for a label hub
+//! configuration has since reserved; that row's own credentials are refused
+//! meanwhile, and it holds nothing up in the default organization. Events
+//! about another organization's agent carry no label, reason or actor
+//! (`ORG-EVENT-DEFAULT`, through `agents::emit`), cross-org hub recovery records `"system"` in the
 //! target organization's `agent_lifecycle.actor` and `imposed_by` (and on
 //! side-effect cancellations/revocations), and emits a matching
 //! `agent.governance.hub_recovery` audit event in the default organization
-//! carrying the actor, target `org_id`, verb, and target `event_ulid` with no
-//! target-organization content.
+//! carrying the actor, target `org_id` and `agent_id`, verb, and target
+//! `event_ulid` with no target-organization content.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
@@ -197,15 +198,15 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// The lifecycle row of the agent `agent` names, in any organization. An
-/// agent label is one hub-wide namespace and an agent belongs to one
-/// organization, so the claim gate and the HTTP adapter read a label's state
-/// wherever it is (slice I7c):
+/// The lifecycle row of the agent `agent` names in organization `org`, for
+/// the claim gate and the HTTP adapter (slice I7c). Every read is `org`'s own
+/// (slice I9): another organization's stop of the same label is another
+/// agent's.
 ///
 /// - The agent's id is `id` when the caller read it from the row that names
 ///   the agent (a claim's `claimed_by_id`, a node's `agent_id`), else the id
-///   of the agent row holding the label (`agents::label_holder`, matched
-///   without regard to case): the label is the lookup key, resolved once.
+///   of the agent row of `org` holding the label (`agents::holder_id`,
+///   matched without regard to case): the label is the lookup key, resolved once.
 /// - With an id, the row read is the one bound to it, whatever label it was
 ///   written under, else a row of the label whose id is `NULL`
 ///   (`agent_id = ?2 OR (agent_id IS NULL AND agent = ?1)`): a stop written
@@ -222,22 +223,20 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 ///   lookup does: `agent_lifecycle.agent` is declared `COLLATE NOCASE` (its
 ///   key), and SQLite compares `agent = ?1` under the column's collation, so
 ///   a case variant of a stopped label is never read as `active`. One
-///   row holds a label whatever its case, so there is no exact match to put
-///   first: the key says so inside an organization, and [`change`] across
-///   them (until slice I9 of `docs/identity-migration.md`, which must scope
-///   this read).
-fn load(c: &Connection, agent: &str, id: Option<&str>) -> UaResult<Option<Row>> {
+///   row of an organization holds a label whatever its case (the key), so
+///   there is no exact match to put first.
+fn load(c: &Connection, org: &str, agent: &str, id: Option<&str>) -> UaResult<Option<Row>> {
     let id = match id {
         Some(id) => Some(id.to_string()),
-        None => agents::label_holder(c, agent)?.and_then(|(_, id)| id),
+        None => target_id(c, org, agent)?,
     };
     Ok(c.query_row(
         &format!(
             "SELECT {COLUMNS} FROM agent_lifecycle \
-             WHERE agent_id = ?2 OR (agent = ?1 AND (agent_id IS NULL OR ?2 IS NULL)) \
+             WHERE org_id = ?3 AND (agent_id = ?2 OR (agent = ?1 AND (agent_id IS NULL OR ?2 IS NULL))) \
              ORDER BY agent_id IS NOT ?2, agent_id IS NULL LIMIT 1"
         ),
-        params![agent, id],
+        params![agent, id, org],
         row_from,
     )
     .optional()?)
@@ -333,23 +332,23 @@ pub(crate) fn state_in(c: &Connection, org: &str, agent: &str) -> UaResult<Optio
     Ok(load_in(c, org, agent, id.as_deref())?.map(|r| r.state))
 }
 
-/// `agent`'s state when it is paused, terminated or retired, else `None`:
-/// read by `id` when the caller has the agent's id from the row naming it,
-/// else by the id of the label's holder (matched without regard to case),
-/// [`load`].
-pub(crate) fn stopped(c: &Connection, agent: &str, id: Option<&str>) -> UaResult<Option<Stopped>> {
-    Ok(load(c, agent.trim(), id)?.filter(|r| r.state != "active").map(|r| Stopped {
+/// The state of `agent`, an agent of organization `org`, when it is paused,
+/// terminated or retired, else `None`: read by `id` when the caller has the
+/// agent's id from the row naming it, else by the id of the label's holder
+/// (matched without regard to case), [`load`].
+pub(crate) fn stopped(c: &Connection, org: &str, agent: &str, id: Option<&str>) -> UaResult<Option<Stopped>> {
+    Ok(load(c, org, agent.trim(), id)?.filter(|r| r.state != "active").map(|r| Stopped {
         state: r.state,
         reason: r.reason,
         actor: r.imposed_by.unwrap_or(r.actor),
     }))
 }
 
-/// Whether `label` is a retired identity, read by its holder's id as
-/// [`stopped`] is. The HTTP adapter refuses such a bearer whatever credential
-/// it presents.
-pub fn is_retired(c: &Connection, label: &str) -> UaResult<bool> {
-    Ok(load(c, label.trim(), None)?.is_some_and(|r| r.state == "retired"))
+/// Whether `label` is a retired identity of organization `org`, read by its
+/// holder's id as [`stopped`] is. The HTTP adapter refuses such a bearer
+/// whatever credential it presents.
+pub fn is_retired(c: &Connection, org: &str, label: &str) -> UaResult<bool> {
+    Ok(load(c, org, label.trim(), None)?.is_some_and(|r| r.state == "retired"))
 }
 
 // --- arguments ------------------------------------------------------------------
@@ -377,29 +376,40 @@ pub struct ChangeArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RetireArgs {
-    /// Agent label.
-    pub agent: String,
+    /// Agent label, in the caller's organization. Required, except under hub
+    /// recovery, which names no label.
+    pub agent: Option<String>,
     /// Why (required), at most 500 characters.
     pub reason: Option<String>,
     /// Owner of record: an identity label, at most 120 characters.
     pub owner: Option<String>,
-    /// Hub recovery: retire the agent of whichever organization holds the
-    /// label, in that organization. The default organization's lifecycle
-    /// operators only.
+    /// Hub recovery: retire the agent `agent_id` of organization `org_id`,
+    /// there. Both are required; a label is refused (`ambiguous_target`). The
+    /// default organization's lifecycle operators only.
     pub any_org: Option<bool>,
+    /// Hub recovery only: the agent's organization.
+    pub org_id: Option<String>,
+    /// Hub recovery only: the agent's id.
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ForgetArgs {
-    /// Agent label of a retired agent.
-    pub agent: String,
+    /// Agent label of a retired agent, in the caller's organization.
+    /// Required, except under hub recovery, which names no label.
+    pub agent: Option<String>,
     /// Why (required), at most 500 characters.
     pub reason: Option<String>,
-    /// Hub recovery: forget the agent of whichever organization holds the
-    /// label, in that organization. The default organization's lifecycle
-    /// operators only.
+    /// Hub recovery: forget the retired agent `agent_id` of organization
+    /// `org_id`, there. Both are required; a label is refused
+    /// (`ambiguous_target`). The default organization's lifecycle operators
+    /// only.
     pub any_org: Option<bool>,
+    /// Hub recovery only: the agent's organization.
+    pub org_id: Option<String>,
+    /// Hub recovery only: the agent's id.
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -614,9 +624,9 @@ fn revoke_context_handles(tx: &mut WriteTx<'_>, org: &str, id: Option<&str>, at:
 /// A credential bound to another agent's id is never revoked here, even when
 /// it recorded this agent's label (a renamed agent's token keeps the label it
 /// was issued for). OAuth grants are selected in `org` by
-/// `oauth_grants.org_id` (slice I5a gave grants an organization): hub
-/// recovery (`any_org`) of another organization's row with the same label
-/// text never reaches the default organization's sign-ins.
+/// `oauth_grants.org_id` (slice I5a gave grants an organization): a retire
+/// in another organization, hub recovery's included, never reaches the
+/// default organization's sign-ins for the same label text.
 fn revoke_credentials(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -832,6 +842,17 @@ struct Changed {
     revoked: Option<Value>,
     /// The organization the change was made in (the agent's).
     org: String,
+    /// The label the agent holds there.
+    label: String,
+}
+
+/// The agent a lifecycle action names.
+#[derive(Debug, Clone)]
+enum Target {
+    /// A label of the caller's own organization.
+    Label(String),
+    /// Hub recovery: an agent id of a named organization.
+    Id { org: String, agent_id: String },
 }
 
 /// Whether an action asked for hub recovery (`any_org`): the caller must be a
@@ -854,29 +875,98 @@ fn hub_recovery(ctx: &ToolCtx, any_org: Option<bool>, verb: Verb) -> UaResult<bo
     Ok(true)
 }
 
-/// The organization a change works in: the caller's own, or under hub
-/// recovery the one whose **row** holds `label` (the caller's own when none
-/// does, so an unknown label answers as it always has). Hub recovery reads
-/// the rows, not the configuration reservation, so it reaches a stale row
-/// another organization keeps for a configuration-reserved label (one made
-/// before the reservation), which would otherwise lock the default
-/// credential for that label out of every write. Outside hub recovery a
-/// label another organization holds is refused as taken: its agent is not
-/// the caller's to change, and the label namespace already shows that it is
-/// held.
-fn action_org(
+/// The target of a retire or a forget. Hub recovery takes `(org_id, id)` and
+/// refuses a label; any other action takes a label of the caller's own
+/// organization and refuses the ids, so an id is never silently ignored.
+/// Shared with the node actions, `what` being `agent` or `node`.
+pub(crate) fn recovery_target(
+    what: &str,
+    hub: bool,
+    name: Option<&str>,
+    org_id: Option<&str>,
+    id: Option<&str>,
+) -> UaResult<Option<(String, String)>> {
+    let given = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let (name, org_id, id) = (given(name), given(org_id), given(id));
+    if !hub {
+        if org_id.is_some() || id.is_some() {
+            return Err(UaError::invalid(format!(
+                "org_id and {what}_id are for hub recovery (any_org=true); name the {what} of your own \
+                 organization with {what}"
+            )));
+        }
+        return Ok(None);
+    }
+    if name.is_some() {
+        return Err(UaError::conflict_code(
+            "ambiguous_target",
+            format!(
+                "hub recovery names its target by org_id and {what}_id: a {what} name is local to one \
+                 organization, so it does not say which {what} is meant. Nothing was changed"
+            ),
+        ));
+    }
+    match (org_id, id) {
+        (Some(org), Some(id)) => Ok(Some((org, id))),
+        _ => Err(UaError::invalid(format!("hub recovery (any_org=true) needs org_id and {what}_id"))),
+    }
+}
+
+/// A hub-recovery refusal about another organization's agent or node, in
+/// place of the action's own `e`: that one is written for the organization's
+/// own operators and names the target, its claims or its nodes, which the hub
+/// operator, who gave only `(org_id, id)`, is not shown. The code and reason
+/// code stay. The text is fixed here, so a refusal added to an action later
+/// carries nothing across either. A denial is the organization's own state
+/// (suspended, unknown) and names only the id the operator gave.
+pub(crate) fn recovery_refusal(what: &str, org: &str, id: &str, verb: &str, e: UaError) -> UaError {
+    let text = |code: Option<&str>| {
+        let why = match (code, what, verb) {
+            (Some("agent_has_doing_claims"), ..) => {
+                "it holds doing claims; they are released or cancelled first"
+            }
+            (Some("agent_not_retired"), ..) => "it is not retired; retire it first",
+            (Some("agent_owns_nodes"), ..) => "it still owns nodes in service; retire them first",
+            (None, "node", "retire") => "it has queued or claimed work; that is cancelled first",
+            (None, "node", "forget") => "it is retired first, with no queued or claimed work left",
+            _ => "its state there does not allow it",
+        };
+        format!("cannot {verb} {what} {id:?} of organization {org:?}: {why}. Nothing was changed")
+    };
+    match e {
+        UaError::ConflictCode { reason_code, .. } => {
+            let text = text(Some(&reason_code));
+            UaError::conflict_code(reason_code, text)
+        }
+        UaError::Conflict(_) => UaError::conflict(text(None)),
+        UaError::InvalidArgumentCode { reason_code, .. } => {
+            let text = text(Some(&reason_code));
+            UaError::invalid_code(reason_code, text)
+        }
+        UaError::InvalidArgument(_) => UaError::invalid(text(None)),
+        UaError::NotFound(_) => {
+            UaError::not_found(format!("no {what} with id {id:?} in organization {org:?}"))
+        }
+        other => other,
+    }
+}
+
+/// The organization and label a change works on: the caller's own and the
+/// label it named, or under hub recovery the agent the id names. An id that
+/// is not an agent of the named organization answers as a missing one.
+fn resolve(
     c: &Connection,
     reserved: &agents::Reserved,
     caller_org: &str,
-    label: &str,
-    hub: bool,
-) -> UaResult<String> {
-    if hub {
-        return Ok(agents::row_label_org(c, label)?.unwrap_or_else(|| caller_org.to_string()));
-    }
-    match agents::label_org(c, reserved, label)? {
-        Some(held) if held != caller_org => Err(agents::label_taken(label)),
-        _ => Ok(caller_org.to_string()),
+    target: Target,
+) -> UaResult<(String, String)> {
+    match target {
+        Target::Label(label) if reserved.refuses(caller_org, &label) => Err(agents::label_reserved(&label)),
+        Target::Label(label) => Ok((caller_org.to_string(), label)),
+        Target::Id { org, agent_id } => match ua_store::principal_ids::agent_by_id(c, &agent_id)? {
+            Some(agent) if agent.org_id == org => Ok((org, agent.label)),
+            _ => Err(UaError::not_found(format!("no agent with id {agent_id:?} in organization {org:?}"))),
+        },
     }
 }
 
@@ -894,13 +984,12 @@ fn redact_stops(org: &str, stops: &[Value]) -> Value {
 
 async fn change(
     ctx: ToolCtx,
-    agent: &str,
+    target: Target,
     verb: Verb,
     reason: Option<&str>,
     owner: Option<&str>,
-    any_org: Option<bool>,
 ) -> UaResult<Value> {
-    let label = names::legacy_name_ok(NameKind::Agent, "agent", agent)?;
+    let hub = matches!(target, Target::Id { .. });
     let reason = clean_reason(
         reason,
         verb.reason_required().then_some(match verb {
@@ -919,7 +1008,6 @@ async fn change(
         Some(o) => Some(names::legacy_name_ok(NameKind::Agent, "owner", o)?),
     };
     let who = verified_actor(&ctx.caller, "changing an agent's lifecycle")?;
-    let hub = hub_recovery(&ctx, any_org, verb)?;
     let caller_org = ctx.caller.org_id.clone();
     let maintainer = Authz::new(ctx.hub.cfg()).holds(
         &ctx.caller,
@@ -933,7 +1021,11 @@ async fn change(
             "changing an agent's lifecycle requires its agent identity or a lifecycle operator",
         ));
     }
-    let (l2, w2, r2, co) = (label.clone(), who.clone(), reason.clone(), caller_org.clone());
+    let (w2, r2, co) = (who.clone(), reason.clone(), caller_org.clone());
+    let recovered = match &target {
+        Target::Id { org, agent_id } if *org != caller_org => Some((org.clone(), agent_id.clone())),
+        _ => None,
+    };
     let cfg = ctx.hub.cfg().clone();
     let caller = ctx.caller.clone();
     let reserved = agents::Reserved::of(ctx.hub.cfg());
@@ -941,7 +1033,7 @@ async fn change(
         .hub
         .db()
         .write_async(move |tx| {
-            let (label, who, reason) = (l2, w2, r2);
+            let (who, reason) = (w2, r2);
             let org_owner = ua_org::authz::holds_org_operator(tx, &cfg, &caller, &co)?;
             if !maintainer && !org_owner && !ua_org::authz::agent(&caller) {
                 return Err(UaError::denied(
@@ -949,7 +1041,7 @@ async fn change(
                     "changing an agent's lifecycle requires its agent identity or a lifecycle operator",
                 ));
             }
-            let org = action_org(tx, &reserved, &co, &label, hub)?;
+            let (org, label) = resolve(tx, &reserved, &co, target)?;
             let cross_org = org != co;
             let target_actor = if cross_org { "system" } else { who.as_str() };
             agents::require_org(tx, &org)?;
@@ -980,6 +1072,7 @@ async fn change(
                             "verb": verb.as_str(),
                             "actor_label": who,
                             "target_org_id": org,
+                            "target_id": id,
                             "target_event_ulid": target_event_ulid,
                         }),
                         &who,
@@ -990,7 +1083,7 @@ async fn change(
             }
             // A lifecycle row for a label held nowhere (a pause or retire
             // before it ever registered) holds a new name.
-            agents::require_new_label_clean(tx, &reserved, &label)?;
+            agents::require_new_label_clean(tx, &reserved, &org, &label)?;
             check_transition(&label, verb, &state)?;
             let target = verb.target();
             if state == target {
@@ -1001,6 +1094,7 @@ async fn change(
                     runs: Vec::new(),
                     revoked: None,
                     org,
+                    label,
                 });
             }
             let at = now();
@@ -1043,13 +1137,12 @@ async fn change(
             } else {
                 current.as_ref().and_then(|r| r.imposed_by.clone())
             };
-            // A lifecycle row another organization holds for this label is never
-            // changed, and never joined by a second one while agent labels are
-            // one hub-wide namespace (until slice I9; [`load`] reads a stop by
-            // label alone): the statement's own `NOT EXISTS` writes nothing
-            // then (`n == 0` below). Nor is a row bound to another agent's
-            // id (a renamed agent's, still under this label): only this
-            // agent's row, or a row of the label with no id, is updated. A new
+            // The key is `(org_id, agent)`: another organization's row for the
+            // same label is another agent's, never read or changed here. A
+            // row of this organization bound to another agent's
+            // id (a renamed agent's, still under this label) is not changed
+            // either: only this agent's row, or a row of the label with no
+            // id, is updated. A new
             // row gets its id from the label in the insert (the dual-write).
             // A row of the label with no id is bound to this agent's id on
             // the update. I6's birth propagation leaves such a row unbound
@@ -1059,13 +1152,9 @@ async fn change(
             // would not follow a later rename. The id is the writer-passed one
             // the insert would carry, never read from the stored row's label
             // (open question 15).
-            agents::require_unblocked(tx, &org, &stored)?;
             let n = tx.execute(
                 "INSERT INTO agent_lifecycle (org_id, agent, state, previous, action, reason, actor, imposed_by, \
-                 owner, since) SELECT v.org_id, v.agent, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
-                 FROM (SELECT ?10 AS org_id, ?1 AS agent) v \
-                 WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle o WHERE o.agent = v.agent \
-                     AND o.org_id IS NOT v.org_id) \
+                 owner, since) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                  ON CONFLICT(org_id, agent) DO UPDATE SET state = excluded.state, previous = excluded.previous, \
                  action = excluded.action, reason = excluded.reason, actor = excluded.actor, \
                  imposed_by = excluded.imposed_by, \
@@ -1086,8 +1175,7 @@ async fn change(
                     id
                 ],
             )?;
-            // Another organization's lifecycle row for this label (one made
-            // before the label was registered there) is never changed.
+            // The label's row here is a renamed agent's.
             if n == 0 {
                 return Err(agents::label_taken(&label));
             }
@@ -1118,6 +1206,7 @@ async fn change(
                         "verb": verb.as_str(),
                         "actor_label": who,
                         "target_org_id": org,
+                        "target_id": id,
                         "target_event_ulid": target_event_ulid,
                     }),
                     &who,
@@ -1159,9 +1248,14 @@ async fn change(
                 }
             }
             let row = load_in(tx, &org, &stored, id.as_deref())?;
-            Ok(Changed { state: state_json(&stored, row.as_ref()), changed: true, stops, runs, revoked, org })
+            let state = state_json(&stored, row.as_ref());
+            Ok(Changed { state, changed: true, stops, runs, revoked, org, label })
         })
-        .await?;
+        .await
+        .map_err(|e| match &recovered {
+            Some((org, id)) => recovery_refusal("agent", org, id, verb.as_str(), e),
+            None => e,
+        })?;
 
     let stop_actor = if out.org == caller_org { who.as_str() } else { "system" };
     let mut stops = out.stops;
@@ -1175,7 +1269,7 @@ async fn change(
             stop_actor.to_string(),
             json!({
                 "kind": "lifecycle.stops_requested",
-                "agent": ledger_text(&org, &label),
+                "agent": ledger_text(&org, &out.label),
                 "stops": redact_stops(&org, &stops),
             }),
         );
@@ -1185,7 +1279,7 @@ async fn change(
     // agent's own fields (its reasons, actors, owner, stops, credentials).
     if out.org != caller_org {
         let mut answer = json!({
-            "agent": label,
+            "agent_id": recovered.map(|(_, id)| id),
             "org_id": out.org,
             "changed": out.changed,
             "hub_recovery": true,
@@ -1359,39 +1453,65 @@ fn forget(
             runs: Vec::new(),
             revoked: Some(revoked),
             org: org.to_string(),
+            label: label.to_string(),
         },
         event_ulid,
     ))
 }
 
+/// The agent of the caller's own organization `agent` names.
+fn own_target(agent: &str) -> UaResult<Target> {
+    Ok(Target::Label(names::legacy_name_ok(NameKind::Agent, "agent", agent)?))
+}
+
+/// The agent a retire or a forget names: a label of the caller's own
+/// organization, or under hub recovery (whose authority is checked first) an
+/// id ([`recovery_target`]).
+fn operator_target(
+    ctx: &ToolCtx,
+    agent: Option<&str>,
+    any_org: Option<bool>,
+    org_id: Option<String>,
+    agent_id: Option<String>,
+    verb: Verb,
+) -> UaResult<Target> {
+    let hub = hub_recovery(ctx, any_org, verb)?;
+    Ok(match recovery_target("agent", hub, agent, org_id.as_deref(), agent_id.as_deref())? {
+        Some((org, agent_id)) => Target::Id { org, agent_id },
+        None => own_target(agent.unwrap_or_default())?,
+    })
+}
+
 /// `coordination_manage(action="agent_pause")`.
 pub(crate) async fn agent_pause(ctx: ToolCtx, a: ChangeArgs) -> UaResult<Value> {
-    change(ctx, &a.agent, Verb::Pause, a.reason.as_deref(), None, None).await
+    change(ctx, own_target(&a.agent)?, Verb::Pause, a.reason.as_deref(), None).await
 }
 
 /// `coordination_manage(action="agent_resume")`.
 pub(crate) async fn agent_resume(ctx: ToolCtx, a: ChangeArgs) -> UaResult<Value> {
-    change(ctx, &a.agent, Verb::Resume, a.reason.as_deref(), None, None).await
+    change(ctx, own_target(&a.agent)?, Verb::Resume, a.reason.as_deref(), None).await
 }
 
 /// `coordination_manage(action="agent_terminate")`.
 pub(crate) async fn agent_terminate(ctx: ToolCtx, a: ChangeArgs) -> UaResult<Value> {
-    change(ctx, &a.agent, Verb::Terminate, a.reason.as_deref(), None, None).await
+    change(ctx, own_target(&a.agent)?, Verb::Terminate, a.reason.as_deref(), None).await
 }
 
 /// `coordination_manage(action="agent_retire")`.
 pub(crate) async fn agent_retire(ctx: ToolCtx, a: RetireArgs) -> UaResult<Value> {
-    change(ctx, &a.agent, Verb::Retire, a.reason.as_deref(), a.owner.as_deref(), a.any_org).await
+    let target = operator_target(&ctx, a.agent.as_deref(), a.any_org, a.org_id, a.agent_id, Verb::Retire)?;
+    change(ctx, target, Verb::Retire, a.reason.as_deref(), a.owner.as_deref()).await
 }
 
 /// `coordination_manage(action="agent_unretire")`.
 pub(crate) async fn agent_unretire(ctx: ToolCtx, a: ChangeArgs) -> UaResult<Value> {
-    change(ctx, &a.agent, Verb::Unretire, a.reason.as_deref(), None, None).await
+    change(ctx, own_target(&a.agent)?, Verb::Unretire, a.reason.as_deref(), None).await
 }
 
 /// `coordination_manage(action="agent_forget")`.
 pub(crate) async fn agent_forget(ctx: ToolCtx, a: ForgetArgs) -> UaResult<Value> {
-    change(ctx, &a.agent, Verb::Forget, a.reason.as_deref(), None, a.any_org).await
+    let target = operator_target(&ctx, a.agent.as_deref(), a.any_org, a.org_id, a.agent_id, Verb::Forget)?;
+    change(ctx, target, Verb::Forget, a.reason.as_deref(), None).await
 }
 
 /// `coordination_manage(action="agent_rename")` (slice I10 of
@@ -1464,11 +1584,6 @@ pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value>
                 }
             }
 
-            // Reached with the label held elsewhere only by a case-only change
-            // that lands on another organization's exact spelling.
-            if ua_store::principal_ids::agent_label_held_elsewhere(tx, &org, &new_label)? {
-                return Err(agents::label_taken(&new_label));
-            }
             let updated = ua_store::principal_ids::rename_agent(tx, &org, &agent_id, &new_label)
                 .map_err(|e| agents::case_variant(e, "agent label", &new_label))?;
             if updated == 0 {

@@ -1073,13 +1073,10 @@ async fn registering_a_label_elsewhere_never_stops_or_changes_an_organizations_m
         "the reply is the same once the label has a session"
     );
 
-    // Organization B's own `bob-b` cannot register the label organization C
-    // holds (the refusal says only that it is taken), but its peers' mail
-    // still reaches it, and it reads it as its label.
+    // Organization B's own `bob-b` registers the label organization C holds
+    // too, and its peers' mail reaches it.
     let bob = agent(BOB_B, ORG_B);
-    let e = h.call(&bob, "session_start", json!({ "kind": "interactive" })).await.unwrap_err();
-    assert_eq!(reason(&e), "agent_label_taken", "{e:?}");
-    assert!(!e.to_string().contains(ORG_C), "{e:?}");
+    h.ok(&bob, "session_start", json!({ "kind": "interactive" })).await;
     send(BOB_B).await;
     let inbox = h.coord(&bob, "message_inbox", json!({})).await.unwrap();
     assert_eq!(bodies(&inbox), [B_BODY, B_BODY, B_BODY], "{inbox}");

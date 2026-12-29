@@ -1,16 +1,14 @@
 //! The HTTP resolver binds a caller to its credential's organization
 //! (`docs/organization.md`, Resolution and the agents and sessions family):
-//! a managed token resolves to its own organization, which must be its
-//! agent's, and a static token, which is hub configuration, resolves to the
-//! default organization. A static token's label is reserved for the default
-//! organization, so the static token always authenticates and a managed
-//! token of another organization for it never does. A stale row of another
-//! organization for the label (only SQL can make one) still keeps the
-//! static token from recording anything (a label is held once across the
-//! hub): `session_start` is refused and `agent_heartbeat` answers
-//! `recorded: false` until hub recovery (`any_org`) retires and forgets that
-//! row, without revoking the default organization's OAuth grant for the
-//! label. Retiring then forgetting an agent never brings a static or managed
+//! a managed token resolves to its own organization, whoever holds its label
+//! in another, and a static token, which is hub configuration, resolves to
+//! the default organization. A static token's label is reserved for the
+//! default organization, so the static token always authenticates and a
+//! managed token of another organization for it never does. A stale row of
+//! another organization for the label (only SQL can make one) holds nothing
+//! up in the default organization (labels are local, slice I9); hub recovery
+//! (`any_org`, by id) retires and forgets it without revoking the default
+//! organization's OAuth grant for the label. Retiring then forgetting an agent never brings a static or managed
 //! token back. Every value here is fake.
 
 mod common;
@@ -68,14 +66,16 @@ fn hub() -> TestHub {
                  ('{ORG_B}', '{B_AGENT}', '{}', 't0'),
                  ('default', 'heron-agent', '{}', 't0'),
                  ('{ORG_B}', 'odd-agent', '{}', 't0');
-             -- Only SQL can do this: every writer refuses a label another
-             -- organization holds.
-             INSERT INTO agents (org_id, label, created_at, updated_at) VALUES
-                 ('default', 'odd-agent', 't0', 't0'),
-                 ('{ORG_B}', 'squatted-label', 't0', 't0');",
+             INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES
+                 ('default', 'odd-agent', '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00', '{}'),
+                 -- Only SQL can do this: every writer refuses a label hub
+                 -- configuration reserves for the default organization.
+                 ('{ORG_B}', 'squatted-label', '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00', '{}');",
             digest(B_TOKEN),
             digest(A_TOKEN),
-            digest(ODD_TOKEN)
+            digest(ODD_TOKEN),
+            ua_store::principals::mint_agent_id(),
+            ua_store::principals::mint_agent_id()
         ),
     );
     hub
@@ -109,10 +109,23 @@ async fn a_managed_token_acts_in_its_own_organization() {
 }
 
 #[tokio::test]
-async fn a_token_whose_organization_is_not_its_agents_is_refused() {
+async fn a_token_acts_in_its_own_organization_whoever_holds_its_label_elsewhere() {
     let hub = hub();
-    let resp = call(&hub, ODD_TOKEN, "session_list", json!({})).await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // `odd-agent` is an agent of the default organization, and B's token for
+    // the same label is another agent's: it acts in B only.
+    let resp = call(&hub, ODD_TOKEN, "session_start", json!({ "kind": "interactive" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sid = json_body(resp).await["session_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        text(
+            &hub,
+            &format!(
+                "SELECT s.org_id || ':' || (SELECT COUNT(*) FROM agents a WHERE a.org_id = 'default' \
+                 AND a.agent_id = s.agent_id) FROM agent_sessions s WHERE s.id = '{sid}'"
+            )
+        ),
+        format!("{ORG_B}:0")
+    );
     // A static token is the default organization's and its label is
     // reserved: another organization's row for it (only SQL can make one)
     // does not stop it authenticating, and a managed token of that
@@ -134,27 +147,19 @@ async fn a_token_whose_organization_is_not_its_agents_is_refused() {
 }
 
 #[tokio::test]
-async fn a_stale_row_of_another_organization_blocks_writes_until_hub_recovery() {
+async fn a_stale_row_of_another_organization_blocks_nothing_and_is_recovered_by_id() {
     let hub = hub();
-    // The static token authenticates, but the org-B row holds the agents
-    // key: nothing can be recorded for the label, and both calls say so.
+    // The static token records as if the org-B row were not there, before
+    // and after its recovery.
     let resp = call(&hub, STATIC_TOKEN, "session_start", json!({ "kind": "interactive" })).await;
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = json_body(resp).await;
-    assert_eq!(body["reason_code"], "agent_label_blocked", "{body}");
-    assert!(!body.to_string().contains(ORG_B), "{body}");
-    let resp = call(&hub, STATIC_TOKEN, "agent_heartbeat", json!({})).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = json_body(resp).await;
-    assert_eq!(body["recorded"], false, "{body}");
-    assert_eq!(body["reason_code"], "agent_label_blocked", "{body}");
-    assert_eq!(text(&hub, "SELECT CAST(COUNT(*) AS TEXT) FROM agent_sessions"), "0");
-    assert_eq!(text(&hub, "SELECT org_id FROM agents WHERE label = 'squatted-label'"), ORG_B);
-    assert_eq!(
-        text(&hub, "SELECT CAST(COUNT(*) AS TEXT) FROM event_log WHERE channel = 'agent.agent.registered'"),
-        "0",
-        "no registration is ledgered for a write that did not happen"
-    );
+    assert_eq!(resp.status(), StatusCode::OK, "{}", json_body(resp).await);
+    let body = json_body(call(&hub, STATIC_TOKEN, "agent_heartbeat", json!({})).await).await;
+    assert_eq!(body["recorded"], true, "{body}");
+    let row = |hub: &TestHub, org: &str| {
+        text(hub, &format!("SELECT agent_id FROM agents WHERE label = 'squatted-label' AND org_id = '{org}'"))
+    };
+    let (own, stale) = (row(&hub, "default"), row(&hub, ORG_B));
+    assert_ne!(own, stale);
     // A default-organization OAuth sign-in for the label (`oauth_grants`
     // carries no organization, so every grant is the default's).
     sql(
@@ -178,19 +183,10 @@ async fn a_stale_row_of_another_organization_blocks_writes_until_hub_recovery() 
              WHERE family_id = 'fam-squatted-not-real' AND revoked_at IS NULL",
         ) == "1"
     };
-    // Without any_org a default operator's lifecycle action is refused.
-    let resp = manage(&hub, "agent_retire", json!({ "agent": "squatted-label", "reason": "stale" })).await;
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(json_body(resp).await["reason_code"], "agent_label_blocked");
-    assert_eq!(text(&hub, "SELECT CAST(COUNT(*) AS TEXT) FROM agent_lifecycle"), "0");
-    // Hub recovery reaches the stale row (by its rows, not the reservation)
-    // and retires, then forgets it.
-    let resp = manage(
-        &hub,
-        "agent_retire",
-        json!({ "agent": "squatted-label", "reason": "stale", "any_org": true }),
-    )
-    .await;
+    // Hub recovery reaches the stale row by its id and retires, then forgets
+    // it.
+    let recovery = json!({ "org_id": ORG_B, "agent_id": stale, "reason": "stale", "any_org": true });
+    let resp = manage(&hub, "agent_retire", recovery.clone()).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
     assert_eq!(
@@ -198,12 +194,7 @@ async fn a_stale_row_of_another_organization_blocks_writes_until_hub_recovery() 
         (Some(ORG_B), Some(true)),
         "{body}"
     );
-    let resp = manage(
-        &hub,
-        "agent_forget",
-        json!({ "agent": "squatted-label", "reason": "stale", "any_org": true }),
-    )
-    .await;
+    let resp = manage(&hub, "agent_forget", recovery).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
     assert_eq!(body["forgotten"], true, "{body}");
@@ -217,29 +208,22 @@ async fn a_stale_row_of_another_organization_blocks_writes_until_hub_recovery() 
         ),
         "1"
     );
-    // The default credential records again.
+    // The default credential, and its agent, are as they were.
     let resp = call(&hub, STATIC_TOKEN, "session_start", json!({ "kind": "interactive" })).await;
     assert_eq!(resp.status(), StatusCode::OK, "{}", json_body(resp).await);
     let body = json_body(call(&hub, STATIC_TOKEN, "agent_heartbeat", json!({})).await).await;
     assert_eq!(body["recorded"], true, "{body}");
-    assert_eq!(text(&hub, "SELECT org_id FROM agents WHERE label = 'squatted-label'"), "default");
+    assert_eq!(
+        text(&hub, "SELECT org_id || agent_id FROM agents WHERE label = 'squatted-label'"),
+        format!("default{own}")
+    );
     // The default organization's own record of the reserved label is still
     // never forgotten.
-    let resp = manage(
-        &hub,
-        "agent_retire",
-        json!({ "agent": "squatted-label", "reason": "again", "any_org": true }),
-    )
-    .await;
+    let resp = manage(&hub, "agent_retire", json!({ "agent": "squatted-label", "reason": "again" })).await;
     assert_eq!(resp.status(), StatusCode::OK);
     // Retiring the default organization's own row does revoke its grant.
     assert!(!grant_live(&hub), "retiring the default row revokes its OAuth grant");
-    let resp = manage(
-        &hub,
-        "agent_forget",
-        json!({ "agent": "squatted-label", "reason": "again", "any_org": true }),
-    )
-    .await;
+    let resp = manage(&hub, "agent_forget", json!({ "agent": "squatted-label", "reason": "again" })).await;
     assert_eq!(json_body(resp).await["reason_code"], "agent_label_configured");
 }
 

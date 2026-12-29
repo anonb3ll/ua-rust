@@ -162,10 +162,11 @@ fn finish(res: ua_core::UaResult<Outcome>) -> Response {
     }
 }
 
-/// Whether `identity` is a retired agent. The bearer check already refuses a
+/// Whether `identity` is a retired agent of the default organization, the
+/// only one OAuth identities act in. The bearer check already refuses a
 /// retired identity's tokens; the token endpoint refuses to mint them at all.
 fn retired(c: &rusqlite::Connection, identity: &str) -> ua_core::UaResult<bool> {
-    ua_tools::families::governance::is_retired(c, identity)
+    ua_tools::families::governance::is_retired(c, ua_core::DEFAULT_ORG, identity)
 }
 
 /// The scope a `client_credentials` request is granted: the client's allowed

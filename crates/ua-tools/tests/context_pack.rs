@@ -16,7 +16,7 @@ use ua_tools::{Hub, Registry, builtin_registry};
 const ORG_B: &str = "org-b-pack";
 const AGENT: &str = "builder-pack-1";
 const OTHER: &str = "builder-pack-2";
-/// Agent labels are one hub-wide namespace, so org B's agent has its own.
+/// Org B's agent, under a label of its own.
 const AGENT_B: &str = "builder-pack-b1";
 const CLOCK: &str = "2026-06-01T00:00:00+00:00";
 /// The configured human identity (bootstrapped to a membership, so its own

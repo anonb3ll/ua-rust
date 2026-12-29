@@ -514,10 +514,10 @@ impl H {
 /// A run of the default organization whose agent's label another
 /// organization holds by the time the run launches (the agent was renamed
 /// away and org-b's agent took the label) is refused a credential
-/// (`org_mismatch`): the label no longer names an agent of the run's
-/// organization.
+/// (`agent_rebound`): the label no longer names an agent of the run's
+/// organization, and org-b's agent is never read (slice I9).
 #[tokio::test]
-async fn a_mint_for_a_label_another_organization_holds_is_refused() {
+async fn a_mint_for_a_label_only_another_organization_holds_is_refused() {
     let h = H::with_org_b();
     let b = Caller { org_id: "org-b".into(), ..agent("agent-b") };
     h.ok(&b, "agent_heartbeat", json!({})).await;
@@ -535,7 +535,7 @@ async fn a_mint_for_a_label_another_organization_holds_is_refused() {
         h.text(&format!("SELECT org_id FROM dispatch_runs WHERE run_id = '{}'", live.run_id)).as_deref(),
         Some(ua_core::DEFAULT_ORG)
     );
-    h.assert_mint_refused(&live, "org_mismatch");
+    h.assert_mint_refused(&live, "agent_rebound");
     std::fs::write(live.wt.join("go"), "").unwrap();
 }
 
@@ -568,12 +568,12 @@ async fn a_mint_for_a_relabelled_or_rebound_agent_is_refused() {
     }
 }
 
-/// A credential minted for a run of the default organization is refused
-/// once its agent's label is another organization's (`org_mismatch`): the
-/// agent renamed away and org-b's agent took the label. The credential never
-/// admits a caller once the label it was minted for names org-b's agent.
+/// A credential minted for a run of the default organization follows its
+/// agent through a rename, whoever holds the label it was minted for in
+/// another organization by then (slice I9): it is bound to the agent's id, and
+/// never admits a caller as org-b's agent or into org-b.
 #[tokio::test]
-async fn a_credential_whose_label_another_organization_now_holds_is_refused() {
+async fn a_credential_follows_its_agent_when_another_organization_takes_the_label() {
     let h = H::with_org_b();
     let b = Caller { org_id: "org-b".into(), ..agent("agent-b") };
     h.ok(&b, "agent_heartbeat", json!({})).await;
@@ -585,8 +585,10 @@ async fn a_credential_whose_label_another_organization_now_holds_is_refused() {
     )
     .unwrap();
     assert_eq!(h.text("SELECT org_id FROM agents WHERE label = 'agent-1'").as_deref(), Some("org-b"));
-    assert_eq!(h.verify(&live.value).unwrap_err(), "org_mismatch");
-    assert_eq!(h.verify(&live.value).unwrap_err(), "org_mismatch", "refused at every request");
+    let v = h.verify(&live.value).expect("its own agent is still there");
+    assert_eq!((v.org.as_str(), v.subject.as_str()), (ua_core::DEFAULT_ORG, "agent-9"));
+    let own = h.text("SELECT agent_id FROM agents WHERE org_id = 'default' AND label = 'agent-9'");
+    assert_eq!(v.principal.map(|(_, id)| id), own);
     std::fs::write(live.wt.join("go"), "").unwrap();
 }
 

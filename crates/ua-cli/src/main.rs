@@ -213,16 +213,11 @@ pub(crate) fn issue_agent_token(
     let reserved = ua_tools::families::agents::Reserved::of(hub.cfg());
     hub.db().write(|tx| {
         // The CLI runs on the hub host and issues default-organization
-        // tokens; a label another organization's agent holds is refused.
-        if ua_tools::families::tokens::held_outside_default(tx, &reserved, label)? {
-            return Err(ua_core::UaError::conflict_code(
-                "agent_label_taken",
-                format!("agent label {label:?} is taken; agent labels are one hub-wide namespace"),
-            ));
-        }
-        ua_tools::families::agents::require_unblocked(tx, ua_core::DEFAULT_ORG, label)?;
-        // A label held nowhere yet is a new name: the §3 charset applies.
-        ua_tools::families::agents::require_new_label_clean(tx, &reserved, label)?;
+        // tokens; whether another organization holds the same label is
+        // nothing to this one.
+        // A label the default organization does not hold yet is a new name:
+        // the §3 charset applies.
+        ua_tools::families::agents::require_new_label_clean(tx, &reserved, ua_core::DEFAULT_ORG, label)?;
         tx.execute(
             "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
              VALUES (?6, ?1, ?2, ?3, ?4, ?5)",

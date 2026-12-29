@@ -35,10 +35,9 @@
 //!   is replaced by the key itself; `idx_agents_org_label` serves the exact
 //!   label lookups the old key served.
 //!
-//! **The keys may repeat a name; the hub does not yet.** Agent labels stay
-//! one hub-wide namespace until slice I9: the writers of these tables refuse a
-//! label another organization holds, in the writing statement. This part only
-//! makes the storage able to hold both.
+//! **The keys may repeat a name.** Two organizations may each hold `agent-1`.
+//! This part only makes the storage able to hold both; since slice I9 the
+//! writers of these tables let them.
 //!
 //! **Names, not ids, lead the two dependent keys.** `agent_lifecycle.agent_id`
 //! and `session_profiles.principal_id` are `NULL` for a label no agent holds

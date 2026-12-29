@@ -11,9 +11,9 @@
 # measured reason of every fail and not-built line is in the test's output
 # (run it with -- --nocapture).
 
-1 agent-label-registered-in-both fail
-2 node-name-registered-in-both fail
-3 b-session-touches-b-only fail
+1 agent-label-registered-in-both pass
+2 node-name-registered-in-both pass
+3 b-session-touches-b-only pass
 4 a-listings-carry-no-b-rows pass
 5 b-id-reads-as-missing-to-a pass
 6 b-resource-name-reusable-in-a pass
@@ -27,7 +27,7 @@
 14 delegate-to-other-org-label-is-not-found pass
 15 a-token-cannot-act-in-b pass
 16 a-signed-webhook-to-b-is-bad-signature pass
-17 hub-recovery-label-ambiguous-id-succeeds fail
+17 hub-recovery-label-ambiguous-id-succeeds pass
 18 rename-then-reuse-resolves-ledger-by-time pass
 19 local-stdio-and-cli-refused-with-second-org pass
 20 unreadable-policy-refuses-every-org pass

@@ -1348,12 +1348,15 @@ async fn a_stop_written_before_a_rename_holds_at_the_claim_gate_under_the_new_na
         let task = h.add(&op, json!({ "title": format!("work for {renamed}") })).await;
         let e = h.err(&agent_named(renamed, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
         assert_eq!(reason(&e), code, "{e:?}");
-        assert_eq!(h.hub.db().read(move |c| is_retired(c, renamed)).unwrap(), code == "agent_retired");
+        assert_eq!(
+            h.hub.db().read(move |c| is_retired(c, DEFAULT_ORG, renamed)).unwrap(),
+            code == "agent_retired"
+        );
 
         // The old name's next holder is not stopped by the row left there.
         let second = Caller { session_key: Some(format!("{old}-second")), ..agent_named(old, DEFAULT_ORG) };
         h.ok(&second, "agent_heartbeat", json!({})).await;
-        assert!(!h.hub.db().read(move |c| is_retired(c, old)).unwrap());
+        assert!(!h.hub.db().read(move |c| is_retired(c, DEFAULT_ORG, old)).unwrap());
         let out = h.ok(&second, "task_claim", json!({ "id": task })).await;
         assert_eq!(out["claimed"], true, "{out}");
     }
@@ -1386,7 +1389,10 @@ async fn a_stop_bound_to_another_id_still_refuses_under_a_label_no_agent_holds()
         let task = h.add(&op, json!({ "title": format!("work for {old}") })).await;
         let e = h.err(&agent_named(old, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
         assert_eq!(reason(&e), code, "{e:?}");
-        assert_eq!(h.hub.db().read(move |c| is_retired(c, old)).unwrap(), code == "agent_retired");
+        assert_eq!(
+            h.hub.db().read(move |c| is_retired(c, DEFAULT_ORG, old)).unwrap(),
+            code == "agent_retired"
+        );
     }
 }
 
@@ -1411,6 +1417,9 @@ async fn a_stop_is_read_without_regard_to_case_when_no_agent_holds_the_label() {
         let task = h.add(&op, json!({ "title": format!("work for {variant}") })).await;
         let e = h.err(&agent_named(variant, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
         assert_eq!(reason(&e), code, "{e:?}");
-        assert_eq!(h.hub.db().read(move |c| is_retired(c, variant)).unwrap(), code == "agent_retired");
+        assert_eq!(
+            h.hub.db().read(move |c| is_retired(c, DEFAULT_ORG, variant)).unwrap(),
+            code == "agent_retired"
+        );
     }
 }

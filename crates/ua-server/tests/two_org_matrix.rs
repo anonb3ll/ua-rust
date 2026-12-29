@@ -492,16 +492,20 @@ async fn row1() -> Verified {
     m.ok(&agent(A, AGENT_1), "session_start", json!({ "kind": "interactive" })).await?;
     let b = m.call(&agent(B, AGENT_1), "session_start", json!({ "kind": "interactive" })).await;
     if let Err(e) = &b {
-        return Err(format!(
-            "measured: B's session_start as {AGENT_1} after A registered it is refused {} ({e}); the hub keeps \
-             one agent label namespace (crates/ua-tools/src/families/agents.rs:22-26, label_taken at :333)",
-            reason(e)
-        ));
+        return Err(format!("B's session_start as {AGENT_1} after A registered it: {} ({e})", reason(e)));
     }
     let a_list = m.ok(&agent(A, AGENT_1), "agent_list", json!({})).await?.to_string();
     let b_list = m.ok(&agent(B, AGENT_1), "agent_list", json!({})).await?.to_string();
     ensure(a_list.contains(AGENT_1) && b_list.contains(AGENT_1), "each roster lists its own agent-1")?;
-    Ok(format!("{AGENT_1} started a session in A and in B; each organization's agent_list lists its own"))
+    let principals = m.th.state.hub.db().read(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(DISTINCT org_id), COUNT(DISTINCT agent_id) FROM agents WHERE label = ?1",
+            [AGENT_1],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?)
+    });
+    ensure(matches!(principals, Ok((2, 2))), format!("not two principals: {principals:?}"))?;
+    Ok(format!("{AGENT_1} started a session in A and in B, two principals; each agent_list lists its own"))
 }
 
 /// Row 2: Register node `node-1` in A, then in B: both succeed, each serves only
@@ -514,11 +518,14 @@ async fn row2() -> Verified {
         .call(&b_owner, "node_register", json!({ "node": NODE_1, "facts": node_facts("/srv/work-b") }))
         .await;
     if let Err(e) = &b {
-        return Err(format!(
-            "measured: B's node_register of {NODE_1} after A registered it is refused {} ({e}); node names \
-             are one hub-wide namespace bound to their owning agent (crates/ua-tools/src/families/nodes.rs:224)",
-            reason(e)
-        ));
+        return Err(format!("B's node_register of {NODE_1} after A registered it: {} ({e})", reason(e)));
+    }
+    // "Each serves only its own organization's work": a second beat of each
+    // updates its own row, and an owner beats no node of the other's.
+    for owner in [&a_owner, &b_owner] {
+        m.ok(owner, "node_heartbeat", json!({ "node": NODE_1 })).await?;
+        let claimed = m.ok(owner, "node_claim", json!({ "node": NODE_1 })).await?;
+        ensure(claimed["item"].is_null(), format!("nothing was queued: {claimed}"))?;
     }
     let a_nodes = m.ok(&a_owner, "node_list", json!({})).await?.to_string();
     let b_nodes = m.ok(&b_owner, "node_list", json!({})).await?.to_string();
@@ -545,8 +552,7 @@ async fn row3() -> Verified {
     ensure(before == after, format!("A's view changed: {before} -> {after}"))?;
     if let Err(e) = &b {
         return Err(format!(
-            "measured: A is untouched, but B's agent-1 cannot act at all: session_start is refused {} ({e}) \
-             because A holds the label (crates/ua-tools/src/families/agents.rs:366)",
+            "A is untouched, but B's agent-1 cannot act: session_start is refused {} ({e})",
             reason(e)
         ));
     }
@@ -880,8 +886,15 @@ async fn row14() -> Verified {
     let code = got.as_ref().map_err(UaError::code).unwrap_err();
     ensure(code == "not_found", format!("answers {code}, not not_found"))?;
     ensure(b_roster().await? == before, "B's roster or delegations changed")?;
+    // The same label in both organizations: A's delegation reaches A's.
+    let a1 = agent(A, AGENT_1);
+    m.ok(&a1, "agent_heartbeat", json!({})).await?;
+    m.ok(&lead, "delegate", json!({ "to_agent": AGENT_1, "task_spec": SPEC })).await?;
+    ensure(b_roster().await? == before, "A's delegation to its own agent-1 changed B's view")?;
+    let mine = m.ok(&a1, "delegate_list", json!({})).await?.to_string();
+    ensure(mine.contains("lead-a"), format!("A's agent-1 does not see its delegation: {mine}"))?;
     Ok("delegate to B-only agent-1 answers not_found exactly as an unregistered label; B's agent_list and \
-        delegate_list are unchanged"
+        delegate_list are unchanged, also when A's own agent-1 is delegated to"
         .into())
 }
 
@@ -1010,21 +1023,52 @@ async fn row16() -> Outcome {
 async fn row17() -> Verified {
     let m = M::new();
     m.ok(&agent(A, AGENT_1), "agent_heartbeat", json!({})).await?;
-    if let Err(e) = m.call(&agent(B, AGENT_1), "agent_heartbeat", json!({})).await {
-        return Err(format!(
-            "measured: the row's precondition cannot be built: B cannot register {AGENT_1} while A holds it \
-             ({}), so a label is never ambiguous to any_org; agent_retire/agent_forget also take no id argument \
-             (RetireArgs/ForgetArgs, crates/ua-tools/src/families/governance/lifecycle.rs:377-401)",
-            reason(&e)
-        ));
+    m.ok(&agent(B, AGENT_1), "agent_heartbeat", json!({})).await?;
+    let row = |org: &'static str| {
+        m.th.state
+            .hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT agent_id || ' ' || label || ' ' || updated_at FROM agents WHERE org_id = ?1 AND label = ?2",
+                    [org, AGENT_1],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())
+    };
+    let (a_row, b_row) = (row(A)?, row(B)?);
+    let b_id = b_row.split(' ').next().unwrap_or_default().to_string();
+    for args in [
+        json!({ "agent": AGENT_1, "reason": "recovery", "any_org": true }),
+        json!({ "agent": AGENT_1, "org_id": B, "reason": "recovery", "any_org": true }),
+    ] {
+        match m.act(&operator(), "agent_retire", args.clone()).await {
+            Ok(v) => return Err(format!("any_org by an ambiguous label was not refused: {v}")),
+            Err(e) if reason(&e) == "ambiguous_target" => {}
+            Err(e) => return Err(format!("{args} answers {} ({e}), not ambiguous_target", reason(&e))),
+        }
     }
-    let by_label = m
-        .act(&operator(), "agent_retire", json!({ "agent": AGENT_1, "reason": "recovery", "any_org": true }))
-        .await;
-    if let Ok(v) = by_label {
-        return Err(format!("any_org by an ambiguous label was not refused: {v}"));
+    ensure(row(B)? == b_row, "a refused recovery changed B's row")?;
+    let by_id = json!({ "org_id": B, "agent_id": b_id, "reason": "recovery", "any_org": true });
+    for (action, done) in [("agent_retire", "retired"), ("agent_forget", "forgotten")] {
+        let out =
+            m.act(&operator(), action, by_id.clone()).await.map_err(|e| format!("{action} by id: {e}"))?;
+        let keys: Vec<&str> = out.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+        let mut want = ["agent_id", "changed", "hub_recovery", "org_id", done];
+        want.sort_unstable();
+        ensure(
+            keys == want && out[done] == true,
+            format!("{action} answers more than ids and flags: {out}"),
+        )?;
     }
-    Err("agent_retire takes no id argument, so recovery by id cannot be driven".into())
+    ensure(row(B).is_err(), "B's agent row is still there after the forget")?;
+    ensure(row(A)? == a_row, "A's agent-1 changed")?;
+    m.ok(&agent(A, AGENT_1), "agent_heartbeat", json!({})).await?;
+    Ok(format!(
+        "any_org by the label {AGENT_1} is refused ambiguous_target; retire and forget by (org_id, agent_id) \
+         reach B's agent, answer ids and flags only, and leave A's {AGENT_1} unchanged"
+    ))
 }
 
 // --- rows 19-23: local callers, policy, person names, the org_id trigger ---------------

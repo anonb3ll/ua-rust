@@ -5,17 +5,17 @@
 //! The upgrade keeps every row, rowid and value and every index and trigger it
 //! does not name; an interrupted or refused rebuild changes nothing; and two
 //! organizations can each hold an `agent-1` with its own session, token,
-//! lifecycle state, profile and session credential. The tools still refuse
-//! the second one (slice I9), so those rows are written by SQL here. Every
-//! value is fake.
+//! lifecycle state, profile and session credential. The rows are
+//! written by SQL here; that the tools write them too (slice I9) has its own
+//! test. Every value is fake.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use rusqlite::types::Value as Sql;
-use serde_json::{Value, json};
-use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
+use serde_json::json;
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, identity::Transport};
 use ua_store::principal_rebuild::{AGENTS_REBUILD_PART, AGENTS_REBUILD_PART_NAME};
 use ua_store::principals::mint_agent_id;
 use ua_store::{Db, Part};
@@ -446,10 +446,10 @@ fn a_stranded_name_blocks_only_its_own_organization() {
     assert!(insert(DEFAULT_ORG).unwrap_err().contains("stranded"));
 }
 
-/// The storage can hold a label twice; the tools still refuse to put it there
-/// (slice I9 lifts that), and leave the holder's rows as they were.
+/// The storage can hold a label twice, and the tools put it there (slice I9):
+/// two principals, each acting in its own organization.
 #[tokio::test]
-async fn the_tools_still_keep_agent_labels_hub_wide() {
+async fn two_organizations_register_the_same_label() {
     let h = H::new();
     let reg = builtin_registry();
     let who = |org: &str| Caller {
@@ -463,27 +463,29 @@ async fn the_tools_still_keep_agent_labels_hub_wide() {
         principal_kind: None,
         principal_id: None,
     };
-    let call = async |org: &str, tool: &str, args: Value| -> Result<Value, UaError> {
-        reg.call(&h.hub, &who(org), tool, args).await
-    };
-    call(DEFAULT_ORG, "agent_heartbeat", json!({ "kind": "cli" })).await.unwrap();
-    for (tool, args) in [("agent_heartbeat", json!({})), ("session_start", json!({ "kind": "interactive" }))]
-    {
-        let e = call(ORG_B, tool, args).await.unwrap_err();
-        assert!(e.to_string().contains("is taken"), "{tool}: {e:?}");
+    for org in [DEFAULT_ORG, ORG_B] {
+        for (tool, args) in [
+            ("agent_heartbeat", json!({ "kind": "cli" })),
+            ("session_start", json!({ "kind": "interactive" })),
+        ] {
+            reg.call(&h.hub, &who(org), tool, args).await.unwrap();
+        }
     }
     assert_eq!(
-        h.text("SELECT group_concat(org_id) FROM agents WHERE label = 'agent-1'").as_deref(),
-        Some(DEFAULT_ORG)
+        h.text(
+            "SELECT group_concat(a.org_id || ':' || (a.agent_id = s.agent_id), ' ') FROM agents a
+             JOIN agent_sessions s ON s.org_id = a.org_id AND s.agent = a.label"
+        )
+        .as_deref(),
+        Some("default:1 org-b:1")
     );
 }
 
-/// A label hub configuration reserves for the default organization, whose
-/// stale agent row is in another one: `require_label_free` lets it through, so
-/// the triggers this slice drops were what refused it a lifecycle row, a token
-/// and a profile. The tools refuse those themselves now, before any write.
+/// A label hub configuration reserves for the default organization, while
+/// another organization keeps a row from before the reservation: it holds
+/// nothing up in the default organization, and is not touched by it.
 #[tokio::test]
-async fn a_reserved_label_with_a_stale_row_elsewhere_is_still_refused() {
+async fn a_stale_row_elsewhere_never_blocks_a_reserved_label() {
     let h = H::with(|cfg| {
         cfg.profiles.insert("agent-1".into(), "coordinator".into());
         cfg.human_identities = vec!["operator".into()];
@@ -509,14 +511,6 @@ async fn a_reserved_label_with_a_stale_row_elsewhere_is_still_refused() {
     };
     let manage =
         |action: &str| json!({ "action": action, "params": { "agent": "agent-1", "reason": "stale" } });
-    for (tool, args) in [
-        ("coordination_manage", manage("agent_pause")),
-        ("coordination_manage", manage("agent_retire")),
-        ("agent_token_issue", json!({ "agent_label": "agent-1", "value": "v".repeat(40) })),
-    ] {
-        let e = reg.call(&h.hub, &op, tool, args.clone()).await.unwrap_err();
-        assert_eq!(e.reason_code(), Some("agent_label_blocked"), "{tool} {args}: {e:?}");
-    }
     let agent = Caller {
         label: "agent-1".into(),
         kind: ActorKind::Agent,
@@ -524,14 +518,23 @@ async fn a_reserved_label_with_a_stale_row_elsewhere_is_still_refused() {
         session_key: Some("k-1".into()),
         ..op.clone()
     };
-    let e =
-        reg.call(&h.hub, &agent, "profile_activate", json!({ "profile": "developer" })).await.unwrap_err();
-    assert_eq!(e.reason_code(), Some("agent_label_blocked"), "{e:?}");
+    reg.call(&h.hub, &agent, "profile_activate", json!({ "profile": "developer" })).await.unwrap();
+    for (tool, args) in [
+        ("agent_token_issue", json!({ "agent_label": "agent-1", "value": "v".repeat(40) })),
+        ("coordination_manage", manage("agent_pause")),
+        ("coordination_manage", manage("agent_retire")),
+    ] {
+        reg.call(&h.hub, &op, tool, args.clone()).await.unwrap_or_else(|e| panic!("{tool} {args}: {e:?}"));
+    }
     for table in ["agent_lifecycle", "agent_tokens", "session_profiles"] {
         assert_eq!(
-            h.text(&format!("SELECT CAST(COUNT(*) AS TEXT) FROM {table}")).as_deref(),
-            Some("0"),
+            h.text(&format!("SELECT group_concat(org_id) FROM {table}")).as_deref(),
+            Some(DEFAULT_ORG),
             "{table}"
         );
     }
+    assert_eq!(
+        h.text(&format!("SELECT label || ' ' || updated_at FROM agents WHERE org_id = '{ORG_B}'")).as_deref(),
+        Some(format!("AGENT-1 {T}").as_str())
+    );
 }
