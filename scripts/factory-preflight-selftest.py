@@ -126,6 +126,54 @@ sys.exit(1 if mode == "failed" else 0)
         self.assert_incomplete(mode="dirty")
         self.assert_incomplete()
 
+    def test_merged_tests_it_layout(self):
+        # When `crates/<pkg>/tests/it/<target>.rs` exists, preflight runs
+        # `--test it -- <target>::` and expects `<target>::<name> ... ok`.
+        for (package, target), tests in RUNNER["REQUIRED"].items():
+            it_file = self.checkout / "crates" / package / "tests" / "it" / f"{target}.rs"
+            it_file.parent.mkdir(parents=True, exist_ok=True)
+            it_file.write_text("// fixture\n")
+            (self.root / f"it_{target}").write_text(
+                "".join(f"test {target}::{name} ... ok\n" for name in tests)
+            )
+        self.git("add", ".")
+        self.git(
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "add merged tests/it layout",
+        )
+        revision = self.git("rev-parse", "HEAD")
+        cargo = self.root / "cargo"
+        cargo.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+target = sys.argv[sys.argv.index("--test") + 1]
+package = sys.argv[sys.argv.index("-p") + 1]
+assert target == "it", target
+sep = sys.argv.index("--")
+mod_filter = sys.argv[sep + 1]
+assert mod_filter.endswith("::"), mod_filter
+mod = mod_filter[:-2]
+if package != ("ua-verify" if mod in ("cli", "policy_trace_v5", "attempt_trace_v5") else "ua-server"):
+    sys.exit(2)
+print(Path("..", f"it_{mod}").read_text(), end="")
+""")
+        cargo.chmod(0o700)
+        result = self.invoke(revision=revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["hub_revision"], revision)
+        self.assertEqual(
+            set(report["passed_required_tests"]),
+            {"factory_effect_sink", "factory_scenario", "cli", "policy_trace_v5", "attempt_trace_v5"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
