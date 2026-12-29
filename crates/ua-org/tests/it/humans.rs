@@ -39,8 +39,12 @@ const PERSON_B: &str = "0190a5b2-0000-7000-8000-0000000e0002";
 const THIRD: &str = "0190a5b2-0000-7000-8000-0000000e0003";
 
 fn parts() -> Vec<Part> {
-    let mut parts: Vec<Part> =
-        vec![ua_store::ledger::SCHEMA.into(), ua_org::SCHEMA.into(), ua_store::principals::STORE_PART.into()];
+    let mut parts: Vec<Part> = vec![
+        ua_store::ledger::SCHEMA.into(),
+        ua_org::SCHEMA.into(),
+        ua_org::ORG_APPROVAL_ROLES_PART.into(),
+        ua_store::principals::STORE_PART.into(),
+    ];
     parts.extend(ua_org::people_parts());
     parts
 }
@@ -706,6 +710,15 @@ fn resolve_person_profile_honors_membership_and_role_defaults_bounded_by_allowed
     assert_eq!(resolve(ORG_B, PERSON_B), Profile::Approver);
     assert_eq!(resolve(ORG_B, OTHER), Profile::Lead);
     assert_eq!(resolve(ORG_B, THIRD), Profile::Lead);
+    // Task #3457: org_admin named in approval_roles with lead + approver admitted derives Approver.
+    sql(
+        &db,
+        &format!("UPDATE orgs SET approval_roles = '[\"org_owner\",\"org_admin\"]' WHERE id = '{ORG_B}'"),
+    );
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Approver);
+    assert_eq!(resolve(ORG_B, THIRD), Profile::Lead);
+    sql(&db, &format!("UPDATE orgs SET approval_roles = '[\"org_owner\"]' WHERE id = '{ORG_B}'"));
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Lead);
     sql(
         &db,
         &format!(
