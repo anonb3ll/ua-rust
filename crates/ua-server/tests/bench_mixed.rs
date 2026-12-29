@@ -867,7 +867,7 @@ async fn early_server_sse_close_increments_disconnects() {
 }
 
 #[test]
-fn fast_refusals_are_completions_but_do_not_count_as_useful_work() {
+fn fast_refusals_preserve_response_counts_without_fulfilling_work() {
     use axum::http::StatusCode;
     use bench_mixed::{classify_http_response, registry_outcome};
     let refused =
@@ -902,6 +902,8 @@ fn fast_refusals_are_completions_but_do_not_count_as_useful_work() {
         let useful = if org == "peer" { 95 } else { 0 };
         assert_eq!(row["calls_per_s"], 10.0);
         assert_eq!(row["useful_in_window"], useful);
+        assert_eq!(row["fulfilled_in_window"], useful + 5);
+        assert_eq!(row["outcomes_by_op"]["http.api.board"]["fulfilled_in_window"], useful);
         assert_eq!(row["capacity_refused"], 95 - useful);
         assert_eq!(row["outcomes_by_op"]["http.api.board"]["capacity_refused"], 95 - useful);
         assert_eq!(row["expected_denials"], 5);
@@ -917,6 +919,7 @@ fn fast_refusals_are_completions_but_do_not_count_as_useful_work() {
     assert_eq!(role["offered_calls"], 200);
     assert_eq!(role["useful_per_s"], 9.5);
     assert_eq!(role["capacity_refused"], 95);
+    assert_eq!(role["fulfilled_in_window"], 105);
 }
 
 #[test]
@@ -951,10 +954,64 @@ fn writes_require_success_in_the_bucket_and_stream_refusals_stay_visible() {
     assert_eq!(row["calls"], 7);
     assert_eq!(row["completed_in_window"], 6);
     assert_eq!(row["useful_in_window"], 2);
+    assert_eq!(row["fulfilled_in_window"], 2);
     assert_eq!(row["unexpected_successes"], 1);
     assert_eq!(row["expected_denials"], 0);
     assert_eq!(row["errors"], 1);
     for key in ["opened", "capacity_refused", "denied", "failed"] {
         assert_eq!(row["sse"][key], 1);
     }
+}
+
+#[tokio::test]
+async fn capacity_on_board_and_stream_setup_is_counted_once_without_retry() {
+    use axum::http::{StatusCode, header::RETRY_AFTER};
+    use bench_mixed::{OpCtx, Rng, registry_outcome, run_op, subscriber_local};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Synthetic transport contract. The registry currently supports a structured
+    // denial, so exercise that path too without enabling an admission controller.
+    let refusal = Outcome::Capacity("organization_limited".into());
+    let details = json!({"resource":"requests", "retry_after_seconds":2});
+    let error = ua_core::UaError::denied_with_details("organization_limited", "busy", details);
+    assert_eq!(registry_outcome(&Err(error)), refusal);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let app = Router::new().fallback(move || async move {
+        seen.fetch_add(1, Ordering::Relaxed);
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, "2")],
+            axum::Json(json!({"error":"organization_limited","resource":"requests","retry_after_seconds":2})),
+        )
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let local = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ctx = OpCtx::External { client: client.clone(), base_url: base_url.clone() };
+    let who = build_identities(2).remove(0);
+    let result = run_op(&ctx, &who, Op::HttpApiBoard, 0, 0, &mut Rng::new(1)).await;
+    let now = Instant::now();
+    let external = subscriber_external(
+        client,
+        base_url,
+        who.clone(),
+        now,
+        now + Duration::from_secs(2),
+        CancellationToken::new(),
+    )
+    .await;
+    let internal = subscriber_local(local, who, 0, 1, CancellationToken::new()).await;
+    server.abort();
+    assert_eq!(result, refusal);
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+    let group =
+        summarize_org_group(&[DEFAULT_ORG.into()], &BTreeMap::new(), &[&internal, &external], 1.0, None);
+    assert_eq!(group["sse"]["capacity_refused"], 2);
+    assert_eq!(group["sse"]["opened"], 0);
+    assert_eq!(group["sse"]["failed"], 0);
+    assert_eq!(group["calls"], 0);
 }

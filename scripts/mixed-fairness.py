@@ -72,6 +72,7 @@ def check_org(row, role):
     offered = count(row["offered_calls"])
     completed = count(row["completed_in_window"])
     useful = count(row["useful_in_window"])
+    fulfilled = count(row["fulfilled_in_window"])
     refused = count(row["capacity_refused"])
     denied = count(row["denied"])
     require(calls == offered > 0 and count(row["dropped_schedule_ticks"]) == 0,
@@ -79,8 +80,9 @@ def check_org(row, role):
     require(count(row["errors"]) == count(row["unexpected_successes"]) == 0 and
             denied == count(row["expected_denials"]), "failed or unexpected outcome")
     require(calls == count(row["ok"]) + refused + denied and
-            useful <= completed <= calls and useful <= row["ok"] and
-            completed - useful <= refused + denied, "inconsistent outcomes")
+            useful <= fulfilled <= completed <= calls and useful <= row["ok"] and
+            fulfilled - useful <= denied and completed - fulfilled <= refused,
+            "inconsistent outcomes")
     sse = row["sse"]
     expected = 8 if busy else 2
     require(count(sse["subscribers"]) == expected and
@@ -129,7 +131,8 @@ def compare(quiet, small, large):
                 # Equal 300 s windows. Compare counts before any display rounding.
                 ratio = row["useful_in_window"] / base["useful_in_window"]
                 require(ratio >= 0.85, "useful throughput below 85%")
-                completed = row["completed_in_window"] / base["completed_in_window"]
+                # Legacy completed_in_window also counts throttle responses.
+                completed = row["fulfilled_in_window"] / base["fulfilled_in_window"]
                 require(completed >= 0.85, "completion throughput below 85%")
                 peers[name] = round(ratio, 5)
                 completions[name] = round(completed, 5)
@@ -145,7 +148,7 @@ def compare(quiet, small, large):
             "peer_useful_ratios": peers,
             "peer_completion_ratios": completions,
             "aggregate_useful_ratio": aggregate("useful_in_window"),
-            "aggregate_completion_ratio": aggregate("completed_in_window"),
+            "aggregate_completion_ratio": aggregate("fulfilled_in_window"),
         }
     return {"revision": quiet["meta"]["revision"], "captured_checks": output,
             "not_evaluated": ["internal busy retries", "free disk", "isolation",

@@ -254,11 +254,16 @@ isolation runs, and an external HTTP+SSE driver for measuring a remote hub VM:
 
 ## Separate completed calls from useful work
 
-`calls_per_s` counts all completions inside the measurement window. A fast
-refusal still completes a call. For each organization and role,
-`useful_in_window` counts successful ordinary operations completed in the
-window. Divide by the window duration for `useful_per_s`. Check
-`expected_denials` separately for the restricted write probes. A successful
+For historical comparisons, `calls_per_s` and `completed_in_window` count
+every response inside the window, including fast refusals. Use the following
+two counts for fairness. Both exclude capacity refusals and failures.
+
+- `useful_in_window` counts successful ordinary operations. Divide by the
+  window duration for `useful_per_s`.
+- `fulfilled_in_window` also counts restricted write probes that returned
+  the expected policy or profile denial inside the window.
+
+`expected_denials` includes probes that finish during drain. A successful
 restricted write is an unexpected success. A policy loader failure or an
 unrelated denial cannot satisfy a probe.
 
@@ -300,7 +305,8 @@ python3 scripts/mixed-fairness.py A2.json A3a.json A3b.json
 The checker requires the new counters and one phase per file. It compares
 each peer to the same organization in A2, then aggregates over those nine
 peers only. Both bursts must retain at least 85% of each peer's rate
-for both completed calls and useful work. Read p95 must stay within twice baseline and 200 ms. Write p95 must
+for both fulfilled calls and useful work. Read p95 must stay within twice
+baseline and 200 ms. Write p95 must
 stay within 2.5 times baseline and 500 ms. Stream p95 must stay within
 1,000 ms with no gaps. Failed calls, missing evidence, peer capacity
 refusals, lost ticks, a peak WAL above 64 MiB or any bucket without a

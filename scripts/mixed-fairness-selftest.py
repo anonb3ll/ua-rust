@@ -18,6 +18,7 @@ def report(clients):
         rows[org] = dict(
             role="burster" if busy else "victim" if clients else "steady",
             calls=600, offered_calls=600, completed_in_window=600, dropped_schedule_ticks=0,
+            fulfilled_in_window=500 if busy else 600,
             useful_in_window=500 if busy else 570, capacity_refused=100 if busy else 0,
             errors=0, denied=0 if busy else 30, expected_denials=0 if busy else 30,
             unexpected_successes=0, ok=500 if busy else 570,
@@ -69,18 +70,23 @@ class Fairness(unittest.TestCase):
             compare(*self.runs)
 
     def test_one_starved_peer_cannot_hide_behind_average(self):
-        self.peer.update(useful_in_window=0, ok=0, capacity_refused=570)
+        self.peer.update(useful_in_window=0, fulfilled_in_window=30, ok=0, capacity_refused=570)
         with self.assertRaisesRegex(ValueError, "org-b.*refusal"):
             compare(*self.runs)
 
+    def test_busy_throttles_cannot_be_counted_as_fulfilled(self):
+        self.busy["fulfilled_in_window"] = self.busy["completed_in_window"]
+        with self.assertRaisesRegex(ValueError, "inconsistent outcomes"):
+            compare(*self.runs)
+
     def test_late_completions(self):
-        self.peer.update(useful_in_window=480, completed_in_window=510)
+        self.peer.update(useful_in_window=480, fulfilled_in_window=510, completed_in_window=510)
         self.phase["buckets"][-1]["calls"] -= 90
         with self.assertRaisesRegex(ValueError, "throughput"):
             compare(*self.runs)
 
     def test_completion_metric_still_gates_when_useful_rate_passes(self):
-        self.peer.update(useful_in_window=500, completed_in_window=505)
+        self.peer.update(useful_in_window=500, fulfilled_in_window=505, completed_in_window=505)
         self.phase["buckets"][-1]["calls"] -= 95
         with self.assertRaisesRegex(ValueError, "completion throughput"):
             compare(*self.runs)

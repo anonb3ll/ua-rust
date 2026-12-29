@@ -644,6 +644,8 @@ pub(crate) struct OpRec {
     capacity: u64,
     expected_denials: u64,
     useful_in_window: u64,
+    // Completed as intended, including expected negative probes but never throttles.
+    fulfilled_in_window: u64,
     pub(crate) denied: u64,
     pub(crate) errors: u64,
     pub(crate) codes: BTreeMap<String, u64>,
@@ -657,6 +659,7 @@ impl OpRec {
             self.completed_in_window += 1;
             if matches!(outcome, Outcome::Ok) && !op.is_restricted() {
                 self.useful_in_window += 1;
+                self.fulfilled_in_window += 1;
             }
         }
         match outcome {
@@ -665,6 +668,7 @@ impl OpRec {
                 self.denied += 1;
                 if op.is_restricted() && matches!(c.as_str(), "profile_denied" | "policy_deny") {
                     self.expected_denials += 1;
+                    self.fulfilled_in_window += u64::from(in_window);
                 }
                 *self.codes.entry(format!("denied:{c}")).or_default() += 1;
             }
@@ -687,6 +691,7 @@ impl OpRec {
         self.capacity += other.capacity;
         self.expected_denials += other.expected_denials;
         self.useful_in_window += other.useful_in_window;
+        self.fulfilled_in_window += other.fulfilled_in_window;
         self.denied += other.denied;
         self.errors += other.errors;
         for (c, n) in other.codes {
@@ -889,6 +894,7 @@ pub(crate) fn summarize_org_group(
     let (mut offered, mut dropped, mut completed_in_window, mut ok, mut denied, mut errors) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut outcomes = Map::new();
+    let mut fulfilled = 0;
     let (mut capacity, mut useful, mut expected_denials, mut unexpected_ok) = (0, 0, 0, 0);
     for org in orgs {
         if let Some(o) = rec_map.get(org) {
@@ -901,6 +907,7 @@ pub(crate) fn summarize_org_group(
                 completed_in_window += r.completed_in_window;
                 capacity += r.capacity;
                 useful += r.useful_in_window;
+                fulfilled += r.fulfilled_in_window;
                 expected_denials += r.expected_denials;
                 if op.is_restricted() {
                     unexpected_ok += r.ok;
@@ -913,6 +920,7 @@ pub(crate) fn summarize_org_group(
                             "ok": r.ok, "denied": r.denied, "expected_denials": r.expected_denials,
                             "capacity_refused": r.capacity, "errors": r.errors,
                             "useful_in_window": r.useful_in_window,
+                            "fulfilled_in_window": r.fulfilled_in_window,
                         }),
                     );
                 }
@@ -956,6 +964,7 @@ pub(crate) fn summarize_org_group(
     out["expected_denials"] = json!(expected_denials);
     out["unexpected_successes"] = json!(unexpected_ok);
     out["useful_in_window"] = json!(useful);
+    out["fulfilled_in_window"] = json!(fulfilled);
     out["useful_per_s"] = json!(round3(useful as f64 / duration_s.max(0.001)));
     if let [org] = orgs {
         out["outcomes_by_op"] = Value::Object(outcomes);
@@ -2373,6 +2382,7 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         o["capacity_refused"] = json!(r.capacity);
         o["expected_denials"] = json!(r.expected_denials);
         o["useful_in_window"] = json!(r.useful_in_window);
+        o["fulfilled_in_window"] = json!(r.fulfilled_in_window);
         o["errors"] = json!(r.errors);
         o["codes"] = json!(r.codes);
         ops.insert(name.into(), o);
@@ -2405,6 +2415,7 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
     totals["capacity_refused"] = json!(org_ops().map(|r| r.capacity).sum::<u64>());
     totals["expected_denials"] = json!(org_ops().map(|r| r.expected_denials).sum::<u64>());
     totals["useful_in_window"] = json!(org_ops().map(|r| r.useful_in_window).sum::<u64>());
+    totals["fulfilled_in_window"] = json!(org_ops().map(|r| r.fulfilled_in_window).sum::<u64>());
 
     let mut handler_ms = Map::new();
     for (tool, mut v) in inp.handler {
