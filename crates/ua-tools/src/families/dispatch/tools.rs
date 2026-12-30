@@ -149,7 +149,7 @@ pub fn register(r: &mut Registry) {
         )
         // Gated in the handler, not by the registry: the approval must cover
         // values resolved from the task and config, not just the arguments.
-        .handler_may_gate(crate::HandlerGate::Always)
+        .gates_in_handler()
         .task_eligible()
         .family("dispatch"),
     );
@@ -636,6 +636,7 @@ enum Gated {
         approval_id: i64,
         stale: Option<(i64, Vec<String>)>,
     },
+    PolicyChanged(approvals::PolicyChangedRefusal),
     Denied {
         approval_id: i64,
         reason: Option<String>,
@@ -976,6 +977,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let tid = a.task_id;
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();
+    let gate_ctx = crate::registry::registry_gate_context();
     let (hub, caller, ag) = (ctx.hub.clone(), ctx.caller.clone(), agent.clone());
     let h2 = harness.clone();
     let lease_at = after_seconds(lease);
@@ -1209,7 +1211,22 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                     payload["prompt_text"] = json!(prompt);
                 }
             }
-            let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_task", &payload)? {
+            let (gate_outcome, policy_changed) = approvals::gate_via_with_policy_detail(
+                tx,
+                hub.cfg(),
+                &caller,
+                "dispatch_task",
+                &payload,
+                None,
+                false,
+                None,
+                gate_ctx.policy_rule.as_deref(),
+                gate_ctx.admission_policy_digest.as_deref(),
+            )?;
+            if let Some(pc) = policy_changed {
+                return Ok(Gated::PolicyChanged(pc));
+            }
+            let approval_id = match gate_outcome {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => {
                     let (kind, id) = approvals::requester_pair(tx, &caller)?;
@@ -1316,6 +1333,11 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         Gated::Blocked(err) => return Err(err),
         Gated::Pending { approval_id, stale: None } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_task".into(), approval_id });
+        }
+        Gated::PolicyChanged(pc) => {
+            approvals::notify_pending(&ctx.hub, ctx.caller.org_id.as_str(), "dispatch_task", pc.approval_id)
+                .await;
+            return Err(pc.into_error());
         }
         Gated::Pending { approval_id, stale: Some((old, changed)) } => {
             return Err(UaError::denied(
@@ -2068,6 +2090,7 @@ fn check_resume_binding(
 enum ResumeGate {
     Run { fence: i64, program: Option<PathBuf>, budget_warnings: Vec<Value> },
     Pending { approval_id: i64 },
+    PolicyChanged(approvals::PolicyChangedRefusal),
     Denied { approval_id: i64, reason: Option<String> },
     Blocked(UaError),
 }
@@ -2108,6 +2131,7 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     let lease_at = after_seconds(cfg.dispatch_lease_seconds.max(1));
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();
+    let gate_ctx = crate::registry::registry_gate_context();
     let actor = ctx.caller.label.clone();
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let (rid2, actor2) = (rid.clone(), actor.clone());
@@ -2184,7 +2208,22 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
             if let Some(o) = payload.as_object_mut() {
                 o.extend(binding);
             }
-            let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_resume", &payload)? {
+            let (gate_outcome, policy_changed) = approvals::gate_via_with_policy_detail(
+                tx,
+                hub.cfg(),
+                &caller,
+                "dispatch_resume",
+                &payload,
+                None,
+                false,
+                None,
+                gate_ctx.policy_rule.as_deref(),
+                gate_ctx.admission_policy_digest.as_deref(),
+            )?;
+            if let Some(pc) = policy_changed {
+                return Ok(ResumeGate::PolicyChanged(pc));
+            }
+            let approval_id = match gate_outcome {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => return Ok(ResumeGate::Pending { approval_id }),
                 GateOutcome::Denied { approval_id, reason } => {
@@ -2239,6 +2278,16 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         ResumeGate::Blocked(err) => return Err(err),
         ResumeGate::Pending { approval_id } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_resume".into(), approval_id });
+        }
+        ResumeGate::PolicyChanged(pc) => {
+            approvals::notify_pending(
+                &ctx.hub,
+                ctx.caller.org_id.as_str(),
+                "dispatch_resume",
+                pc.approval_id,
+            )
+            .await;
+            return Err(pc.into_error());
         }
         ResumeGate::Denied { approval_id, reason } => {
             return Err(UaError::denied(

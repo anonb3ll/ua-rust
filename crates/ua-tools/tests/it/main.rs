@@ -48,6 +48,7 @@ mod deliverables_tenant;
 mod dispatch_credential;
 mod dispatch_kill_switch;
 mod dispatch_leases;
+mod dispatch_policy_gate;
 mod evidence;
 mod export;
 mod export_manifest;

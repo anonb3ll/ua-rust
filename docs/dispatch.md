@@ -110,9 +110,15 @@ A pass that no longer matches what would run is reported as
 `approval_binding_changed` only when it is within the pass TTL and among the
 requester's 50 latest approved `dispatch_task` passes.
 
-Because the tool gates itself, adding `dispatch_task` to `approval_tools` or
-to a policy `require_approval` rule adds a second approval of the raw
-arguments.
+Because `dispatch_task` and `dispatch_resume` declare `gates_in_handler` and
+own their resolved-payload approval gates, adding them to `approval_tools` or
+matching them with a policy `require_approval` rule (including `preset:
+balanced`'s `preset-balanced-approve-dispatch` rule) does not park a second
+raw-argument approval: the registry forwards the matched policy rule name and
+admission policy digest into the handler's gate so the single expanded-payload
+approval still carries policy attribution, policy-digest drift refusal, and
+separation-of-duties checks. Policy `deny`, `default_action: deny`, and
+`rate_limit` rules still apply at admission before the handler runs.
 
 **Opt-in hub-owner self-approval (`#3467`, default off).** By default,
 `approval_resolve` in `default` requires a human approver distinct from the
