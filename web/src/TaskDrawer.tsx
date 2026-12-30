@@ -4,8 +4,9 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { fetchSession, profileCapabilityHint, sessionHasCapability } from "./api";
 import { CopyPrompt } from "./CopyPrompt";
 import { acceptTaskReview, needsYouKey, sendBackTaskReview } from "./needsYou";
+import { NodeRunAnswer } from "./NodeRunAnswer";
 import { Problem } from "./Problem";
-import { formatTaskRunCount, runKeys } from "./runs";
+import { formatTaskRunCount, parseNodeItemIdFromEvidenceRef, runKeys } from "./runs";
 import {
   addComment,
   addDependency,
@@ -340,6 +341,11 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
                 </code>
               </p>
             )}
+            <NodeRunAnswer
+              itemId={parseNodeItemIdFromEvidenceRef(task.pending_review_run?.evidence_ref)}
+              runStatus={task.pending_review_run?.state ?? "finished"}
+              variant="review"
+            />
             <Problem error={acceptMutation.error ?? sendBackMutation.error} />
             <div className="mt-3 flex flex-wrap gap-2">
               <button

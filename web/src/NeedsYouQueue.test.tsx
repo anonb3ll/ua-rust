@@ -324,6 +324,148 @@ it("renders Accept and Send back bound to waiting_review_run_id and review_gener
   expect(calls.find((c) => c.action === "task_review_accept")?.csrf).toBe("csrf-review-1");
 });
 
+it("shows non-empty, empty, and refused node receipt answers directly in NeedsYou review rows (#3486)", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/session") {
+        return Response.json({ identity: "owner-1", csrf_token: "csrf-review-2" });
+      }
+      const tool = url.replace("/api/tools/", "");
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (tool === "coordination_manage" && body.action === "needs_you") {
+        return Response.json({
+          rows: [
+            {
+              kind: "task",
+              id: 81,
+              title: "With answer",
+              from: "builder-1",
+              why: "review of finished run run-81-r1",
+              created_at: "2026-12-30T16:25:00Z",
+              link: "/ui/app/work?task=81",
+              status: "waiting_review",
+              evidence_ref: "node:Desktop:nd-1111111111111111",
+              waiting_review_run_id: "run-81-r1",
+              review_generation: 1,
+              reviewer_label: "owner-1",
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+            {
+              kind: "task",
+              id: 82,
+              title: "Without answer",
+              from: "builder-1",
+              why: "review of finished run run-82-r1",
+              created_at: "2026-12-30T16:26:00Z",
+              link: "/ui/app/work?task=82",
+              status: "waiting_review",
+              evidence_ref: "node:Desktop:nd-2222222222222222",
+              waiting_review_run_id: "run-82-r1",
+              review_generation: 1,
+              reviewer_label: "owner-1",
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+            {
+              kind: "task",
+              id: 83,
+              title: "Refused receipt",
+              from: "builder-1",
+              why: "review of finished run run-83-r1",
+              created_at: "2026-12-30T16:27:00Z",
+              link: "/ui/app/work?task=83",
+              status: "waiting_review",
+              evidence_ref: "node:Desktop:nd-3333333333333333",
+              waiting_review_run_id: "run-83-r1",
+              review_generation: 1,
+              reviewer_label: "owner-1",
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+          ],
+          total: 3,
+          complete: true,
+          sources: { tasks: { total: 3, shown: 3 } },
+        });
+      }
+      if (tool === "node_items" && body.item_id === "nd-1111111111111111") {
+        return Response.json({
+          item: {
+            item_id: "nd-1111111111111111",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: "<b>Escaped summary</b>\nUpdated parser tests.",
+              exit_code: 0,
+              files_modified: ["web/src/NeedsYouQueue.tsx"],
+              truncated: false,
+            },
+          },
+        });
+      }
+      if (tool === "node_items" && body.item_id === "nd-2222222222222222") {
+        return Response.json({
+          item: {
+            item_id: "nd-2222222222222222",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: "",
+              exit_code: 0,
+              backend_status: "success",
+              files_modified: [],
+              truncated: false,
+            },
+          },
+        });
+      }
+      if (tool === "node_items" && body.item_id === "nd-3333333333333333") {
+        return Response.json({ message: "node_items is not in this profile" }, { status: 403 });
+      }
+      if (tool === "coordination_manage" && body.action === "task_review_accept") {
+        const params = body.params as Record<string, unknown>;
+        return Response.json({
+          ok: true,
+          task_id: params.task_id,
+          run_id: params.run_id,
+          status: "done",
+          review_generation: 2,
+          completed_at: "2026-12-30T16:30:00Z",
+        });
+      }
+      return Response.json({}, { status: 200 });
+    }),
+  );
+
+  show();
+  const cards = await screen.findAllByRole("article");
+  expect(cards).toHaveLength(3);
+
+  // 1. Non-empty answer rendered as plain text with exit code and files changed.
+  const cardWithAnswer = cards[0]!;
+  expect(await within(cardWithAnswer).findByText("1 file changed")).toBeTruthy();
+  expect(within(cardWithAnswer).getByText("exit code 0")).toBeTruthy();
+  expect(cardWithAnswer.querySelector("pre")!.textContent).toBe("<b>Escaped summary</b>\nUpdated parser tests.");
+  expect(cardWithAnswer.querySelector("b")).toBeNull();
+
+  // 2. Empty answer renders exact message next to enabled Accept / Send back buttons.
+  const cardEmpty = cards[1]!;
+  expect(await within(cardEmpty).findByText("This run finished without an answer.")).toBeTruthy();
+  expect(within(cardEmpty).getByText("0 files changed")).toBeTruthy();
+  expect((within(cardEmpty).getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(false);
+  expect((within(cardEmpty).getByRole("button", { name: "Send back" }) as HTMLButtonElement).disabled).toBe(false);
+
+  // 3. Refused node_items shows plain notice and keeps Accept working below.
+  const cardRefused = cards[2]!;
+  const alert = await within(cardRefused).findByRole("alert");
+  expect(alert.textContent).toContain("node_items is not in this profile");
+  expect(alert.textContent).toContain("You can still accept or send back below.");
+  fireEvent.click(within(cardRefused).getByRole("button", { name: "Accept" }));
+  expect(await screen.findByText(/Accepted task #83/)).toBeTruthy();
+});
+
 it("disables Accept and Send back with a pre-click profile hint when the session profile lacks review capabilities (#3483)", async () => {
   const actions: string[] = [];
   vi.stubGlobal(

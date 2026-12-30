@@ -361,6 +361,94 @@ async fn top_level_action_approval_allows_owner_dispatch_self_approve_over_cooki
     );
 }
 
+/// A policy file makes the registry run every call in its own task. The hub
+/// owner's direct browser approval must still count there (#3485), and a
+/// separation-of-duties rule must still refuse it.
+#[tokio::test]
+async fn owner_dispatch_self_approve_works_with_a_policy_file_and_respects_separation_of_duties() {
+    let limits = "version: 2\nrules:\n  - name: dispatch_rate\n    type: rate_limit\n    tool: dispatch_task\n    \
+                  max_calls: 20\n    window_seconds: 600\n";
+    let sod = "version: 1\nsod_tools:\n  - dispatch_task\nrules:\n  - name: allow_all\n    type: tool\n    \
+               tool: \"*\"\n    action: allow\n";
+    for (policy, allowed) in [(limits, true), (sod, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, policy).unwrap();
+
+        let mut cfg = config();
+        cfg.home = dir.path().join("home");
+        cfg.policy_file = Some(policy_path);
+        cfg.profiles.insert("operator".into(), "coordinator".into());
+        cfg.approval_owner_dispatch_self_approve_enabled = true;
+        cfg.harnesses.insert(
+            "echo".into(),
+            ua_core::config::HarnessConfig {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                timeout_s: 20,
+                ..ua_core::config::HarnessConfig::default()
+            },
+        );
+        let hub = TestHub::new(cfg);
+        let cookie = hub.sign_in("operator").await;
+        let csrf = hub.csrf(&cookie).await;
+        let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+        let created =
+            hub.send(post_json("/api/tools/task_add", &json!({ "title": "Owner start" }), &headers)).await;
+        assert_eq!(created.status(), 200);
+        let tid = json_body(created).await["id"].as_i64().unwrap();
+        hub.state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                    rusqlite::params![wt.display().to_string(), tid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let dispatch = json!({ "task_id": tid, "agent": "builder-1", "harness": "echo" });
+        let parked = hub.send(post_json("/api/tools/dispatch_task", &dispatch, &headers)).await;
+        assert_eq!(parked.status(), 202);
+        let aid = json_body(parked).await["approval_id"].as_i64().unwrap();
+
+        let needs_you = hub
+            .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers))
+            .await;
+        assert_eq!(needs_you.status(), 200);
+        let needs_you = json_body(needs_you).await;
+        let listed = needs_you["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid));
+        assert_eq!(listed, allowed, "{needs_you}");
+
+        let resolved = hub
+            .send(post_json(
+                "/api/action/approval",
+                &json!({ "id": aid, "decision": "approve", "reason": "owner start" }),
+                &headers,
+            ))
+            .await;
+        let status = resolved.status();
+        let body = json_body(resolved).await;
+        if !allowed {
+            assert!(status.is_client_error(), "{status} {body}");
+            assert!(body.to_string().contains("must differ from the requester"), "{body}");
+            continue;
+        }
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "approved", "{body}");
+
+        // The approved request starts the run.
+        let started = hub.send(post_json("/api/tools/dispatch_task", &dispatch, &headers)).await;
+        assert_eq!(started.status(), 200, "{}", text_body(started).await);
+    }
+}
+
 #[tokio::test]
 async fn logout_ends_the_session() {
     let hub = TestHub::new(config());
@@ -2821,115 +2909,17 @@ async fn localhost_and_https_origins_preserve_passkey_enrollment_flow() {
 }
 
 /// Starting from the exact `config.toml` that `ua init` generates (without
-/// hand-setting `[profiles]`), a real Control Center cookie session with
-/// `enforce_profile` on reaches Start, Assign, Message, Send back, and Accept;
-/// an existing install still configured with `operator` is refused on those
-/// actions and surfaces the missing capabilities in `/api/session`.
+/// hand-setting `[profiles]`), both with and without a configured starter
+/// `policy.yaml` file (the live setup), a real Control Center cookie session
+/// with `enforce_profile` on reaches Start, Assign, Message, Send back, and
+/// Accept; an existing install still configured with `operator` is refused on
+/// those actions and surfaces the missing capabilities in `/api/session`.
 #[tokio::test]
 async fn init_generated_config_owner_cookie_session_reaches_control_center_actions_and_operator_refuses() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("init-home");
     let workspace = dir.path().join("init-workspace");
-    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let init_toml = ua_core::config::render_init_toml(&home, &workspace, "operator", Some("builder-1"), None);
-    let cfg_path = home.join("config.toml");
-    std::fs::write(&cfg_path, &init_toml).unwrap();
-
-    let mut cfg = ua_core::Config::load_from(&cfg_path).unwrap();
-    assert_eq!(
-        cfg.explicit_profile("operator"),
-        Some(ua_core::Profile::Coordinator),
-        "ua init must assign coordinator to the hub owner"
-    );
-    assert_eq!(
-        cfg.explicit_profile("builder-1"),
-        Some(ua_core::Profile::Developer),
-        "ua init must keep the starter agent on developer"
-    );
-    cfg.public_url = Some("http://127.0.0.1:8765".into());
-    cfg.ui_cookie_secure = false;
-    cfg.approval_owner_dispatch_self_approve_enabled = true;
-    cfg.harnesses.insert(
-        "echo".into(),
-        ua_core::config::HarnessConfig {
-            argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
-            timeout_s: 20,
-            ..ua_core::config::HarnessConfig::default()
-        },
-    );
-
-    let hub = TestHub::new(cfg);
-    let cookie = hub.sign_in("operator").await;
-    let sess = json_body(hub.send(get("/api/session", Some(&cookie), None)).await).await;
-    assert_eq!(sess["auth"], "cookie", "{sess}");
-    assert_eq!(sess["hub_owner"], true, "{sess}");
-    assert_eq!(sess["profile"], "coordinator", "{sess}");
-    assert_eq!(sess["enforce_profile"], true, "{sess}");
-    for cap in [
-        "dispatch_task",
-        "dispatch_cancel",
-        "task_add",
-        "task_update",
-        "message_send",
-        "task_review_accept",
-        "task_review_send_back",
-    ] {
-        assert_eq!(sess["ui_capabilities"][cap], true, "coordinator must advertise {cap}: {sess}");
-    }
-    let csrf = sess["csrf_token"].as_str().unwrap().to_string();
-    let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
-
-    // Assign (task_add + task_update)
-    let created = hub
-        .send(post_json(
-            "/api/tools/task_add",
-            &json!({ "title": "Init owner control center check" }),
-            &headers,
-        ))
-        .await;
-    assert_eq!(created.status(), 200);
-    let tid = json_body(created).await["id"].as_i64().unwrap();
-
-    let assigned = hub
-        .send(post_json("/api/tools/task_update", &json!({ "id": tid, "next_owner": "builder-1" }), &headers))
-        .await;
-    assert_eq!(assigned.status(), 200);
-
-    // Message (message_send)
-    let messaged = hub
-        .send(post_json(
-            "/api/tools/message_send",
-            &json!({
-                "act": "request",
-                "to_agent": "builder-1",
-                "body": "Checking Control Center message path.",
-            }),
-            &headers,
-        ))
-        .await;
-    assert_eq!(messaged.status(), 200);
-
-    // Start (dispatch_task + self-approve + launch with review_on_finish)
-    hub.state
-        .hub
-        .db()
-        .write(|tx| {
-            tx.execute(
-                "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
-                rusqlite::params![workspace.display().to_string(), tid],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    let start_args = json!({
-        "task_id": tid,
-        "agent": "builder-1",
-        "harness": "echo",
-        "review_on_finish": true,
-    });
     async fn run_once(
         hub: &TestHub,
         headers: &[(&str, &str)],
@@ -2982,57 +2972,196 @@ async fn init_generated_config_owner_cookie_session_reaches_control_center_actio
         }
     }
 
-    let run1 = run_once(&hub, &headers, tid, &start_args, 1).await;
+    let starter_policy = concat!(
+        "version: 1\n",
+        "enabled: true\n",
+        "default_action: allow\n",
+        "rules:\n",
+        "  - name: approve-task-delete\n",
+        "    type: tool\n",
+        "    tool: \"task_delete\"\n",
+        "    action: require_approval\n",
+    );
 
-    // Send back (coordination_manage: task_review_send_back)
-    let sent_back = hub
-        .send(post_json(
-            "/api/tools/coordination_manage",
-            &json!({
-                "action": "task_review_send_back",
-                "params": {
-                    "task_id": tid,
-                    "run_id": run1,
-                    "review_generation": 1,
-                    "note": "Please verify one more detail.",
-                },
-            }),
-            &headers,
-        ))
-        .await;
-    assert_eq!(sent_back.status(), 200);
-    let sb_body = json_body(sent_back).await;
-    assert_eq!(sb_body["status"], "open", "{sb_body}");
-    assert_eq!(sb_body["review_generation"], 2, "{sb_body}");
+    let mut last_init_toml = String::new();
+    let mut last_home = std::path::PathBuf::new();
+    for with_policy in [false, true] {
+        let home = dir.path().join(if with_policy { "init-home-policy" } else { "init-home" });
+        std::fs::create_dir_all(&home).unwrap();
+        let policy_path = with_policy.then(|| {
+            let p = home.join("policy.yaml");
+            std::fs::write(&p, starter_policy).unwrap();
+            p
+        });
 
-    // Second run + Accept (coordination_manage: task_review_accept)
-    let run2 = run_once(&hub, &headers, tid, &start_args, 3).await;
-    let accepted = hub
-        .send(post_json(
-            "/api/tools/coordination_manage",
-            &json!({
-                "action": "task_review_accept",
-                "params": {
-                    "task_id": tid,
-                    "run_id": run2,
-                    "review_generation": 3,
-                },
-            }),
-            &headers,
-        ))
-        .await;
-    assert_eq!(accepted.status(), 200);
-    let acc_body = json_body(accepted).await;
-    assert_eq!(acc_body["status"], "done", "{acc_body}");
-    assert_eq!(acc_body["review_generation"], 4, "{acc_body}");
+        let init_toml = ua_core::config::render_init_toml(
+            &home,
+            &workspace,
+            "operator",
+            Some("builder-1"),
+            policy_path.as_deref(),
+        );
+        let cfg_path = home.join("config.toml");
+        std::fs::write(&cfg_path, &init_toml).unwrap();
+        last_init_toml = init_toml;
+        last_home = home;
 
-    // Existing install still on `[profiles] operator = "operator"`: not rewritten,
-    // `/api/session` advertises the narrower capability map so the UI can warn
-    // before the click, and the backend refuses each restricted action with 403.
+        let mut cfg = ua_core::Config::load_from(&cfg_path).unwrap();
+        assert_eq!(
+            cfg.explicit_profile("operator"),
+            Some(ua_core::Profile::Coordinator),
+            "with_policy={with_policy}: ua init must assign coordinator to the hub owner"
+        );
+        assert_eq!(
+            cfg.explicit_profile("builder-1"),
+            Some(ua_core::Profile::Developer),
+            "with_policy={with_policy}: ua init must keep the starter agent on developer"
+        );
+        assert_eq!(cfg.policy_file.is_some(), with_policy);
+        cfg.public_url = Some("http://127.0.0.1:8765".into());
+        cfg.ui_cookie_secure = false;
+        cfg.approval_owner_dispatch_self_approve_enabled = true;
+        cfg.harnesses.insert(
+            "echo".into(),
+            ua_core::config::HarnessConfig {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                timeout_s: 20,
+                ..ua_core::config::HarnessConfig::default()
+            },
+        );
+
+        let hub = TestHub::new(cfg);
+        let cookie = hub.sign_in("operator").await;
+        let sess = json_body(hub.send(get("/api/session", Some(&cookie), None)).await).await;
+        assert_eq!(sess["auth"], "cookie", "with_policy={with_policy}: {sess}");
+        assert_eq!(sess["hub_owner"], true, "with_policy={with_policy}: {sess}");
+        assert_eq!(sess["profile"], "coordinator", "with_policy={with_policy}: {sess}");
+        assert_eq!(sess["enforce_profile"], true, "with_policy={with_policy}: {sess}");
+        for cap in [
+            "dispatch_task",
+            "dispatch_cancel",
+            "task_add",
+            "task_update",
+            "message_send",
+            "task_review_accept",
+            "task_review_send_back",
+        ] {
+            assert_eq!(
+                sess["ui_capabilities"][cap], true,
+                "with_policy={with_policy}: coordinator must advertise {cap}: {sess}"
+            );
+        }
+        let csrf = sess["csrf_token"].as_str().unwrap().to_string();
+        let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+        // Assign (task_add + task_update)
+        let created = hub
+            .send(post_json(
+                "/api/tools/task_add",
+                &json!({ "title": "Init owner control center check" }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(created.status(), 200, "with_policy={with_policy}");
+        let tid = json_body(created).await["id"].as_i64().unwrap();
+
+        let assigned = hub
+            .send(post_json(
+                "/api/tools/task_update",
+                &json!({ "id": tid, "next_owner": "builder-1" }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(assigned.status(), 200, "with_policy={with_policy}");
+
+        // Message (message_send)
+        let messaged = hub
+            .send(post_json(
+                "/api/tools/message_send",
+                &json!({
+                    "act": "request",
+                    "to_agent": "builder-1",
+                    "body": "Checking Control Center message path.",
+                }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(messaged.status(), 200, "with_policy={with_policy}");
+
+        // Start (dispatch_task + self-approve + launch with review_on_finish)
+        hub.state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                    rusqlite::params![workspace.display().to_string(), tid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let start_args = json!({
+            "task_id": tid,
+            "agent": "builder-1",
+            "harness": "echo",
+            "review_on_finish": true,
+        });
+
+        let run1 = run_once(&hub, &headers, tid, &start_args, 1).await;
+
+        // Send back (coordination_manage: task_review_send_back)
+        let sent_back = hub
+            .send(post_json(
+                "/api/tools/coordination_manage",
+                &json!({
+                    "action": "task_review_send_back",
+                    "params": {
+                        "task_id": tid,
+                        "run_id": run1,
+                        "review_generation": 1,
+                        "note": "Please verify one more detail.",
+                    },
+                }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(sent_back.status(), 200, "with_policy={with_policy}");
+        let sb_body = json_body(sent_back).await;
+        assert_eq!(sb_body["status"], "open", "{sb_body}");
+        assert_eq!(sb_body["review_generation"], 2, "{sb_body}");
+
+        // Second run + Accept (coordination_manage: task_review_accept)
+        let run2 = run_once(&hub, &headers, tid, &start_args, 3).await;
+        let accepted = hub
+            .send(post_json(
+                "/api/tools/coordination_manage",
+                &json!({
+                    "action": "task_review_accept",
+                    "params": {
+                        "task_id": tid,
+                        "run_id": run2,
+                        "review_generation": 3,
+                    },
+                }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(accepted.status(), 200, "with_policy={with_policy}");
+        let acc_body = json_body(accepted).await;
+        assert_eq!(acc_body["status"], "done", "{acc_body}");
+        assert_eq!(acc_body["review_generation"], 4, "{acc_body}");
+    }
+
+    // Existing install still on `[profiles] operator = "operator"` (with policy_file
+    // configured): not rewritten, `/api/session` advertises the narrower capability
+    // map so the UI can warn before the click, and the backend refuses each
+    // restricted action with 403.
     let op_home = dir.path().join("legacy-operator-home");
     std::fs::create_dir_all(&op_home).unwrap();
-    let op_toml = init_toml
-        .replace(&home.display().to_string(), &op_home.display().to_string())
+    std::fs::write(op_home.join("policy.yaml"), starter_policy).unwrap();
+    let op_toml = last_init_toml
+        .replace(&last_home.display().to_string(), &op_home.display().to_string())
         .replace("\"operator\" = \"coordinator\"", "\"operator\" = \"operator\"");
     let op_cfg_path = op_home.join("config.toml");
     std::fs::write(&op_cfg_path, &op_toml).unwrap();
