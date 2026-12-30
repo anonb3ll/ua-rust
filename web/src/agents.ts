@@ -47,6 +47,14 @@ export const RECENT_DONE_WINDOW_DAYS = 7;
 export const DONE_TASKS_LIMIT = 1000;
 export const DONE_TASKS_STALE_MS = 5 * 60_000;
 
+export interface NodeRepoRow {
+  name?: string | null;
+  path?: string | null;
+  realpath?: string | null;
+  root?: string | null;
+  root_realpath?: string | null;
+}
+
 export interface NodeRow {
   node: string;
   agent?: string | null;
@@ -55,6 +63,15 @@ export interface NodeRow {
   backends?: string[] | null;
   detail?: string | null;
   worktree_roots?: string[] | null;
+  repos?: NodeRepoRow[] | null;
+}
+
+export interface OwnedNodeRepo {
+  name: string;
+  path: string;
+  realpath: string;
+  root: string;
+  rootRealpath: string;
 }
 
 export interface OwnedNodeInfo {
@@ -62,8 +79,12 @@ export interface OwnedNodeInfo {
   status: string;
   live: boolean;
   runnableBackends: string[];
+  /** Node list detail level (`"full"` vs `"summary"`). */
+  detail: "full" | "summary" | null;
   /** Configured node worktree roots when returned by `node_list` (`detail: "full"`), else `null`. */
   worktreeRoots: string[] | null;
+  /** Validated repos reported by `node_list` (`detail: "full"`), excluding root-escaping symlinks, else `null`. */
+  repos: OwnedNodeRepo[] | null;
 }
 
 export type DispatchStopState = NonNullable<ReturnType<typeof dispatchStop>>;
@@ -1024,15 +1045,60 @@ function ownedNodesForAgent(
     if (asText(n.agent) !== label) continue;
     const nodeName = asText(n.node).trim();
     if (!nodeName) continue;
-    const roots = Array.isArray(n.worktree_roots)
-      ? n.worktree_roots.map((r) => asText(r).trim()).filter(Boolean)
-      : null;
+    const rawDetail = asText(n.detail).trim().toLowerCase();
+    const detail: OwnedNodeInfo["detail"] =
+      rawDetail === "full" || rawDetail === "summary" ? rawDetail : null;
+    const isSummary = detail === "summary";
+    const roots =
+      !isSummary && Array.isArray(n.worktree_roots)
+        ? n.worktree_roots
+            .map((r) => asText(r).trim())
+            .filter((r) => isSafeAbsolutePosixPath(r))
+            .map((r) => normalizePosixPath(r))
+        : null;
+    const repos: OwnedNodeRepo[] | null =
+      !isSummary && roots !== null && Array.isArray(n.repos)
+        ? (() => {
+            const list: OwnedNodeRepo[] = [];
+            for (const r of n.repos) {
+              const name = asText(r?.name).trim();
+              const rawPath = asText(r?.path).trim();
+              const rawReal = asText(r?.realpath).trim();
+              const rawRoot = asText(r?.root).trim();
+              const rawRootReal = asText(r?.root_realpath).trim();
+              if (
+                !name ||
+                !isSafeAbsolutePosixPath(rawPath) ||
+                !isSafeAbsolutePosixPath(rawReal) ||
+                !isSafeAbsolutePosixPath(rawRoot) ||
+                !isSafeAbsolutePosixPath(rawRootReal)
+              ) {
+                continue;
+              }
+              const path = normalizePosixPath(rawPath);
+              const realpath = normalizePosixPath(rawReal);
+              const root = normalizePosixPath(rawRoot);
+              const rootRealpath = normalizePosixPath(rawRootReal);
+              // Exclude any repo whose realpath escapes its reported root_realpath.
+              if (!isPosixPathInside(realpath, rootRealpath)) {
+                continue;
+              }
+              if (!roots.some((wr) => isPosixPathInside(path, wr) || isPosixPathInside(realpath, wr))) {
+                continue;
+              }
+              list.push({ name, path, realpath, root, rootRealpath });
+            }
+            return list;
+          })()
+        : null;
     out.push({
       node: nodeName,
       status: asText(n.status).trim() || (isTruthy(n.live) ? "live" : "offline"),
       live: isNodeLive(n),
       runnableBackends: runnableBackends(n),
+      detail,
       worktreeRoots: roots,
+      repos,
     });
   }
   out.sort((a, b) => {
@@ -1598,12 +1664,83 @@ export function isPosixPathInside(candidate: string, root: string): boolean {
   return normCandidate === normRoot || normCandidate.startsWith(`${normRoot}/`);
 }
 
+export interface StartFolderOption {
+  value: string;
+  label: string;
+  kind: "task" | "repo" | "root";
+}
+
+export interface StartFolderChoices {
+  options: StartFolderOption[];
+  hasFullNodeDetail: boolean;
+  /** Normalized existing `task.worktree_path` when it is a safe absolute POSIX path. */
+  existingTaskPath: string | null;
+  /** True when `existingTaskPath` is valid for the selected node (inside roots when full detail is available). */
+  existingTaskPathValid: boolean;
+}
+
+/**
+ * Build the strict select-only folder options for the Agents Start form (`#3482`):
+ * 1. The task's existing valid `worktree_path` (when present and inside the node's roots).
+ * 2. The node's reported valid `repos` (already filtered so `realpath` stays inside `root_realpath`).
+ * 3. The node's reported `worktree_roots`.
+ *
+ * When `node_list` returned summary detail (`worktreeRoots === null`), returns ONLY
+ * the task's existing valid `worktree_path` so the form fails closed if none exists.
+ */
+export function buildStartFolderChoices(
+  node: OwnedNodeInfo | null,
+  taskWorktreePath: string | null | undefined,
+): StartFolderChoices {
+  const rawTaskPath = asText(taskWorktreePath);
+  const existingTaskPath =
+    rawTaskPath && rawTaskPath === rawTaskPath.trim() && isSafeAbsolutePosixPath(rawTaskPath)
+      ? normalizePosixPath(rawTaskPath)
+      : null;
+
+  const hasFullNodeDetail = node !== null && node.worktreeRoots !== null;
+  const existingTaskPathValid =
+    existingTaskPath !== null &&
+    (node === null ||
+      node.worktreeRoots === null ||
+      node.worktreeRoots.some((r) => isPosixPathInside(existingTaskPath, r)));
+
+  const options: StartFolderOption[] = [];
+  const seen = new Set<string>();
+  const add = (value: string, label: string, kind: StartFolderOption["kind"]) => {
+    const norm = normalizePosixPath(value);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    options.push({ value: norm, label, kind });
+  };
+
+  if (existingTaskPath && existingTaskPathValid) {
+    add(existingTaskPath, `Task folder — ${existingTaskPath}`, "task");
+  }
+  if (node && node.worktreeRoots !== null) {
+    for (const repo of node.repos ?? []) {
+      add(repo.path, `${repo.name} — ${repo.path}`, "repo");
+    }
+    for (const root of node.worktreeRoots) {
+      add(root, `Root — ${root}`, "root");
+    }
+  }
+
+  return {
+    options,
+    hasFullNodeDetail,
+    existingTaskPath,
+    existingTaskPathValid,
+  };
+}
+
 /** Exact `dispatch_task` arguments accepted by `TaskArgs` (`#[serde(deny_unknown_fields)]`). */
 export interface DispatchTaskArgs {
   task_id: number;
   agent: string;
   node: string;
   backend: string;
+  node_cwd?: string;
   prompt?: string;
   node_timeout_s?: number;
   review_on_finish?: boolean;
@@ -1613,8 +1750,10 @@ export interface FrozenDispatchRequest {
   /** Client-only attempt key for double-click / async correlation; never sent to `dispatch_task`. */
   attemptKey: string;
   args: DispatchTaskArgs;
-  /** Normalized absolute `task.worktree_path` checked before parking. */
+  /** Normalized absolute folder chosen in Start (or existing task worktree_path) checked before parking. */
   intendedCwd: string;
+  /** Task's previous `worktree_path` before confirmation, when different from `intendedCwd`. */
+  replacesWorktreePath?: string | null;
   taskTitle: string;
 }
 
@@ -1625,6 +1764,7 @@ export interface BoundNodeDispatch {
   node: string;
   backend: string;
   nodeCwd: string;
+  cwdRealpath: string | null;
   nodeTimeoutS: number;
   promptSource: "task" | "args";
   promptSha256: string;
@@ -1732,6 +1872,7 @@ export function parseBoundNodeDispatch(
     node: node.trim(),
     backend: backend.trim(),
     nodeCwd: node_cwd.trim(),
+    cwdRealpath: isNonEmptyString(p.cwd_realpath) ? p.cwd_realpath.trim() : null,
     nodeTimeoutS: node_timeout_s,
     promptSource: prompt_source,
     promptSha256: prompt_sha256,
@@ -1743,8 +1884,9 @@ export function parseBoundNodeDispatch(
 /**
  * Validate the hub-stored approval against the frozen Start request before
  * permitting Confirm. Explicitly catches silent `node_cwd` fallbacks to generic
- * worktree roots (`dispatch/tools.rs:616-663`), backend/node/agent/task drift,
- * incomplete payloads, and server-side approver refusals.
+ * worktree roots (`dispatch/tools.rs`), chosen-folder drift (`#3482`),
+ * backend/node/agent/task drift, incomplete payloads, and server-side approver
+ * refusals.
  */
 export function validateParkedDispatch(
   detail: ApprovalDetailResponse,
@@ -1770,15 +1912,15 @@ export function validateParkedDispatch(
     );
   } else {
     const parkedCwd = normalizePosixPath(bound.nodeCwd);
-    const expectedCwd = normalizePosixPath(request.intendedCwd);
+    const expectedCwd = normalizePosixPath(request.args.node_cwd ?? request.intendedCwd);
     if (parkedCwd !== expectedCwd) {
       const hitGenericRoot = Boolean(
         targetNode?.worktreeRoots?.some((r) => normalizePosixPath(r) === parkedCwd),
       );
       blockingIssues.push(
         hitGenericRoot
-          ? `Working directory mismatch: task #${request.args.task_id} is assigned to ${expectedCwd}, but the hub parked the node root ${parkedCwd}. Withdraw this request and fix the task or node worktree before starting.`
-          : `Working directory mismatch: task #${request.args.task_id} is assigned to ${expectedCwd}, but the hub parked ${parkedCwd}. Withdraw this request and verify the assigned worktree before starting.`,
+          ? `Working directory mismatch: requested folder ${expectedCwd} for task #${request.args.task_id}, but the hub parked the node root ${parkedCwd}. Withdraw this request and verify the chosen folder before starting.`
+          : `Working directory mismatch: requested folder ${expectedCwd} for task #${request.args.task_id}, but the hub parked ${parkedCwd}. Withdraw this request and verify the chosen folder before starting.`,
       );
     }
     if (bound.node !== request.args.node) {

@@ -57,6 +57,12 @@ pub struct TaskArgs {
     /// Wall-clock limit on the node, 1-21600 seconds (default 3600). Only with `node`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_timeout_s: Option<i64>,
+    /// Working directory on the remote node (must be an absolute, `..`-free,
+    /// NUL-free POSIX path inside one of the node's reported existing
+    /// `worktree_roots`). Only with `node`. When approved and started, persisted
+    /// onto `tasks.worktree_path` in the approval-consuming transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_cwd: Option<String>,
     /// When true, a `finished` outcome moves the task into `waiting_review` for
     /// a verified human reviewer (instead of marking it `done`) until accepted
     /// or sent back (`#3468` A4). Defaults to `false` for existing callers.
@@ -362,6 +368,11 @@ fn check_task_free(
 }
 
 /// Point the task at the run and claim it for the agent.
+///
+/// `approved_node_cwd` is supplied ONLY inside the approval-consuming
+/// `dispatch_task` transaction when the approved call carried an explicit
+/// `node_cwd` (`#3482`). `dispatch_resume` MUST pass `None` so resuming a run
+/// never rewrites `tasks.worktree_path`.
 fn bind_task(
     tx: &rusqlite::Connection,
     org: &str,
@@ -369,12 +380,14 @@ fn bind_task(
     run_id: &str,
     agent: &str,
     lease: &str,
+    approved_node_cwd: Option<&str>,
 ) -> UaResult<()> {
     tx.execute(
         "UPDATE tasks SET claimed_by = ?2, claimed_at = ?3, lock_expires_at = ?4, current_run_id = ?5, \
-         current_run_agent = ?2, status = CASE WHEN status = 'open' THEN 'doing' ELSE status END, updated_at = ?6 \
+         current_run_agent = ?2, status = CASE WHEN status = 'open' THEN 'doing' ELSE status END, \
+         worktree_path = COALESCE(?8, worktree_path), updated_at = ?6 \
          WHERE id = ?1 AND org_id = ?7",
-        params![task_id, agent, now(), lease, run_id, next_revision(None), org],
+        params![task_id, agent, now(), lease, run_id, next_revision(None), org, approved_node_cwd],
     )?;
     Ok(())
 }
@@ -402,8 +415,15 @@ fn expect_one_link(n: usize, run_id: &str) -> UaResult<()> {
 // dispatch_task
 // ---------------------------------------------------------------------------
 
-/// Argument keys of a `dispatch_task` approval payload; the rest of the
-/// payload is the binding resolved from them.
+/// Argument keys of a `dispatch_task` approval payload that identify "the same
+/// call" when checking for a stale pass; the rest of the payload is the binding
+/// resolved from them (`BOUND_KEYS`).
+///
+/// `node_cwd` stays in `BOUND_KEYS` (not `ARG_KEYS`) so that both changing
+/// `tasks.worktree_path` behind an omitted `node_cwd` AND changing an explicit
+/// `node_cwd` (or a matched repo's `cwd_realpath`) invalidate a prior approved
+/// pass with `approval_binding_changed` instead of silently parking an
+/// unrelated approval (`#3482`).
 const ARG_KEYS: [&str; 10] = [
     "task_id",
     "agent",
@@ -416,8 +436,9 @@ const ARG_KEYS: [&str; 10] = [
     "review_on_finish",
     "reviewer_user_id",
 ];
-const BOUND_KEYS: [&str; 20] = [
+const BOUND_KEYS: [&str; 21] = [
     "node_cwd",
+    "cwd_realpath",
     "env_sha256",
     "env_denylist",
     "program",
@@ -618,11 +639,82 @@ enum Gated {
     Blocked(UaError),
 }
 
+/// Normalize an already-validated absolute POSIX path by collapsing duplicate
+/// slashes and stripping any trailing slash (preserving `"/"`).
+fn normalize_posix_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// Validate a safe absolute POSIX path (no leading/trailing whitespace, no NUL
+/// or control bytes, no `.` or `..` segments, at most 4096 chars).
+fn validate_safe_posix_path(field: &str, raw: &str) -> UaResult<String> {
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(UaError::invalid(format!("{field} must not be blank or have surrounding whitespace")));
+    }
+    if raw.chars().count() > 4096 {
+        return Err(UaError::invalid(format!("{field} must be at most 4096 characters")));
+    }
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UaError::invalid(format!("{field} must not contain NUL or control characters")));
+    }
+    if !raw.starts_with('/') {
+        return Err(UaError::invalid(format!("{field} must be an absolute POSIX path")));
+    }
+    if raw.split('/').any(|c| c == "." || c == "..") {
+        return Err(UaError::invalid(format!("{field} must not contain '.' or '..' segments")));
+    }
+    Ok(normalize_posix_path(raw))
+}
+
+fn posix_path_inside(candidate: &str, root: &str) -> bool {
+    if !candidate.starts_with('/')
+        || !root.starts_with('/')
+        || candidate.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || root.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || candidate.split('/').any(|c| c == "..")
+        || root.split('/').any(|c| c == "..")
+    {
+        return false;
+    }
+    let parts =
+        |s: &str| s.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect::<Vec<_>>();
+    parts(candidate).starts_with(&parts(root))
+}
+
 /// The node a run is routed to: registered in the dispatcher's organization
 /// `org` (another organization's node answers as unregistered), in service,
-/// owned by the run's agent and advertising the backend; the backend, and
-/// the working directory on the node (the task's worktree when it lies
-/// under one of the node's roots, else the node's first existing root).
+/// owned by the run's agent and advertising the backend; the backend; the
+/// working directory on the node; and (when an explicit `node_cwd` matches a
+/// reported repo on the node) the verified `cwd_realpath`.
+///
+/// When `node_cwd` is supplied (`#3482`), it must be a safe absolute POSIX path
+/// inside one of the node's reported existing `worktree_roots` (failing closed
+/// rather than falling back to a generic root). If it matches a reported repo's
+/// `path` or `realpath`, `repo.realpath` is checked to lie inside
+/// `repo.root_realpath` and the node's existing roots, and bound as
+/// `cwd_realpath` for the node's `cwd_realpath_changed` check. For any other
+/// in-root path (such as a `.worktrees/<task>` folder or root itself), no
+/// `cwd_realpath` is bound; the node's own root check on the resolved path
+/// (`cwd_outside_worktree_roots`) is the guard. When `node_cwd` is omitted,
+/// existing resolution (`task.worktree_path` if inside roots, else first
+/// existing root, `cwd_realpath = None`) is preserved unchanged.
+#[allow(clippy::too_many_arguments)]
 fn node_route(
     tx: &rusqlite::Connection,
     cfg: &ua_core::Config,
@@ -630,8 +722,9 @@ fn node_route(
     node: &str,
     agent: &str,
     backend: Option<&str>,
+    explicit_cwd: Option<&str>,
     task: &Map<String, Value>,
-) -> UaResult<(node_queue::NodeRow, String, String)> {
+) -> UaResult<(node_queue::NodeRow, String, String, Option<String>)> {
     let name = super::super::nodes::validate_node_name(node)?;
     let Some(row) = node_queue::load_node(tx, org, &name)? else {
         return Err(UaError::not_found(format!("node {name:?} is not registered")));
@@ -654,39 +747,102 @@ fn node_route(
     if matches!(backend.as_str(), "acceptance" | "command") {
         return Err(UaError::invalid("a dispatch run cannot use the acceptance or command backend"));
     }
-    let roots: Vec<(String, bool)> = row
+    // Each existing root records (preferred realpath-or-path, optional distinct raw path).
+    let roots: Vec<(String, Option<String>, bool)> = row
         .facts
         .get("worktree_roots")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(|r| {
-                    let path = r.get("realpath").or_else(|| r.get("path")).and_then(Value::as_str)?;
-                    Some((path.to_string(), r.get("exists") != Some(&json!(false))))
+                    let real = r.get("realpath").and_then(Value::as_str).map(str::to_string);
+                    let raw = r.get("path").and_then(Value::as_str).map(str::to_string);
+                    let primary = real.or_else(|| raw.clone())?;
+                    Some((primary, raw, r.get("exists") != Some(&json!(false))))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let inside = |p: &str, root: &str| {
-        let parts = |s: &str| {
-            s.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect::<Vec<_>>()
-        };
-        p.starts_with('/') && !p.split('/').any(|c| c == "..") && parts(p).starts_with(&parts(root))
+    let inside_existing_root = |p: &str| {
+        roots.iter().any(|(primary, raw, exists)| {
+            *exists
+                && (posix_path_inside(p, primary) || raw.as_deref().is_some_and(|r| posix_path_inside(p, r)))
+        })
     };
-    let worktree = str_field(task, "worktree_path");
-    let cwd = worktree
-        .filter(|w| roots.iter().any(|(r, exists)| *exists && inside(w, r)))
-        .map(str::to_string)
-        .or_else(|| roots.iter().find(|(_, exists)| *exists).map(|(r, _)| r.clone()))
-        .ok_or_else(|| {
-            UaError::conflict_code(
-                "node_no_worktree_root",
-                format!("node {name:?} reports no usable worktree root"),
-            )
-        })?;
-    let probe = node_queue::validate_new(&name, &backend, "probe", &cwd, None, None, None, None, None, None)?;
+    let inside_existing_root_realpath =
+        |p: &str| roots.iter().any(|(primary, _, exists)| *exists && posix_path_inside(p, primary));
+
+    let (cwd, cwd_realpath) = match explicit_cwd {
+        Some(raw_cwd) => {
+            let cwd = validate_safe_posix_path("node_cwd", raw_cwd)?;
+            if !inside_existing_root(&cwd) {
+                return Err(UaError::invalid(format!(
+                    "node_cwd {cwd:?} is outside node {name:?}'s reported existing worktree_roots"
+                )));
+            }
+            let mut matched_realpath: Option<String> = None;
+            if let Some(repos) = row.facts.get("repos").and_then(Value::as_array) {
+                for repo in repos {
+                    let Some(m) = repo.as_object() else { continue };
+                    let r_path = m.get("path").and_then(Value::as_str).map(normalize_posix_path);
+                    let r_real = m.get("realpath").and_then(Value::as_str).map(normalize_posix_path);
+                    let matches_repo =
+                        r_path.as_deref() == Some(cwd.as_str()) || r_real.as_deref() == Some(cwd.as_str());
+                    if !matches_repo {
+                        continue;
+                    }
+                    let Some(raw_real) = m.get("realpath").and_then(Value::as_str) else {
+                        return Err(UaError::invalid(format!(
+                            "reported repo for node_cwd {cwd:?} is missing realpath"
+                        )));
+                    };
+                    let real = validate_safe_posix_path("repo.realpath", raw_real)?;
+                    let Some(raw_root_real) = m.get("root_realpath").and_then(Value::as_str) else {
+                        return Err(UaError::invalid(format!(
+                            "reported repo for node_cwd {cwd:?} is missing root_realpath"
+                        )));
+                    };
+                    let root_real = validate_safe_posix_path("repo.root_realpath", raw_root_real)?;
+                    if !posix_path_inside(&real, &root_real) || !inside_existing_root_realpath(&real) {
+                        return Err(UaError::invalid(format!(
+                            "reported repo realpath {real:?} for node_cwd {cwd:?} escapes worktree root {root_real:?}"
+                        )));
+                    }
+                    matched_realpath = Some(real);
+                    break;
+                }
+            }
+            (cwd, matched_realpath)
+        }
+        None => {
+            let worktree = str_field(task, "worktree_path");
+            let cwd = worktree
+                .filter(|w| inside_existing_root(w))
+                .map(str::to_string)
+                .or_else(|| roots.iter().find(|(_, _, exists)| *exists).map(|(r, _, _)| r.clone()))
+                .ok_or_else(|| {
+                    UaError::conflict_code(
+                        "node_no_worktree_root",
+                        format!("node {name:?} reports no usable worktree root"),
+                    )
+                })?;
+            (cwd, None)
+        }
+    };
+    let probe = node_queue::validate_new(
+        &name,
+        &backend,
+        "probe",
+        &cwd,
+        cwd_realpath.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
     node_queue::accepting_node(tx, cfg, org, &probe)?;
-    Ok((row, backend, cwd))
+    Ok((row, backend, cwd, cwd_realpath))
 }
 
 /// Queue the run's node work item and mark the run launched, linked to it.
@@ -700,6 +856,7 @@ fn route_to_node(
     row: &node_queue::NodeRow,
     backend: &str,
     cwd: &str,
+    cwd_realpath: Option<String>,
     prompt: &str,
     timeout_s: i64,
 ) -> UaResult<Value> {
@@ -710,7 +867,7 @@ fn route_to_node(
         backend,
         prompt,
         cwd,
-        None,
+        cwd_realpath,
         None,
         None,
         Some(timeout_s),
@@ -796,11 +953,14 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
     }
     let node = a.node.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    if node.is_none() && (a.backend.is_some() || a.node_timeout_s.is_some()) {
-        return Err(UaError::invalid("backend and node_timeout_s apply only with node"));
+    if node.is_none() && (a.backend.is_some() || a.node_timeout_s.is_some() || a.node_cwd.is_some()) {
+        return Err(UaError::invalid("backend, node_timeout_s and node_cwd apply only with node"));
     }
     if node.is_some() && harness.is_some() {
         return Err(UaError::invalid("a run goes to a local harness or to a node, not both"));
+    }
+    if let Some(raw_cwd) = a.node_cwd.as_deref() {
+        validate_safe_posix_path("node_cwd", raw_cwd)?;
     }
     let node_timeout = a.node_timeout_s.unwrap_or(node_queue::DEFAULT_TIMEOUT_S);
     if !(1..=node_queue::MAX_TIMEOUT_S).contains(&node_timeout) {
@@ -892,13 +1052,22 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             };
             let route = match &node {
                 None => None,
-                Some(n) => Some(node_route(tx, hub.cfg(), &caller.org_id, n, &ag, a.backend.as_deref(), &task)?),
+                Some(n) => Some(node_route(
+                    tx,
+                    hub.cfg(),
+                    &caller.org_id,
+                    n,
+                    &ag,
+                    a.backend.as_deref(),
+                    a.node_cwd.as_deref(),
+                    &task,
+                )?),
             };
             let run_id = derive_run_id(tx, &caller.org_id, tid, &ag)?;
             let (prompt, source) = match &a.prompt {
                 Some(p) => (p.clone(), "args"),
                 None => match &route {
-                    Some((row, _, _)) => (node_prompt(tid, &task, &notes, &run_id, &row.node), "task"),
+                    Some((row, _, _, _)) => (node_prompt(tid, &task, &notes, &run_id, &row.node), "task"),
                     None => (default_prompt(tid, &task, &notes, &run_id), "task"),
                 },
             };
@@ -1011,10 +1180,13 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             if let Some(from) = &rerouted_from {
                 payload["rerouted_from"] = from.clone();
             }
-            if let Some((row, backend, cwd)) = &route {
+            if let Some((row, backend, cwd, cwd_realpath)) = &route {
                 payload["node"] = json!(row.node);
                 payload["backend"] = json!(backend);
                 payload["node_cwd"] = json!(cwd);
+                if let Some(rp) = cwd_realpath {
+                    payload["cwd_realpath"] = json!(rp);
+                }
                 payload["node_timeout_s"] = json!(node_timeout);
             }
             match &a.prompt {
@@ -1084,7 +1256,9 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 ],
             )?;
             ua_store::task_review::set_run_review_config(tx, &caller.org_id, &run_id, &review_cfg)?;
-            bind_task(tx, &caller.org_id, tid, &run_id, &ag, &lease_at)?;
+            let approved_node_cwd =
+                if a.node_cwd.is_some() { route.as_ref().map(|(_, _, cwd, _)| cwd.as_str()) } else { None };
+            bind_task(tx, &caller.org_id, tid, &run_id, &ag, &lease_at, approved_node_cwd)?;
             ua_store::task_review::clear_waiting_review_on_dispatch(tx, &caller.org_id, tid)?;
             link_approval_id(tx, &caller.org_id, approval_id, &run_id)?;
             record_transition(
@@ -1095,8 +1269,20 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 &caller.label,
                 json!({ "approval_id": approval_id }),
             )?;
-            if let Some((row, backend, cwd)) = route {
-                let out = route_to_node(tx, &hub, &caller, &run_id, tid, &row, &backend, &cwd, &prompt, node_timeout)?;
+            if let Some((row, backend, cwd, cwd_realpath)) = route {
+                let out = route_to_node(
+                    tx,
+                    &hub,
+                    &caller,
+                    &run_id,
+                    tid,
+                    &row,
+                    &backend,
+                    &cwd,
+                    cwd_realpath,
+                    &prompt,
+                    node_timeout,
+                )?;
                 return Ok(Gated::Routed(out, budget_warnings));
             }
             let program = payload["program"].as_str().map(PathBuf::from);
@@ -2029,7 +2215,8 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
             if let Err(why) = transition(tx, &run, edge)? {
                 return Err(UaError::conflict(format!("dispatch resume failed: {why}")));
             }
-            bind_task(tx, &caller.org_id, run.task_id, &rid2, &run.agent_label, &lease_at)?;
+            // Resume MUST NOT rewrite tasks.worktree_path (`#3482` ruling 1686).
+            bind_task(tx, &caller.org_id, run.task_id, &rid2, &run.agent_label, &lease_at, None)?;
             link_approval_id(tx, &caller.org_id, approval_id, &rid2)?;
             record_transition(
                 tx,

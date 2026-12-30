@@ -239,12 +239,14 @@ pub fn owner_review_state_in_tasks(
 }
 
 /// Transition a non-terminal task to `waiting_review` when a `review_on_finish`
-/// run finishes cleanly: leaves `completed_at` untouched, records
-/// `waiting_review_run_id`, bumps `review_generation` and `ownership_generation`,
-/// sets `next_owner` to `reviewer_label` (never the worker from A2), updates
-/// `evidence_ref` when `evidence` is present, appends the awaiting-review note
-/// to `tasks.notes` (matching the non-review finish path), and sets
-/// `waiting_on`. Returns the new `review_generation` if the task row was updated.
+/// run finishes cleanly: leaves `completed_at` untouched, clears `archived_at`
+/// (so an archive during an in-flight run never hides the pending review from
+/// `needs_you`), records `waiting_review_run_id`, bumps `review_generation` and
+/// `ownership_generation`, sets `next_owner` to `reviewer_label` (never the
+/// worker from A2), updates `evidence_ref` when `evidence` is present, appends
+/// the awaiting-review note to `tasks.notes` (matching the non-review finish
+/// path), and sets `waiting_on`. Returns the new `review_generation` if the
+/// task row was updated.
 #[allow(clippy::too_many_arguments)]
 pub fn enter_waiting_review(
     tx: &WriteTx<'_>,
@@ -260,6 +262,7 @@ pub fn enter_waiting_review(
     let changed = tx.execute(
         "UPDATE tasks SET \
             status = 'waiting_review', \
+            archived_at = NULL, \
             updated_at = ?3, \
             waiting_review_run_id = ?4, \
             review_generation = review_generation + 1, \

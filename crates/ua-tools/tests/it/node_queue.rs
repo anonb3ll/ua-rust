@@ -1910,3 +1910,284 @@ async fn register_advertises_claim_op_feature_and_disposition_fields() {
     assert_eq!(rec_done["claim_op"]["executable"], false);
     assert_eq!(rec_done["item"], Value::Null);
 }
+
+#[tokio::test]
+async fn node_cwd_validation_refuses_without_node_with_harness_outside_roots_traversal_and_symlink_escape() {
+    let h = H::new();
+    h.ok(
+        &device(),
+        "node_register",
+        json!({
+            "node": NODE,
+            "facts": {
+                "backends": ["codex"],
+                "node_features": ["cwd_realpath"],
+                "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work", "exists": true }],
+                "repos": [
+                    {
+                        "name": "good-repo",
+                        "path": "/srv/work/good-repo",
+                        "realpath": "/srv/work/good-repo",
+                        "root": "/srv/work",
+                        "root_realpath": "/srv/work"
+                    },
+                    {
+                        "name": "escaped-symlink",
+                        "path": "/srv/work/escaped-symlink",
+                        "realpath": "/etc/secret",
+                        "root": "/srv/work",
+                        "root_realpath": "/srv/work"
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    let tid = h.ok(&device(), "task_add", json!({ "title": "Folder picker validation" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let builder = device();
+
+    // 1. node_cwd without node is refused.
+    let e = h
+        .err(
+            &builder,
+            "dispatch_task",
+            json!({ "task_id": tid, "agent": builder.label, "node_cwd": "/srv/work/good-repo" }),
+        )
+        .await;
+    assert!(matches!(e, UaError::InvalidArgument(_)), "without node: {e:?}");
+
+    // 2. node_cwd with harness is refused (both without node and with node).
+    let e = h
+        .err(
+            &builder,
+            "dispatch_task",
+            json!({
+                "task_id": tid, "agent": builder.label, "harness": "missing",
+                "node_cwd": "/srv/work/good-repo"
+            }),
+        )
+        .await;
+    assert!(matches!(e, UaError::InvalidArgument(_)), "with harness: {e:?}");
+
+    // 3. Invalid paths, traversals, NUL, and outside-root paths (including sibling prefix) fail closed.
+    for bad in [
+        "",
+        "   ",
+        " /srv/work/good-repo",
+        "relative/path",
+        "/srv/work/../etc",
+        "/srv/work/./good-repo",
+        "/srv/work/bad\0path",
+        "/etc/passwd",
+        "/srv/work-other/good-repo",
+    ] {
+        let e = h
+            .err(
+                &builder,
+                "dispatch_task",
+                json!({
+                    "task_id": tid, "agent": builder.label, "node": NODE, "node_cwd": bad
+                }),
+            )
+            .await;
+        assert!(matches!(e, UaError::InvalidArgument(_)), "bad={bad:?}: {e:?}");
+    }
+
+    // 4. Reported repo whose realpath escapes root_realpath is refused by the hub.
+    let e = h
+        .err(
+            &builder,
+            "dispatch_task",
+            json!({
+                "task_id": tid, "agent": builder.label, "node": NODE, "node_cwd": "/srv/work/escaped-symlink"
+            }),
+        )
+        .await;
+    assert!(matches!(e, UaError::InvalidArgument(_)), "symlink escape repo: {e:?}");
+    assert!(e.to_string().contains("escapes"), "{e}");
+
+    // 5. Denied approval leaves tasks.worktree_path completely untouched (NULL).
+    let deny_args = json!({
+        "task_id": tid, "agent": builder.label, "node": NODE, "node_cwd": "/srv/work/good-repo"
+    });
+    let aid = h.park(&builder, "dispatch_task", &deny_args).await;
+    assert!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")).is_null());
+    h.ok(&human(), "approval_resolve", json!({ "id": aid, "decision": "deny", "reason": "no" })).await;
+    let e_denied = h.err(&builder, "dispatch_task", deny_args).await;
+    assert_eq!(reason(&e_denied), "approval_denied");
+    assert!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")).is_null());
+}
+
+#[tokio::test]
+async fn node_cwd_repo_binds_cwd_realpath_persists_only_on_approval_consume_and_rejects_folder_change() {
+    let h = H::new();
+    h.ok(
+        &device(),
+        "node_register",
+        json!({
+            "node": NODE,
+            "facts": {
+                "backends": ["codex"],
+                "node_features": ["cwd_realpath"],
+                "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work", "exists": true }],
+                "repos": [
+                    {
+                        "name": "ua-rust",
+                        "path": "/srv/work/ua-rust",
+                        "realpath": "/srv/work/ua-rust",
+                        "root": "/srv/work",
+                        "root_realpath": "/srv/work"
+                    },
+                    {
+                        "name": "ua-cloud",
+                        "path": "/srv/work/ua-cloud",
+                        "realpath": "/srv/work/ua-cloud",
+                        "root": "/srv/work",
+                        "root_realpath": "/srv/work"
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    let tid = h.ok(&device(), "task_add", json!({ "title": "Start without prior worktree" })).await["id"]
+        .as_i64()
+        .unwrap();
+    assert!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")).is_null());
+
+    let builder = device();
+    let args_a = json!({
+        "task_id": tid,
+        "agent": builder.label,
+        "node": NODE,
+        "backend": "codex",
+        "node_cwd": "/srv/work/ua-rust",
+        "prompt": "inspect repo",
+    });
+
+    // Park approval for ua-rust -> binds node_cwd + cwd_realpath, does NOT write tasks.worktree_path.
+    let aid_a = h.park(&builder, "dispatch_task", &args_a).await;
+    let p_a = h.approval_payload(aid_a);
+    assert_eq!(p_a["node_cwd"], "/srv/work/ua-rust");
+    assert_eq!(p_a["cwd_realpath"], "/srv/work/ua-rust");
+    assert!(
+        h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")).is_null(),
+        "parking a pending approval must not persist worktree_path"
+    );
+
+    // Approve aid_a, then attempt to dispatch with a DIFFERENT node_cwd -> approval_binding_changed!
+    h.ok(&human(), "approval_resolve", json!({ "id": aid_a, "decision": "approve" })).await;
+    let args_b = json!({
+        "task_id": tid,
+        "agent": builder.label,
+        "node": NODE,
+        "backend": "codex",
+        "node_cwd": "/srv/work/ua-cloud",
+        "prompt": "inspect repo",
+    });
+    let err_changed = h.err(&builder, "dispatch_task", args_b.clone()).await;
+    assert_eq!(reason(&err_changed), "approval_binding_changed", "{err_changed:?}");
+    assert!(err_changed.to_string().contains("node_cwd"), "{err_changed}");
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM dispatch_runs"), 0);
+    assert!(
+        h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")).is_null(),
+        "refused folder-change dispatch must not persist worktree_path"
+    );
+
+    // Approve the freshly parked approval for ua-cloud and execute -> persists worktree_path & queues cwd_realpath.
+    let aid_b = h
+        .scalar("SELECT id FROM approvals WHERE tool = 'dispatch_task' AND status = 'pending' ORDER BY id DESC LIMIT 1")
+        .as_i64()
+        .unwrap();
+    let p_b = h.approval_payload(aid_b);
+    assert_eq!(p_b["node_cwd"], "/srv/work/ua-cloud");
+    assert_eq!(p_b["cwd_realpath"], "/srv/work/ua-cloud");
+    h.ok(&human(), "approval_resolve", json!({ "id": aid_b, "decision": "approve" })).await;
+    let launched = h.ok(&builder, "dispatch_task", args_b).await;
+    assert_eq!(launched["cwd"], "/srv/work/ua-cloud");
+    assert_eq!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")), "/srv/work/ua-cloud");
+
+    let claim = h.claim().await;
+    assert_eq!(claim["item"]["cwd"], "/srv/work/ua-cloud");
+    assert_eq!(claim["item"]["cwd_realpath"], "/srv/work/ua-cloud");
+}
+
+#[tokio::test]
+async fn node_cwd_in_root_non_repo_path_has_no_cwd_realpath_and_resume_preserves_worktree_path() {
+    let h = H::new();
+    h.ok(
+        &device(),
+        "node_register",
+        json!({
+            "node": NODE,
+            "facts": {
+                "backends": ["codex"],
+                "node_features": ["cwd_realpath"],
+                "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work", "exists": true }],
+                "repos": [
+                    {
+                        "name": "ua-rust",
+                        "path": "/srv/work/ua-rust",
+                        "realpath": "/srv/work/ua-rust",
+                        "root": "/srv/work",
+                        "root_realpath": "/srv/work"
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    let tid =
+        h.ok(&device(), "task_add", json!({ "title": "Worktree subpath run" })).await["id"].as_i64().unwrap();
+    let builder = device();
+
+    // 1. In-root non-repo path (e.g. .worktrees/<task>) is accepted, bound as node_cwd,
+    //    and NOT given cwd_realpath (the node's own root check guards it).
+    let wt_path = "/srv/work/ua-rust/.worktrees/task-99";
+    let args = json!({
+        "task_id": tid,
+        "agent": builder.label,
+        "node": NODE,
+        "backend": "codex",
+        "node_cwd": wt_path,
+        "prompt": "work in worktree",
+    });
+    let aid = h.park(&builder, "dispatch_task", &args).await;
+    let payload = h.approval_payload(aid);
+    assert_eq!(payload["node_cwd"], wt_path);
+    assert!(
+        payload.get("cwd_realpath").is_none(),
+        "non-repo in-root path must not bind cwd_realpath: {payload}"
+    );
+    h.ok(&human(), "approval_resolve", json!({ "id": aid, "decision": "approve" })).await;
+    let launched = h.ok(&builder, "dispatch_task", args).await;
+    assert_eq!(launched["cwd"], wt_path);
+    assert_eq!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid}")), wt_path);
+    let claim = h.claim().await;
+    assert_eq!(claim["item"]["cwd"], wt_path);
+    assert!(claim["item"]["cwd_realpath"].is_null());
+
+    // 2. dispatch_resume (stub run) must NEVER overwrite tasks.worktree_path.
+    let tid2 = h.ok(&device(), "task_add", json!({ "title": "Resume folder preservation" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let kept_folder = "/srv/work/kept-folder";
+    h.sql(&format!("UPDATE tasks SET worktree_path = '{kept_folder}' WHERE id = {tid2}"));
+    let stub_launch =
+        h.gated(&builder, "dispatch_task", json!({ "task_id": tid2, "agent": builder.label })).await;
+    let stub_run_id = stub_launch["run_id"].as_str().unwrap().to_string();
+    h.ok(
+        &builder,
+        "dispatch_report_self",
+        json!({ "state": "failed", "run_id": stub_run_id, "failure_reason": "transient" }),
+    )
+    .await;
+    h.gated(&builder, "dispatch_resume", json!({ "run_id": stub_run_id })).await;
+    assert_eq!(
+        h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {tid2}")),
+        kept_folder,
+        "dispatch_resume must not rewrite tasks.worktree_path"
+    );
+}
