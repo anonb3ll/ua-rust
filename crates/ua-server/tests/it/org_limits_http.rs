@@ -618,9 +618,12 @@ async fn an_mcp_call_is_charged_once_and_a_refusal_mints_nothing() {
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert_limited_fields(&refused["result"]["structuredContent"], "requests");
     }
-    let read = h.mcp("resources/read", "ua://tasks", json!({ "uri": "ua://tasks" })).await;
-    if read["error"]["data"]["reason_code"].is_string() {
-        assert_limited_fields(&read["error"]["data"], "requests");
+    for (method, name, params) in [
+        ("resources/read", "ua://tasks/open", json!({ "uri": "ua://tasks/open" })),
+        ("prompts/list", "", json!({})),
+    ] {
+        let refused = h.mcp(method, name, params).await;
+        assert_limited_fields(&refused["error"]["data"], "requests");
     }
     assert_eq!(h.count("mcp_context_handles"), 0);
     assert_eq!(h.count("agent_sessions"), 0);
