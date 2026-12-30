@@ -658,6 +658,75 @@ async fn owner_dispatch_self_approval_hub_matrix() {
     .unwrap_err();
     assert_eq!(reason(&e), "self_approval", "policy separation_of_duties rule: {e:?}");
 
+    // 2g2. Glob SoD rule (`dispatch_*`), omitted-`tool` SoD rule (`*`), and
+    // multi-key alias (`separation_of_duties: false`, `require_distinct_approver: true`) -> self_approval.
+    for (fname, yaml, label) in [
+        (
+            "policy-sod-glob.yaml",
+            "version: 1\nrules:\n  - name: sod_glob\n    type: tool\n    tool: \"dispatch_*\"\n    action: require_approval\n    separation_of_duties: true\n",
+            "glob SoD rule",
+        ),
+        (
+            "policy-sod-omitted-tool.yaml",
+            "version: 1\nrules:\n  - name: sod_all\n    type: tool\n    roles: [developer]\n    action: require_approval\n    separation_of_duties: true\n",
+            "omitted-tool SoD rule",
+        ),
+        (
+            "policy-sod-multi-key.yaml",
+            "version: 1\nrules:\n  - name: sod_alias\n    type: tool\n    tool: dispatch_task\n    action: require_approval\n    separation_of_duties: false\n    require_distinct_approver: true\n",
+            "multi-key SoD alias rule",
+        ),
+    ] {
+        let p = dir.path().join(fname);
+        std::fs::write(&p, yaml).unwrap();
+        let h_sod = Hub::new(make_cfg(true, Some(p)), hub_on.db().clone());
+        let e = scope_ui_session(
+            Some(owner_fence.clone()),
+            reg.call(&h_sod, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(reason(&e), "self_approval", "{label}: {e:?}");
+    }
+
+    // 2g3. Park-vs-resolve policy drift: parked under SoD policy Rev 1, swapped to clean Rev 2 at resolve -> self_approval.
+    let drift_policy_path = dir.path().join("policy-drift.yaml");
+    std::fs::write(
+        &drift_policy_path,
+        "version: 1\nsod_tools:\n  - dispatch_task\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n",
+    )
+    .unwrap();
+    let hub_drift = Hub::new(make_cfg(true, Some(drift_policy_path.clone())), hub_on.db().clone());
+    let tid_drift = make_task(&reg, &hub_on, &owner, &wt, "Policy drift dispatch").await;
+    let aid_drift = match hub_drift
+        .db()
+        .write(|tx| {
+            approvals::gate(
+                tx,
+                hub_drift.cfg(),
+                &owner,
+                "dispatch_task",
+                &json!({ "task_id": tid_drift, "agent": "builder-1" }),
+            )
+        })
+        .unwrap()
+    {
+        GateOutcome::Pending { approval_id } => approval_id,
+        other => panic!("expected drift dispatch_task to park: {other:?}"),
+    };
+    std::fs::write(
+        &drift_policy_path,
+        "version: 1\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n",
+    )
+    .unwrap();
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_drift, &owner, "approval_resolve", json!({ "id": aid_drift, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "park-vs-resolve policy drift must refuse: {e:?}");
+
     // 2h. `pass_scope = "session"` stays refused (`self_approval`) even with all conditions met.
     let e = scope_ui_session(
         Some(owner_fence.clone()),
@@ -784,4 +853,70 @@ async fn owner_dispatch_self_approval_hub_matrix() {
     let started = reg.call(&hub_on, &owner, "dispatch_task", dispatch_args).await.unwrap();
     assert_eq!(started["ok"], true, "{started}");
     assert!(started["run_id"].as_str().is_some(), "{started}");
+
+    // 3d. Non-wedging consume: a disabled self-approved pass does NOT block a
+    // subsequent independently-approved pass for the same payload.
+    let tid_indep = make_task(&reg, &hub_on, &owner, &wt, "Independent pass after disabled self pass").await;
+    let indep_args = json!({
+        "task_id": tid_indep,
+        "agent": "builder-1",
+        "harness": "echo",
+        "prompt": "independent-after-self",
+    });
+    let aid_self_first = match reg.call(&hub_on, &owner, "dispatch_task", indep_args.clone()).await {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("expected dispatch_task to park: {other:?}"),
+    };
+    scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_self_first, "decision": "approve" })),
+    )
+    .await
+    .unwrap();
+    // Insert a second identical pending row and approve it via a distinct hub owner.
+    let mut cfg_two_owners = make_cfg(false, None);
+    cfg_two_owners.human_identities.push("operator-2".into());
+    let hub_two_off = Hub::new(cfg_two_owners, hub_on.db().clone());
+    let owner2_uid = "u-owner-2".to_string();
+    let aid_indep_second: i64 = hub_two_off
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO users (id, status, bootstrap, created_at) \
+                 VALUES (?1, 'active', 0, '2026-01-01T00:00:00+00:00')",
+                [&owner2_uid],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('default', ?1, 'operator-2', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00')",
+                [&owner2_uid],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, requested_by_kind, requested_by_id, status, policy_digest, created_at, updated_at) \
+                 SELECT org_id, tool, payload, requested_by, requested_by_kind, requested_by_id, 'pending', policy_digest, created_at, updated_at \
+                 FROM approvals WHERE id = ?1",
+                [aid_self_first],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+    let owner2 = Caller {
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        transport: Transport::Http,
+        ..person(DEFAULT_ORG, "operator-2", &owner2_uid)
+    };
+    reg.call(
+        &hub_two_off,
+        &owner2,
+        "approval_resolve",
+        json!({ "id": aid_indep_second, "decision": "approve" }),
+    )
+    .await
+    .unwrap();
+    // Flag is OFF on `hub_two_off`: disabled `aid_self_first` is skipped and `aid_indep_second` is consumed!
+    let started_indep = reg.call(&hub_two_off, &owner, "dispatch_task", indep_args).await.unwrap();
+    assert_eq!(started_indep["ok"], true, "{started_indep}");
+    assert!(started_indep["run_id"].as_str().is_some(), "{started_indep}");
 }

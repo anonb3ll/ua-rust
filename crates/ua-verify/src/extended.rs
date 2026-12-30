@@ -42,8 +42,120 @@ pub fn is_evidence_channel(channel: &str) -> bool {
         || channel.starts_with("sdk.")
 }
 
-/// Extract the sorted list of tools requiring separation of duties from a
-/// parsed `config_revisions.document` JSON value.
+/// Zero-dependency glob matcher for policy tool patterns (`*`, `?`, `[...]`,
+/// and single-level `{a,b}` alternation), matching the tool-glob semantics of
+/// `policy.rs` without pulling `globset` into the standalone `ua-verify` crate.
+pub fn sod_pattern_matches_tool(pattern: &str, tool: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if let (Some(open), Some(close)) = (p.find('{'), p.find('}'))
+        && open < close
+    {
+        let prefix = &p[..open];
+        let suffix = &p[close + 1..];
+        return p[open + 1..close].split(',').any(|alt| {
+            let mut candidate = String::with_capacity(prefix.len() + alt.len() + suffix.len());
+            candidate.push_str(prefix);
+            candidate.push_str(alt);
+            candidate.push_str(suffix);
+            sod_pattern_matches_tool(&candidate, tool)
+        });
+    }
+    glob_match_bytes(p.as_bytes(), tool.as_bytes())
+}
+
+fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == b'?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'[' {
+            if let Some((next_pi, matched)) = match_char_class(pat, pi, text[ti]) {
+                if matched {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if text[ti] == b'[' {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn match_char_class(pat: &[u8], start: usize, ch: u8) -> Option<(usize, bool)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negate = pat[i] == b'!' || pat[i] == b'^';
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        if pat[i] == b']' && !first {
+            return Some((i + 1, if negate { !matched } else { matched }));
+        }
+        first = false;
+        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == pat[i] {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Whether any separation-of-duties pattern in `sod_tools` covers `tool`.
+pub fn sod_tools_cover(sod_tools: &[String], tool: &str) -> bool {
+    sod_tools.iter().any(|pat| sod_pattern_matches_tool(pat, tool))
+}
+
+/// Extract the sorted list of tool patterns requiring separation of duties from
+/// a parsed `config_revisions.document` JSON value.
+///
+/// Matches `policy.rs`: an explicit `require_approval` rule that omits `tool`
+/// defaults to `"*"`, and any of the three SoD keys set to `true` activates
+/// separation of duties even if another alias is `false`.
 pub fn extract_sod_tools_from_doc(doc: &Value) -> Vec<String> {
     let mut tools = BTreeSet::new();
     let Some(obj) = doc.as_object() else {
@@ -62,16 +174,23 @@ pub fn extract_sod_tools_from_doc(doc: &Value) -> Vec<String> {
             if r.get("action").and_then(Value::as_str) != Some("require_approval") {
                 continue;
             }
-            let explicit_sod = r
-                .get("separation_of_duties")
-                .and_then(Value::as_bool)
-                .or_else(|| r.get("require_distinct_approver").and_then(Value::as_bool))
-                .or_else(|| r.get("different_approver").and_then(Value::as_bool));
-            if explicit_sod == Some(true)
-                && let Some(tool) =
-                    r.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            {
-                tools.insert(tool.to_string());
+            let explicit_sod = ["separation_of_duties", "require_distinct_approver", "different_approver"]
+                .iter()
+                .any(|k| r.get(*k).and_then(Value::as_bool) == Some(true));
+            if !explicit_sod {
+                continue;
+            }
+            match r.get("tool") {
+                None | Some(Value::Null) => {
+                    tools.insert("*".to_string());
+                }
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        tools.insert(trimmed.to_string());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -430,7 +549,7 @@ pub(crate) fn reusable_approval_ids(events: &[Event]) -> BTreeSet<i64> {
                 if let Ok(p) = parse_strict_json(&ev.payload) {
                     let has_pass_id = p.get("pass_id").is_some_and(|v| !v.is_null());
                     let non_once_scope =
-                        p.get("pass_scope").and_then(Value::as_str).is_some_and(|s| s != "once");
+                        p.get("pass_scope").is_some_and(|v| !v.is_null() && v.as_str() != Some("once"));
                     if (has_pass_id || non_once_scope)
                         && let Some(aid) = p.get("approval_id").and_then(Value::as_i64)
                     {
@@ -444,12 +563,24 @@ pub(crate) fn reusable_approval_ids(events: &[Event]) -> BTreeSet<i64> {
     ids
 }
 
+/// Canonical SHA-256 of the hub's built-in default allow policy (`policy_file`
+/// unset), matching `ua_tools::policy_binding::builtin_default_sha256`.
+fn builtin_default_policy_sha256() -> String {
+    let doc = serde_json::json!({
+        "version": 1,
+        "enabled": true,
+        "default_action": "allow",
+        "rules": []
+    });
+    sha256_hex(to_hub_canonical_string(&doc).as_bytes())
+}
+
 /// Fail-closed check of a single bundled `PolicyRevision`: returns `true` only
 /// when the revision carries a valid JSON `document` whose canonical SHA-256
 /// matches `document_sha256` and neither `extract_sod_tools_from_doc` nor
-/// `pol.sod_tools` names `dispatch_task`.
+/// `pol.sod_tools` covers `dispatch_task`.
 fn policy_revision_allows_dispatch_self_approval(pol: &PolicyRevision) -> bool {
-    if pol.sod_tools.iter().any(|t| t == OWNER_DISPATCH_SELF_APPROVE_TOOL) {
+    if sod_tools_cover(&pol.sod_tools, OWNER_DISPATCH_SELF_APPROVE_TOOL) {
         return false;
     }
     let Some(doc_str) = pol.document.as_deref() else {
@@ -462,7 +593,7 @@ fn policy_revision_allows_dispatch_self_approval(pol: &PolicyRevision) -> bool {
     if !recomputed.eq_ignore_ascii_case(&pol.document_sha256) {
         return false;
     }
-    !extract_sod_tools_from_doc(&parsed).iter().any(|t| t == OWNER_DISPATCH_SELF_APPROVE_TOOL)
+    !sod_tools_cover(&extract_sod_tools_from_doc(&parsed), OWNER_DISPATCH_SELF_APPROVE_TOOL)
 }
 
 /// Whether a requester-approved (`same == true`) `agent.approval.resolved`
@@ -473,9 +604,10 @@ fn policy_revision_allows_dispatch_self_approval(pol: &PolicyRevision) -> bool {
 /// 2. event (and receipt / bundle, when scoped) is in organization `"default"`,
 /// 3. tool is exactly `"dispatch_task"`,
 /// 4. approval is one-shot (no reusable pass grant or non-`once` scope),
-/// 5. bundled policy document in force names no separation-of-duties rule for
-///    `"dispatch_task"` (failing closed when a referenced or in-force policy
-///    revision lacks a verifiable document or names `"dispatch_task"`).
+/// 5. bundled policy document in force names no separation-of-duties rule
+///    covering `"dispatch_task"` (failing closed on `unregistered_drift`,
+///    unmatched non-builtin `policy_document_sha256`, duplicate policy revision
+///    numbers, missing/tampered `document`, or matching SoD rules/globs).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn owner_dispatch_self_approval_permitted(
     ev: &Event,
@@ -503,13 +635,23 @@ pub(crate) fn owner_dispatch_self_approval_permitted(
         return false;
     }
     if reusable_ids.contains(&raw_aid)
-        || payload.get("pass_scope").and_then(Value::as_str).is_some_and(|s| s != "once")
+        || payload.get("pass_scope").is_some_and(|v| !v.is_null() && v.as_str() != Some("once"))
     {
         return false;
     }
 
-    let policy_by_rev: HashMap<i64, &PolicyRevision> =
-        policy_revisions.iter().filter(|p| p.kind == "policy").map(|p| (p.revision, p)).collect();
+    let binding_mode = payload.get("policy_binding_mode").and_then(Value::as_str);
+    if binding_mode == Some("unregistered_drift") {
+        return false;
+    }
+
+    let mut policy_by_rev: HashMap<i64, &PolicyRevision> = HashMap::new();
+    for pol in policy_revisions.iter().filter(|p| p.kind == "policy") {
+        // Fail closed in Core mode too if duplicate policy revision numbers appear.
+        if policy_by_rev.insert(pol.revision, pol).is_some() {
+            return false;
+        }
+    }
     let mut checked_any = false;
 
     if let Some(pr) = payload.get("policy_revision").and_then(Value::as_i64) {
@@ -522,13 +664,23 @@ pub(crate) fn owner_dispatch_self_approval_permitted(
         }
     }
     if let Some(sha) = payload.get("policy_document_sha256").and_then(Value::as_str) {
+        let mut matched_sha = false;
         for pol in policy_by_rev.values() {
             if pol.document_sha256.eq_ignore_ascii_case(sha) {
+                matched_sha = true;
                 checked_any = true;
                 if !policy_revision_allows_dispatch_self_approval(pol) {
                     return false;
                 }
             }
+        }
+        if !matched_sha {
+            let is_builtin = sha.eq_ignore_ascii_case(&builtin_default_policy_sha256())
+                && binding_mode != Some("config_revision");
+            if !is_builtin {
+                return false;
+            }
+            checked_any = true;
         }
     }
     if let Some((rev, _)) = timeline.in_force_at(Some(ev_idx), &ev.created_at) {
@@ -553,6 +705,204 @@ pub(crate) fn owner_dispatch_self_approval_permitted(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod sod_self_approval_tests {
+    use super::*;
+
+    #[test]
+    fn sod_glob_and_doc_extraction_rules() {
+        assert!(sod_pattern_matches_tool("dispatch_task", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_*", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("*", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_?ask", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_[a-z]ask", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("{run_cmd,dispatch_task}", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("dispatch_resume", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("plan_*", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("dispatch_[!t]ask", "dispatch_task"));
+
+        // Omitted `tool` defaults to "*" and multi-key aliases must not short-circuit on false.
+        let doc = serde_json::json!({
+            "version": 1,
+            "rules": [
+                {
+                    "name": "all_sod",
+                    "action": "require_approval",
+                    "separation_of_duties": false,
+                    "require_distinct_approver": true
+                }
+            ]
+        });
+        let extracted = extract_sod_tools_from_doc(&doc);
+        assert_eq!(extracted, vec!["*".to_string()]);
+        assert!(sod_tools_cover(&extracted, "dispatch_task"));
+    }
+
+    #[test]
+    fn owner_self_approval_fails_closed_on_duplicates_drift_and_non_string_pass_scope() {
+        let clean_doc = serde_json::json!({ "version": 1, "rules": [] });
+        let clean_str = to_hub_canonical_string(&clean_doc);
+        let clean_sha = sha256_hex(clean_str.as_bytes());
+        let sod_doc = serde_json::json!({
+            "version": 1,
+            "rules": [{ "name": "sod", "action": "require_approval", "tool": "dispatch_*", "separation_of_duties": true }]
+        });
+        let sod_str = to_hub_canonical_string(&sod_doc);
+        let sod_sha = sha256_hex(sod_str.as_bytes());
+
+        let ev = Event {
+            seq: Some(1),
+            org_seq: None,
+            ulid: "01TEST".into(),
+            channel: "agent.approval.resolved".into(),
+            payload: String::new(),
+            originator: Some("operator".into()),
+            episode_id: None,
+            causal_parent_id: None,
+            created_at: "2026-11-20T00:05:00Z".into(),
+            dedupe_key: None,
+            prev_hash: None,
+            entry_hash: Some("h".into()),
+            org_id: DEFAULT_ORG.into(),
+            hash_v: 1,
+            redacted: false,
+            redacted_class: None,
+        };
+        let rev_clean = PolicyRevision {
+            id: Some(1),
+            kind: "policy".into(),
+            revision: 1,
+            action: "commit".into(),
+            actor: "operator".into(),
+            document: Some(clean_str),
+            document_sha256: clean_sha.clone(),
+            raw_sha256: clean_sha.clone(),
+            sod_tools: Vec::new(),
+            approval_id: None,
+            event_ulid: None,
+            created_at: "2026-11-20T00:01:00Z".into(),
+        };
+        let rev_sod = PolicyRevision {
+            document: Some(sod_str),
+            document_sha256: sod_sha.clone(),
+            raw_sha256: sod_sha,
+            sod_tools: vec!["dispatch_*".into()],
+            ..rev_clean.clone()
+        };
+        let empty_reusable = BTreeSet::new();
+        let timeline = PolicyTimeline::default();
+
+        let base_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_revision": 1,
+            "policy_document_sha256": clean_sha,
+            "policy_binding_mode": "config_revision"
+        });
+        assert!(owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &base_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            std::slice::from_ref(&rev_clean),
+            &timeline,
+        ));
+
+        // Duplicate revision number (first SoD, second clean) must fail closed even in Core mode.
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &base_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[rev_sod, rev_clean.clone()],
+            &timeline,
+        ));
+
+        // Unregistered drift must fail closed.
+        let drift_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_document_sha256": clean_sha,
+            "policy_binding_mode": "unregistered_drift"
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &drift_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            std::slice::from_ref(&rev_clean),
+            &timeline,
+        ));
+
+        // Unmatched non-builtin policy_document_sha256 with empty revisions must fail closed.
+        let unmatched_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_document_sha256": "f".repeat(64)
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &unmatched_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[],
+            &timeline,
+        ));
+
+        // Built-in default SHA with unregistered_builtin mode and empty revisions is accepted.
+        let builtin_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_document_sha256": builtin_default_policy_sha256(),
+            "policy_binding_mode": "unregistered_builtin"
+        });
+        assert!(owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &builtin_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[],
+            &timeline,
+        ));
+
+        // Non-string non-null pass_scope must fail closed.
+        let bad_scope = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "pass_scope": 123,
+            "policy_revision": 1,
+            "policy_document_sha256": clean_sha,
+            "policy_binding_mode": "config_revision"
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &bad_scope,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            std::slice::from_ref(&rev_clean),
+            &timeline,
+        ));
+    }
 }
 
 /// Canonical wording required by `#3467` whenever a default-org `dispatch_task`

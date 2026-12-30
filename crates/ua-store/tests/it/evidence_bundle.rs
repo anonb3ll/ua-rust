@@ -16446,6 +16446,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
         self_approved: Option<bool>,
         policy_doc: Option<Value>,
         strip_policy_doc_in_bundle: bool,
+        policy_binding_mode_override: Option<&'static str>,
+        unmatched_policy_sha: bool,
         add_pass_granted: bool,
         add_session_consumed: bool,
         expect_ok: bool,
@@ -16470,6 +16472,36 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             "separation_of_duties": true
         }]
     });
+    let sod_glob_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_dispatch_glob",
+            "type": "tool",
+            "tool": "dispatch_*",
+            "action": "require_approval",
+            "separation_of_duties": true
+        }]
+    });
+    let sod_omitted_tool_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_all",
+            "type": "tool",
+            "action": "require_approval",
+            "separation_of_duties": true
+        }]
+    });
+    let sod_multi_key_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_alias",
+            "type": "tool",
+            "tool": "dispatch_task",
+            "action": "require_approval",
+            "separation_of_duties": false,
+            "require_distinct_approver": true
+        }]
+    });
 
     let cases = [
         Case {
@@ -16479,6 +16511,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: true,
@@ -16490,6 +16524,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: None,
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16501,6 +16537,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(false),
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16512,6 +16550,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16523,6 +16563,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16534,6 +16576,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: true,
             add_session_consumed: false,
             expect_ok: false,
@@ -16545,6 +16589,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(clean_policy.clone()),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: true,
             expect_ok: false,
@@ -16556,6 +16602,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(sod_list_policy),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16567,6 +16615,73 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(sod_rule_policy),
             strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_glob",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_glob_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_omitted_tool",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_omitted_tool_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_multi_key_alias",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_multi_key_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_unregistered_drift_mode",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: Some("unregistered_drift"),
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_unmatched_policy_sha",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: None,
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: true,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16578,6 +16693,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             self_approved: Some(true),
             policy_doc: Some(clean_policy),
             strip_policy_doc_in_bundle: true,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
             add_pass_granted: false,
             add_session_consumed: false,
             expect_ok: false,
@@ -16660,12 +16777,19 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
                 res_ev["self_approved"] = json!(sa);
             }
             if let Some(sha) = pol_sha {
-                req_ev["policy_revision"] = json!(1);
+                let mode = case.policy_binding_mode_override.unwrap_or("config_revision");
+                if mode == "config_revision" {
+                    req_ev["policy_revision"] = json!(1);
+                    res_ev["policy_revision"] = json!(1);
+                }
                 req_ev["policy_document_sha256"] = json!(sha);
-                req_ev["policy_binding_mode"] = json!("config_revision");
-                res_ev["policy_revision"] = json!(1);
+                req_ev["policy_binding_mode"] = json!(mode);
                 res_ev["policy_document_sha256"] = json!(sha);
-                res_ev["policy_binding_mode"] = json!("config_revision");
+                res_ev["policy_binding_mode"] = json!(mode);
+            } else if case.unmatched_policy_sha {
+                let fake_sha = "e".repeat(64);
+                req_ev["policy_document_sha256"] = json!(fake_sha);
+                res_ev["policy_document_sha256"] = json!(fake_sha);
             }
             ledger::append(tx, EventInput::new(case.org_id, "agent.approval.requested", req_ev).by("operator"))?;
             ledger::append(tx, EventInput::new(case.org_id, "agent.approval.resolved", res_ev).by("operator"))?;

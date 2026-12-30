@@ -892,7 +892,14 @@ fn parse_rule(item: &Value) -> Result<PolicyRule, String> {
     };
     for sod_key in ["separation_of_duties", "require_distinct_approver", "different_approver"] {
         match r.get(sod_key) {
-            None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                if action != RuleAction::RequireApproval {
+                    return Err(format!(
+                        "policy rule {name:?}: '{sod_key}: true' is only valid when action is 'require_approval'"
+                    ));
+                }
+            }
             Some(v) => {
                 return Err(format!("policy rule {name:?}: '{sod_key}' must be true or false, got {v}"));
             }

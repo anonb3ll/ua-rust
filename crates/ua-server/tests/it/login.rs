@@ -200,6 +200,7 @@ async fn session_helper_exposes_csrf_and_enforces_it() {
     assert_eq!(v["identity"], "operator");
     assert_eq!(v["kind"], "human");
     assert_eq!(v["auth"], "cookie");
+    assert_eq!(v["owner_dispatch_self_approve_enabled"], false);
     assert_eq!(v["csrf_header"], "X-CSRF-Token");
     let csrf = v["csrf_token"].as_str().unwrap().to_string();
     assert!(csrf.len() >= 32);

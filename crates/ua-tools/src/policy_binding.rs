@@ -220,15 +220,23 @@ fn read_live_file_digest(cfg: &Config) -> UaResult<String> {
     }
 }
 
+/// Return `(canonical_doc_sha256, sod_tools)` from the live policy file in a
+/// single fresh disk read (failing closed with `policy_unavailable` if a
+/// configured policy file is missing, unreadable, or invalid). Returns
+/// `(builtin_default_sha256(), Vec::new())` when `cfg.policy_file` is unset.
+pub fn live_policy_digest_and_sod_tools(cfg: &Config) -> UaResult<(String, Vec<String>)> {
+    match read_live_file_policy(cfg)? {
+        Some(parsed) => Ok((parsed.document_sha256, parsed.sod_tools)),
+        None => Ok((builtin_default_sha256(), Vec::new())),
+    }
+}
+
 /// Return the separation-of-duties tools declared by the live policy file
 /// (fresh from disk, failing closed with `policy_unavailable` if a configured
 /// policy file is missing, unreadable, or invalid). Returns an empty list when
 /// `cfg.policy_file` is unset (built-in default policy).
 pub fn live_policy_sod_tools(cfg: &Config) -> UaResult<Vec<String>> {
-    match read_live_file_policy(cfg)? {
-        Some(parsed) => Ok(parsed.sod_tools),
-        None => Ok(Vec::new()),
-    }
+    Ok(live_policy_digest_and_sod_tools(cfg)?.1)
 }
 
 /// Resolve the live [`PolicySnapshot`] by re-reading `cfg.policy_file` fresh

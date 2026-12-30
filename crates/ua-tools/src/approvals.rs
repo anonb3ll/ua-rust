@@ -820,6 +820,7 @@ pub(crate) fn gate_via_with_policy_detail(
     // matching pass covers the call.
     let mut lapsed: Option<(i64, Option<String>)> = None;
     let mut policy_mismatch: Option<(i64, String, bool)> = None;
+    let mut disabled_self_pass = false;
     for ApprovedPassRow {
         id,
         resolved_at,
@@ -848,9 +849,10 @@ pub(crate) fn gate_via_with_policy_detail(
             continue;
         }
         // If this default-org `dispatch_task` pass was self-approved by its
-        // requester, re-check the kill switch and live policy SoD rule before
-        // consuming it so turning the switch off (or adding a SoD rule) stops
-        // execution even between resolve and retry.
+        // requester, re-check the kill switch, live policy SoD rules, and
+        // current hub-owner status before consuming it. Skip (rather than
+        // aborting immediately) so a subsequent independently-approved pass
+        // for the same payload is not wedged behind a disabled self-approved one.
         if org == ua_core::DEFAULT_ORG && tool == OWNER_DISPATCH_SELF_APPROVE_TOOL {
             let pass_self_approved = match (
                 resolved_by_kind.as_deref(),
@@ -859,18 +861,25 @@ pub(crate) fn gate_via_with_policy_detail(
                 requester_id.as_deref(),
             ) {
                 (Some(rk), Some(rid), Some(qk), Some(qid)) => rk == qk && rid == qid,
-                _ => resolved_by.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&caller.label)),
+                _ => {
+                    resolved_by.as_deref().is_some_and(|r| r.trim().eq_ignore_ascii_case(caller.label.trim()))
+                }
             };
-            if pass_self_approved
-                && (!cfg.approval_owner_dispatch_self_approve_enabled
-                    || crate::policy_binding::live_policy_sod_tools(cfg)?
-                        .iter()
-                        .any(|t| t == OWNER_DISPATCH_SELF_APPROVE_TOOL))
-            {
-                return Err(UaError::denied(
-                    "self_approval",
-                    "owner self-approval for dispatch_task is disabled",
-                ));
+            if pass_self_approved {
+                let owner_revoked = match (resolved_by_kind.as_deref(), resolved_by_id.as_deref()) {
+                    (Some("user"), Some(rid)) => !crate::people::is_hub_owner(tx, cfg, rid)?,
+                    _ => false,
+                };
+                if !cfg.approval_owner_dispatch_self_approve_enabled
+                    || owner_revoked
+                    || ua_store::evidence_bundle::sod_tools_cover(
+                        &crate::policy_binding::live_policy_sod_tools(cfg)?,
+                        OWNER_DISPATCH_SELF_APPROVE_TOOL,
+                    )
+                {
+                    disabled_self_pass = true;
+                    continue;
+                }
             }
         }
         tx.execute(
@@ -889,6 +898,9 @@ pub(crate) fn gate_via_with_policy_detail(
         ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
         ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
         return Ok((GateOutcome::Pass { approval_id: id }, None));
+    }
+    if disabled_self_pass && policy_mismatch.is_none() {
+        return Err(UaError::denied("self_approval", "owner self-approval for dispatch_task is disabled"));
     }
     if let Some((id, resolved_at)) = lapsed {
         // The call parks a new request below; the expiry that refused it is
@@ -2061,8 +2073,18 @@ fn owner_dispatch_self_approve_allowed(
     if crate::people::require_live_hub_owner_session(c, cfg, fence).is_err() {
         return Ok(false);
     }
-    let sod_tools = crate::policy_binding::live_policy_sod_tools(cfg)?;
-    Ok(!sod_tools.iter().any(|t| t == OWNER_DISPATCH_SELF_APPROVE_TOOL))
+    let (live_digest, sod_tools) = crate::policy_binding::live_policy_digest_and_sod_tools(cfg)?;
+    if ua_store::evidence_bundle::sod_tools_cover(&sod_tools, OWNER_DISPATCH_SELF_APPROVE_TOOL) {
+        return Ok(false);
+    }
+    // Refuse self-approval across policy drift between park and resolve: the
+    // resolved event stamps the park-time `row.policy_revision`/`row.policy_digest`,
+    // so approving under a different live policy would bind `self_approved: true`
+    // to a stale (potentially SoD) policy revision.
+    if row.policy_digest.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case(&live_digest)) {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Whether `caller` is the verified `org_owner` of the non-default

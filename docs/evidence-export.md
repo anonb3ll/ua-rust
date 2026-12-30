@@ -609,7 +609,10 @@ take every receipt with them. A `self_approved` receipt still carries
 and Extended) accepts a requester-approved receipt only when all five hold:
 `self_approved: true`, organization `"default"`, tool `"dispatch_task"`,
 one-shot (no reusable pass grant or non-`once` scope), and the bundled policy
-document names no separation-of-duties rule for `dispatch_task`; every other
+document names no separation-of-duties rule covering `dispatch_task` (including
+glob/omitted-`tool` rules, failing closed on `unregistered_drift`, unmatched
+non-builtin `policy_document_sha256`, duplicate policy revision numbers, or
+missing documents); every other
 requester-approved receipt remains `receipt_sod_violation`. Because a bundle
 cannot prove hub-owner identity on its own, the verifier never grades such a
 claim as independently verified and reports it as `approved by its requester

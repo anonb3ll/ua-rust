@@ -1619,6 +1619,8 @@ async fn api_session(
         v["expires_at"] = json!(s.expires_at);
         v["org_id"] = json!(s.org_id);
         v["hub_owner"] = json!(s.hub_owner);
+        v["owner_dispatch_self_approve_enabled"] =
+            json!(state.hub.cfg().approval_owner_dispatch_self_approve_enabled);
         let user_id = s.user_id.clone();
         let orgs: Vec<Value> = state
             .hub
