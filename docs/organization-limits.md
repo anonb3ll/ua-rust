@@ -137,7 +137,10 @@ reserve for control traffic is later work.
 - `autonomous_cycle_kill`, `routine_pause` (to pause, not to resume),
   `mcp_server_revoke`, `budget_override_revoke`, `provider_account_disable`
 - `org_member_remove`, `user_suspend`, `org_suspend`, `org_reactivate`,
-  `org_approver_recover`, `system_doctor`
+  `org_approver_recover`
+- `system_doctor`, for its report. With `refresh: true` it also verifies the
+  whole ledger and checks the database file, and that call is charged as one
+  read like any other
 - `oauth_device_manage`: `revoke`
 - `dispatch_kill_switch`: `halt` and `status`
 - `skill_registry`: `source_revoke`

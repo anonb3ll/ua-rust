@@ -17,7 +17,7 @@ use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, UaError, UaResult};
 
 use crate::config_revisions;
-use crate::families::{continuity, governance, node_queue, routines, skill_sources, tasks};
+use crate::families::{continuity, governance, node_queue, observability, routines, skill_sources, tasks};
 use crate::org_limits::{Clock, Controller, ORGANIZATION_LIMITS_UNAVAILABLE, Permit, Work};
 use crate::org_limits_file::{self as file, Stamp};
 use crate::registry::{Registry, ToolCtx};
@@ -237,7 +237,8 @@ const CONTROLS: &[Listed] = &[
     tool("org_suspend"),
     tool("org_reactivate"),
     tool("org_approver_recover"),
-    tool("system_doctor"),
+    // `refresh: true` adds the checks that read the whole ledger and file.
+    own("system_doctor", observability::is_plain_doctor),
     tool("autonomous_cycle_kill"),
     tool("mcp_server_revoke"),
     tool("budget_override_revoke"),
@@ -339,8 +340,19 @@ pub(crate) fn classify(reg: &Registry, name: &str, args: &Value) -> (String, Adm
     const WRITE: Admission = Admission::Charged(Work::Write);
     #[cfg(test)]
     looked::CLASS.with(|n| n.set(n.get() + 1));
-    let Some((operation, routed)) = resolve(name, args) else { return (name.to_string(), WRITE) };
+    let Some((operation, mut routed)) = resolve(name, args) else { return (name.to_string(), WRITE) };
     let def = reg.get(&operation);
+    // What the tool's own handler sees: no arguments are an empty object,
+    // and the per-call output flag every tool takes is not one of its own.
+    // The classes below are decided on that, so neither form changes a class.
+    if let Some(d) = def {
+        if routed.is_null() {
+            routed = json!({});
+        }
+        if operation == name {
+            let _ = crate::registry::extract_full_output(d, &mut routed);
+        }
+    }
     let valid = reg.check_tool_args(name, args).is_ok()
         && match def {
             // Checked as the call itself; a routed target checks its own.
@@ -352,9 +364,11 @@ pub(crate) fn classify(reg: &Registry, name: &str, args: &Value) -> (String, Adm
         |table: &[Listed]| table.iter().find(|l| l.operation == operation).map(|l| (l.accepts)(&routed));
     let admission = if !valid {
         WRITE
-    } else if let Some(accepted) = listed(CONTROLS) {
-        if accepted { Admission::Control } else { WRITE }
+    } else if listed(CONTROLS) == Some(true) {
+        Admission::Control
     } else {
+        // Also a control these arguments do not earn: it is an ordinary call
+        // then, a write unless its definition says that it only reads.
         let read = match def {
             Some(d) => d.read_only && !d.has_side_effects(&routed),
             None => listed(OWN_READS) == Some(true),
@@ -442,6 +456,21 @@ mod tests {
     fn controls_are_exempt_through_every_door() {
         assert_eq!(of("approval_pending", json!({})), Admission::Control);
         assert_eq!(of("system_doctor", json!({})), Admission::Control);
+        assert_eq!(of("system_doctor", json!({ "refresh": false })), Admission::Control);
+        // As both doors send a call with no arguments, and with the output flag.
+        assert_eq!(of("system_doctor", Value::Null), Admission::Control);
+        assert_eq!(of("system_doctor", json!({ "full_output": true })), Admission::Control);
+        assert_eq!(of("approval_pending", Value::Null), Admission::Control);
+        assert_eq!(of("system_doctor", json!({ "full_output": true, "refresh": true })), READ);
+        assert_eq!(of("system_doctor", json!({ "full_output": "yes" })), WRITE);
+        // The deep checks are an ordinary read; arguments the tool would
+        // refuse are neither.
+        assert_eq!(of("system_doctor", json!({ "refresh": true })), Admission::Charged(Work::Read));
+        assert_eq!(of("system_doctor", json!({ "refresh": "yes" })), Admission::Charged(Work::Write));
+        assert_eq!(
+            of("system_doctor", json!({ "refresh": false, "exempt": true })),
+            Admission::Charged(Work::Write)
+        );
         assert_eq!(of("delegate_cancel", json!({ "id": 1 })), Admission::Control);
         let routed = json!({ "action": "cancel", "params": { "id": 1 } });
         assert_eq!(of("delegation_manage", routed), Admission::Control);
