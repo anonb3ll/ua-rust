@@ -1355,6 +1355,31 @@ mod tests {
         assert!(report.ok, "{report:?}");
     }
 
+    /// Subscribers hear of an event once its write has committed: not while
+    /// the body still runs, and never for a write that rolled back.
+    #[test]
+    fn an_event_is_broadcast_after_its_write_commits_and_not_before() {
+        let db = Db::open_in_memory(&[SCHEMA]).unwrap();
+        let mut rx = db.subscribe();
+        let mut early = db.subscribe();
+        db.write(|tx| {
+            append(tx, EventInput::new(ua_core::DEFAULT_ORG, "test.effect", json!({})))?;
+            assert!(early.try_recv().is_err(), "broadcast before the commit");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rx.try_recv().unwrap().channel, "test.effect");
+        assert_eq!(rx.try_recv().unwrap().channel, ACTOR_MARKER_CHANNEL);
+        assert!(rx.try_recv().is_err());
+
+        let _ = db.write(|tx| -> UaResult<()> {
+            append(tx, EventInput::new(ua_core::DEFAULT_ORG, "test.effect", json!({})))?;
+            Err(UaError::denied("refused", "no"))
+        });
+        assert!(rx.try_recv().is_err(), "a rolled-back event was broadcast");
+        assert_eq!(channels(&db), ["test.effect"]);
+    }
+
     #[test]
     fn a_surviving_event_in_a_committed_write_is_recorded_once() {
         let db = Db::open_in_memory(&[SCHEMA]).unwrap();

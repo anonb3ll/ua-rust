@@ -2451,4 +2451,116 @@ mod tests {
             "other reads must keep completing between backed-off pauses, got {completed_between} ({stats:?})"
         );
     }
+
+    fn rows(db: &Db) -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap()
+    }
+
+    fn insert(tx: &WriteTx<'_>) -> UaResult<()> {
+        tx.execute("INSERT INTO t (v) VALUES ('x')", [])?;
+        Ok(())
+    }
+
+    /// Each helper runs the body it is given exactly once and hands back
+    /// what the body returned, whether that is a value or an error.
+    #[tokio::test]
+    async fn every_helper_runs_its_body_once_and_returns_its_result() {
+        use std::sync::atomic::AtomicUsize;
+        let (_dir, db) = file_db();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ran = |runs: &Arc<AtomicUsize>| {
+            let runs = runs.clone();
+            move || runs.fetch_add(1, Ordering::SeqCst)
+        };
+        let refused = || UaError::denied("refused", "no");
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        assert_eq!(db.write(|_| Ok((a(), "w"))).unwrap().1, "w");
+        assert_eq!(db.read(|_| Ok((b(), "r"))).unwrap().1, "r");
+        assert_eq!(db.read_mut(|_| Ok((c(), "m"))).unwrap().1, "m");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        assert_eq!(db.write_async(move |_| Ok((a(), "w"))).await.unwrap().1, "w");
+        assert_eq!(db.read_async(move |_| Ok((b(), "r"))).await.unwrap().1, "r");
+        assert_eq!(db.read_mut_async(move |_| Ok((c(), "m"))).await.unwrap().1, "m");
+        assert_eq!(runs.load(Ordering::SeqCst), 6);
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        for e in [
+            db.write(|_| -> UaResult<()> { Err((a(), refused()).1) }).unwrap_err(),
+            db.read(|_| -> UaResult<()> { Err((b(), refused()).1) }).unwrap_err(),
+            db.read_mut(|_| -> UaResult<()> { Err((c(), refused()).1) }).unwrap_err(),
+        ] {
+            assert_eq!(e.reason_code(), Some("refused"), "{e:?}");
+        }
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        for e in [
+            db.write_async(move |_| -> UaResult<()> { Err((a(), refused()).1) }).await.unwrap_err(),
+            db.read_async(move |_| -> UaResult<()> { Err((b(), refused()).1) }).await.unwrap_err(),
+            db.read_mut_async(move |_| -> UaResult<()> { Err((c(), refused()).1) }).await.unwrap_err(),
+        ] {
+            assert_eq!(e.reason_code(), Some("refused"), "{e:?}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 12);
+    }
+
+    /// A write commits what its body wrote when the body succeeds and
+    /// nothing when it fails, through either helper.
+    #[tokio::test]
+    async fn a_write_commits_on_success_and_rolls_back_on_error() {
+        let (_dir, db) = file_db();
+        db.write(|tx| insert(tx)).unwrap();
+        db.write_async(|tx| insert(tx)).await.unwrap();
+        assert_eq!(rows(&db), 2);
+        let failed = |tx: &mut WriteTx<'_>| -> UaResult<()> {
+            insert(tx)?;
+            Err(UaError::denied("refused", "no"))
+        };
+        assert_eq!(db.write(failed).unwrap_err().reason_code(), Some("refused"));
+        assert_eq!(db.write_async(failed).await.unwrap_err().reason_code(), Some("refused"));
+        assert_eq!(rows(&db), 2, "a failed write left rows");
+    }
+
+    /// A body that panics on a worker rolls its transaction back, and the
+    /// caller gets an internal error that names the failed task.
+    #[tokio::test]
+    async fn a_panic_in_an_async_write_rolls_back_and_is_an_internal_error() {
+        let (_dir, db) = file_db();
+        let e = db
+            .write_async(|tx| -> UaResult<()> {
+                insert(tx)?;
+                panic!("boom")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "internal", "{e:?}");
+        assert!(e.to_string().contains("blocking task failed"), "{e}");
+        assert_eq!(rows(&db), 0, "the panicked write left rows");
+        let e = db.read_async(|_| -> UaResult<()> { panic!("boom") }).await.unwrap_err();
+        assert!(e.to_string().contains("blocking task failed"), "{e}");
+        assert_eq!(rows(&db), 0);
+        // The same as for a write that panics on the caller's own thread.
+        let e = db.write_async(|tx| insert(tx)).await.unwrap_err();
+        assert!(e.to_string().contains("writer lock poisoned"), "{e}");
+    }
+
+    /// What a panic in a write body leaves behind: the transaction is rolled
+    /// back, and the writer refuses further writes until the hub restarts.
+    #[test]
+    fn a_panic_in_a_write_rolls_back_and_poisons_the_writer() {
+        let (_dir, db) = file_db();
+        let d = db.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = d.write(|tx| -> UaResult<()> {
+                insert(tx)?;
+                panic!("boom")
+            });
+        }));
+        assert!(r.is_err());
+        assert_eq!(rows(&db), 0, "the panicked write left rows");
+        let e = db.write(|tx| insert(tx)).unwrap_err();
+        assert!(e.to_string().contains("writer lock poisoned"), "{e}");
+        assert_eq!(rows(&db), 0);
+    }
 }

@@ -194,6 +194,33 @@ mod tests {
         assert_eq!(Arc::strong_count(&token), 1, "nothing was left to wait for");
     }
 
+    /// A database call whose caller went away keeps the hold until its
+    /// transaction has ended, and gives it back after that.
+    #[tokio::test]
+    async fn a_database_call_keeps_the_hold_after_its_caller_is_dropped() {
+        let db = crate::Db::open_in_memory(&[crate::ledger::SCHEMA]).unwrap();
+        let token = Arc::new(());
+        let hold: Hold = token.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let client = tokio::spawn(scope(hold, async move {
+            db.write_async(move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        }));
+        started_rx.await.unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&token), 2, "only the call still holds it");
+        release_tx.send(()).unwrap();
+        while Arc::strong_count(&token) > 1 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn the_database_helpers_carry_the_hold() {
         let db = crate::Db::open_in_memory(&[crate::ledger::SCHEMA]).unwrap();
