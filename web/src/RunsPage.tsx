@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useState } from "react";
+import { dispatchStop } from "./dispatchStop";
 import {
   asText,
   isTruthy,
@@ -147,6 +148,7 @@ export function RunsPage({
                 <tbody>
                   {rows.map((r) => {
                     const taskId = parseTaskId(r.task_id);
+                    const stop = dispatchStop(r);
                     const abandoned = isTruthy(r.abandoned);
                     const abandonReason = asText(r.abandon_reason);
                     const startedAt = asText(r.started_at);
@@ -174,7 +176,13 @@ export function RunsPage({
                             </>
                           )}
                         </td>
-                        <td className="px-3 py-2">{asText(r.outcome)}</td>
+                        <td className="px-3 py-2">
+                          {stop ? (
+                            <span className={stop.confirmed ? "chip chip-ok" : "chip chip-warn"}>
+                              {stop.label}
+                            </span>
+                          ) : asText(r.outcome)}
+                        </td>
                         <td className="px-3 py-2">
                           {taskId !== null && (
                             <Link to="/work" search={{ task: taskId }}>
@@ -186,6 +194,7 @@ export function RunsPage({
                           <time dateTime={startedAt || undefined}>{startedAt}</time>
                         </td>
                         <td className="px-3 py-2 text-muted">
+                          {stop && endedAt && <span className="block text-xs">Hub record</span>}
                           <time dateTime={endedAt || undefined}>{endedAt}</time>
                         </td>
                       </tr>
