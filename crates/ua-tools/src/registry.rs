@@ -83,12 +83,26 @@ impl ToolCtx {
     }
 }
 
-tokio::task_local! {
+/// Admission-time approval-gating metadata scoped around a tool handler
+/// execution (`#3488`).
+#[derive(Clone, Default)]
+pub(crate) struct RegistryGateContext {
     /// Whether the current registry call is approval-gated by `always_gated`,
-    /// `approval_tools`, or a policy `require_approval` rule. Read by
-    /// `gates_in_handler` tools (such as `managed_secret_set` and
-    /// `github_credential_set`) that conditionally gate inside the handler.
-    static REGISTRY_GATED: bool;
+    /// `approval_tools`, or a policy `require_approval` rule.
+    pub(crate) gated: bool,
+    /// Matched policy rule name (if any) for attribution on handler-gated
+    /// approvals and ledger events.
+    pub(crate) policy_rule: Option<String>,
+    /// Policy digest observed at admission, checked inside handler gates so
+    /// mid-admission policy drift fails closed.
+    pub(crate) admission_policy_digest: Option<String>,
+}
+
+tokio::task_local! {
+    /// Admission-time gating metadata read by `gates_in_handler` tools (such as
+    /// `dispatch_task`, `dispatch_resume`, `managed_secret_set`, and
+    /// `github_credential_set`) and `run_cmd`'s `force_gate`.
+    static REGISTRY_GATE_CTX: RegistryGateContext;
 }
 
 /// Active cooperative cancellation context for an outer cancellable call.
@@ -166,7 +180,13 @@ fn is_cancelled_err(err: &UaError) -> bool {
 /// True while running a tool handler whose registry gate plan requires approval
 /// (via `always_gated`, `approval_tools`, or a policy `require_approval` rule).
 pub(crate) fn registry_gated() -> bool {
-    REGISTRY_GATED.try_with(|&b| b).unwrap_or(false)
+    REGISTRY_GATE_CTX.try_with(|c| c.gated).unwrap_or(false)
+}
+
+/// Admission-time approval-gating context (matched policy rule name and
+/// admission policy digest) for handlers that own their approval gate.
+pub(crate) fn registry_gate_context() -> RegistryGateContext {
+    REGISTRY_GATE_CTX.try_with(Clone::clone).unwrap_or_default()
 }
 
 type BoxFut = Pin<Box<dyn Future<Output = UaResult<Value>> + Send>>;
@@ -594,7 +614,7 @@ pub struct DeferredCall {
     reservation: ReservationGuard,
     routed: Option<String>,
     routed_def: Option<ToolDef>,
-    gated: bool,
+    gate_ctx: RegistryGateContext,
     page: bool,
     full_output: bool,
     span: tracing::Span,
@@ -816,7 +836,7 @@ impl DeferredCall {
             mut reservation,
             routed,
             routed_def,
-            gated,
+            gate_ctx,
             page,
             full_output,
             span,
@@ -850,7 +870,7 @@ impl DeferredCall {
                 reservation.transfer_to_work();
                 let handler_fut = CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args));
                 let work = async move {
-                    let result = REGISTRY_GATED.scope(gated, handler_fut).await;
+                    let result = REGISTRY_GATE_CTX.scope(gate_ctx, handler_fut).await;
                     if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                         crate::approvals::notify_pending(
                             &hub_owned,
@@ -881,8 +901,9 @@ impl DeferredCall {
                     .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
             } else {
                 let depth = current_call_depth();
-                let result =
-                    REGISTRY_GATED.scope(gated, scope_handler_call(depth, (def.handler)(ctx, args))).await;
+                let result = REGISTRY_GATE_CTX
+                    .scope(gate_ctx, scope_handler_call(depth, (def.handler)(ctx, args)))
+                    .await;
                 if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                     crate::approvals::notify_pending(&hub, caller.org_id.as_str(), tool, *approval_id).await;
                     return result;
@@ -968,7 +989,7 @@ impl DeferredCall {
             mut reservation,
             routed,
             routed_def,
-            gated,
+            gate_ctx,
             page,
             full_output,
             span,
@@ -1010,7 +1031,7 @@ impl DeferredCall {
                 let actor_owned = actor_for_work;
                 reservation.transfer_to_work();
                 let handler_fut =
-                    REGISTRY_GATED.scope(gated, CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args)));
+                    REGISTRY_GATE_CTX.scope(gate_ctx, CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args)));
                 let mut handle =
                     tokio::spawn(scope.run(actor_owned, handler_fut).instrument(tracing::Span::current()));
                 let outcome = tokio::select! {
@@ -1097,7 +1118,7 @@ impl DeferredCall {
                 let depth = current_call_depth();
                 let mut handler_fut = Box::pin(CANCEL_SCOPE.scope(
                     Some(my_scope),
-                    REGISTRY_GATED.scope(gated, scope_handler_call(depth, (def.handler)(ctx, args))),
+                    REGISTRY_GATE_CTX.scope(gate_ctx, scope_handler_call(depth, (def.handler)(ctx, args))),
                 ));
                 let outcome = tokio::select! {
                     biased;
@@ -1666,7 +1687,11 @@ impl Registry {
 
         span.record("ua.tool.page_skip", page);
         let routed_def = route.as_ref().and_then(|r| r.standalone()).and_then(|s| self.tools.get(s)).cloned();
-        let gated = plan.gated;
+        let gate_ctx = RegistryGateContext {
+            gated: plan.gated,
+            policy_rule,
+            admission_policy_digest: reservation.policy_snapshot().map(|s| s.digest.clone()),
+        };
         Ok(DeferredCall {
             hub: hub.clone(),
             caller,
@@ -1678,7 +1703,7 @@ impl Registry {
             reservation,
             routed,
             routed_def,
-            gated,
+            gate_ctx,
             page,
             full_output,
             span,
@@ -1794,6 +1819,9 @@ impl Registry {
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         if !plan.gated {
+            if def.gates_in_handler {
+                return Ok((ApprovalRequest::GatesInHandler, permit));
+            }
             return Ok((ApprovalRequest::NotGated, permit));
         }
         let standalone =
