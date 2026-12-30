@@ -81,7 +81,7 @@ node has already begun is not stopped by any of this.
 `work_proposal_starts_stop` (`proposal_id`, `reason`; the people who may
 decide the plan) revokes every unspent start and cancels queued runs. It names
 the runs a node is already working on; `dispatch_cancel` stops those. It works
-while the switch is off.
+while the switch is off and never waits for the organization's limits.
 
 ## Records
 
