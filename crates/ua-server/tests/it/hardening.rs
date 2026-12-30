@@ -86,7 +86,7 @@ fn sse_ids_but_marker(text: &str) -> Vec<i64> {
 
 #[tokio::test]
 async fn streams_share_mailbox_visibility_for_replayed_and_live_messages() {
-    for path in ["/api/events/stream", "/ui/activity/stream"] {
+    for path in ["/api/events/stream"] {
         let hub = TestHub::new(stream_config());
         let sender = Caller {
             label: "builder-1".into(),
@@ -270,7 +270,7 @@ async fn streams_hide_committed_handoff_rows_from_outsiders() {
 #[tokio::test]
 async fn an_agent_without_event_log_query_cannot_open_either_stream() {
     let hub = TestHub::new(stream_config());
-    for path in ["/api/events/stream", "/ui/activity/stream"] {
+    for path in ["/api/events/stream"] {
         let resp = hub.send(get(path, None, Some(AGENT_B))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
     }
@@ -317,9 +317,7 @@ async fn a_reconnect_with_last_event_id_gets_the_missed_rows() {
     append(&hub, "test.drop", 1);
     let missed1 = append(&hub, "test.keep", 2);
     let missed2 = append(&hub, "test.keep", 3);
-    for path in
-        ["/api/events/stream?channel_prefix=test.keep", "/ui/activity/stream?channel_prefix=test.keep"]
-    {
+    for path in ["/api/events/stream?channel_prefix=test.keep"] {
         let mut req = get(path, None, Some(AGENT_A));
         req.headers_mut().insert("last-event-id", seen.to_string().parse().unwrap());
         let resp = hub.send(req).await;
@@ -395,27 +393,6 @@ async fn a_resume_past_the_backfill_cap_reports_the_rest_up_to_the_next_live_row
         assert!(ids.contains(seq) != in_gap, "seq {seq}: delivered or in the gap, exactly one");
     }
     assert_eq!(ids.len(), cap + 1);
-}
-
-#[tokio::test]
-async fn the_activity_stream_renders_a_gap_as_its_range() {
-    let hub = TestHub::new(stream_config());
-    let cap = ua_server::events::BACKFILL_CAP;
-    let mut last_read = 0;
-    for i in 0..cap + 10 {
-        let seq = append(&hub, "test.keep", i);
-        if i + 1 == cap {
-            last_read = seq;
-        }
-    }
-    let mut req = get("/ui/activity/stream?channel_prefix=test.keep", None, Some(AGENT_A));
-    req.headers_mut().insert("last-event-id", "0".parse().unwrap());
-    let resp = hub.send(req).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let live = append(&hub, "test.keep", 0);
-    let text = read_sse(resp, |t| t.contains(&format!("id: {live}\n"))).await;
-    let expected = format!("Some events #{} to #{} could not be loaded", last_read + 1, live - 1);
-    assert!(text.contains(&expected), "missing {expected:?}");
 }
 
 /// A managed token for `label`, as `agent_token_issue` stores it.
@@ -523,7 +500,7 @@ async fn logging_out_ends_an_open_activity_stream() {
     let hub = TestHub::new(stream_config());
     let cookie = hub.sign_in("operator").await;
     let csrf = hub.csrf(&cookie).await;
-    let resp = hub.send(get("/ui/activity/stream", Some(&cookie), None)).await;
+    let resp = hub.send(get("/api/events/stream", Some(&cookie), None)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let out = hub.send(common::form("/logout", &[("csrf", &csrf)], Some(&cookie))).await;
     assert!(out.status().is_redirection());
@@ -810,7 +787,7 @@ async fn host_guard_covers_login_and_oauth_and_proxied_api_origin() {
 async fn open_event_streams_end_when_the_server_shuts_down() {
     use tower::ServiceExt;
     let hub = TestHub::new(stream_config());
-    for path in ["/api/events/stream", "/ui/activity/stream"] {
+    for path in ["/api/events/stream"] {
         let ct = tokio_util::sync::CancellationToken::new();
         let app = ua_server::router(hub.state.clone(), ct.clone());
         let resp = app.clone().oneshot(get(path, None, Some(AGENT_A))).await.unwrap();

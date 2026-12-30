@@ -28,7 +28,7 @@ app in `web/`; libraries that were considered and are not used are under [Planne
 | Tool schemas | schemars 1.2 (`deny_unknown_fields`) | — | Every tool argument struct rejects unknown fields, as in the original. |
 | SSE | axum `response::sse` | — | Built in. |
 | HTML templates | askama 0.16 (+ askama_web) | minijinja 3.1 | Compile-time checked templates. |
-| Interactivity | htmx 2.0.11 + htmx-ext-sse 2.2, vendored | Datastar 1.0 | For the server-rendered pages; no Node toolchain. htmx 4 is released but is not `latest` until 2027. |
+| Interactivity | htmx 2.0.11, vendored | Datastar 1.0 | For the server-rendered pages; no Node toolchain. htmx 4 is released but is not `latest` until 2027. |
 | Web app | React 19 + Vite, Tailwind, TanStack Router, Query and Table, in `web/` | — | The newer Control Center at `/ui/app` ([ui.md](ui.md#the-react-app)). Its build is committed in `crates/ua-server/static/app`, so building the hub needs no Node; changing `web/` needs Node 22 or later. |
 | Static assets | memory-serve 2.4 | rust-embed 8.14 | Embedded, compressed at build time, ETags. |
 | CLI | clap 4.6 (derive) | bpaf | Standard. |

@@ -373,8 +373,7 @@ and would let a caller *lower* the baseline simply by hoisting a literal into a
 Likewise, restricting the scan to files that mention `rusqlite`/`Connection`/
 `WriteTx`/`Transaction` would miss production SQL inside `read_async` closures
 whose parameter type is inferred (today: `governance/worktrees.rs:310,320`,
-`audit/triage.rs:150`, `ua-server/src/events.rs:625`, and
-`ua-server/src/ui/activity.rs:155`). Every `.execute(`/`.prepare(`/
+`audit/triage.rs:150`, and `ua-server/src/events.rs:625`). Every `.execute(`/`.prepare(`/
 `.query_row(` call outside `ua-store` today is SQL; no non-SQL receiver exists
 in the tree.
 

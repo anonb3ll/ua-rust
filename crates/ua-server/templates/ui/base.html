@@ -8,7 +8,6 @@
 <title>{{ page.title }} · Control Center</title>
 <link rel="stylesheet" href="/ui/static/ui.css">
 <script src="/ui/static/htmx-2.0.11.min.js" defer></script>
-<script src="/ui/static/htmx-ext-sse-2.2.4.js" defer></script>
 <script src="/ui/static/handoff.js" defer></script>
 </head>
 <body hx-boost="true" hx-headers='{"X-CSRF-Token": "{{ page.csrf }}"}'>
@@ -29,7 +28,7 @@
       <li><a href="/ui/app/memory" hx-boost="false">Memory</a></li>
       <li><a href="/ui/kg"{% if page.nav == "kg" %} aria-current="page"{% endif %}>Knowledge</a></li>
       <li><a href="/ui/computations"{% if page.nav == "computations" %} aria-current="page"{% endif %}>Computations</a></li>
-      <li><a href="/ui/activity"{% if page.nav == "activity" %} aria-current="page"{% endif %}>Activity</a></li>
+      <li><a href="/ui/app/activity" hx-boost="false">Activity</a></li>
     </ul>
   </nav>
   <div class="who">

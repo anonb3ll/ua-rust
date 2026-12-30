@@ -37,7 +37,7 @@ other than `default` (active or suspended), `ua serve` refuses to start,
 `ua doctor` fails `auth_lockout` and `origin_security` (even on loopback),
 `system_doctor` reports `MISCONFIGURED`, unauthenticated non-public HTTP
 requests fail closed immediately with `401`, and already-open anonymous event
-streams (`/api/events/stream`, `/ui/activity/stream`) are revoked with
+streams (`/api/events/stream`) are revoked with
 `auth_revoked` (the per-event stream check caches a passing single-organization
 result on `AppState` for up to 1 second to avoid taking a pooled reader on
 every broadcast, while HTTP requests and auth-channel re-checks bypass the

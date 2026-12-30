@@ -87,9 +87,9 @@ reproduce. You will get an acknowledgement within a week.
   token from `UA_SLACK_APP_TOKEN`, which is equivalent to the signing secret
   and belongs in the same secret store
   ([docs/slack.md](docs/slack.md#socket-mode)).
-- **Event streams are governed.** `/api/events/stream` and
-  `/ui/activity/stream` open with an `event_log_query` call as the caller,
-  so a profile or policy that refuses the tool refuses the stream. An open
+- **Event streams are governed.** `/api/events/stream` opens with an
+  `event_log_query` call as the caller, so a profile or policy that refuses
+  the tool refuses the stream. An open
   stream re-checks its caller every 60 seconds, and within a quarter
   second when a token revocation or rotation, logout, session end, profile
   change or config revision is recorded (a burst of such events shares one
