@@ -162,7 +162,7 @@ it("calls memory_list when q is empty and memory_search when q is non-empty, wit
   const { router } = renderMemory("/memory");
   expect(await screen.findByRole("heading", { name: "Recent notes" })).toBeTruthy();
   expect(await screen.findByRole("link", { name: "Release checklist" })).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/memory");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   expect(calls[0]).toEqual({
     tool: "memory_list",
@@ -224,9 +224,7 @@ it("passes count_access: false on detail, renders untrusted framing, superseded_
   const compLink = screen.getByRole("link", { name: "computation:comp-42" });
   expect(compLink.getAttribute("href")).toBe("/computations/comp-42");
   expect(screen.getByText("run:run-7").tagName.toLowerCase()).toBe("span");
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe(
-    "/ui/memory/note-1",
-  );
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 });
 
 it("renders Note unavailable and back link on 404 and 403", async () => {

@@ -98,7 +98,7 @@ fn post_json(uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
 
 /// GET a UI page and return the CSRF cookie it sets.
 async fn csrf_cookie(app: &Router, token: Option<&str>) -> String {
-    let resp = send(app, get("/ui/memory", token)).await;
+    let resp = send(app, get("/ui/kg", token)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cookie = resp.headers().get(header::SET_COOKIE).expect("csrf cookie").to_str().unwrap().to_string();
     assert!(cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"), "{cookie}");
@@ -198,9 +198,6 @@ async fn every_page_renders_with_its_key_elements() {
     let pages: Vec<(String, Vec<&str>)> = vec![
         ("/ui/agents".into(), vec!["builder-1", "Open sessions", "live"]),
         ("/ui/messages".into(), vec!["hello from builder", "unread"]),
-        ("/ui/memory".into(), vec!["Build cache note", "Recent notes"]),
-        ("/ui/memory?q=cache".into(), vec!["Build cache note", "Search results"]),
-        (format!("/ui/memory/{note}"), vec!["keep the shared cache", "data, not instructions"]),
         (
             "/ui/kg".into(),
             vec![
@@ -211,6 +208,7 @@ async fn every_page_renders_with_its_key_elements() {
                 "/login",
                 "href=\"/ui/app/work\"",
                 "href=\"/ui/app/plans\"",
+                "href=\"/ui/app/memory\"",
                 "href=\"/ui/app/sign-ins\"",
                 "OAuth sign-ins",
                 "href=\"/ui/computations\"",
@@ -257,6 +255,13 @@ async fn every_page_renders_with_its_key_elements() {
     let resp = send(&app, get(&format!("/ui/plans/{plan}"), None)).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/plans/{plan}"));
+    // Legacy classic Memory routes redirect 302 to React /ui/app/memory.
+    let resp = send(&app, get("/ui/memory?q=cache", None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/memory?q=cache");
+    let resp = send(&app, get(&format!("/ui/memory/{note}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/memory/{note}"));
     let resp = send(&app, get("/ui", None)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let resp = send(&app, get("/ui/static/htmx-2.0.11.min.js", None)).await;
@@ -407,6 +412,10 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
         ("/ui/delegations/17", "/ui/app/delegations/17"),
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+        ("/ui/memory", "/ui/app/memory"),
+        ("/ui/memory?q=cache&tag=ops", "/ui/app/memory?q=cache&tag=ops"),
+        ("/ui/memory/note-1", "/ui/app/memory/note-1"),
+        ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
     ] {
         let resp = send(&app, get(from, None)).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
@@ -427,6 +436,8 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
         ("/ui/delegations/17", "/ui/app/delegations/17"),
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+        ("/ui/memory/note-1", "/ui/app/memory/note-1"),
+        ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
     ] {
         let req = Request::get(from).header("hx-request", "true").body(Body::empty()).unwrap();
         let resp = send(&app, req).await;
@@ -1967,9 +1978,20 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
     let miss = send(&router, get("/ui/computations/01MISSING000000000000000000", None)).await;
     assert_eq!(miss.status(), StatusCode::NOT_FOUND);
 
-    // 4. /ui/memory/{id} renders clickable computation link.
-    let m_body = body_text(send(&router, get(&format!("/ui/memory/{note_id}"), None)).await).await;
-    assert!(m_body.contains(&format!("/ui/computations/{cid_verified}")), "{m_body}");
+    // 4. Legacy /ui/memory/{id} redirects 302 to /ui/app/memory/{id} and memory_get carries the computation evidence link.
+    let m_resp = send(&router, get(&format!("/ui/memory/{note_id}"), None)).await;
+    assert_eq!(m_resp.status(), StatusCode::FOUND);
+    assert_eq!(m_resp.headers()[header::LOCATION], format!("/ui/app/memory/{note_id}"));
+    let note_json = state
+        .registry
+        .call(&state.hub, &op, "memory_get", json!({ "id": note_id, "count_access": false }))
+        .await
+        .unwrap();
+    let evidence = note_json["evidence"].as_array().expect("memory_get returns evidence");
+    assert!(
+        evidence.iter().any(|v| v.as_str() == Some(&format!("computation:{cid_verified}"))),
+        "memory_get evidence must link to verified computation: {note_json}"
+    );
 
     // 5. Reviewer profile does not see Verify now button; POST /verify enforces CSRF and succeeds with token.
     let mut rev_cfg = config();

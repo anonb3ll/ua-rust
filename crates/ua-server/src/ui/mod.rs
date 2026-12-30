@@ -20,7 +20,6 @@ mod computations;
 mod coord;
 mod costs;
 mod kg;
-mod memory;
 mod runs;
 mod spa;
 
@@ -64,8 +63,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/runs/{id}", get(runs::run))
         .route("/ui/routines", get(runs::routines))
         .route("/ui/costs", get(costs::page))
-        .route("/ui/memory", get(memory::search))
-        .route("/ui/memory/{id}", get(memory::note))
+        .route("/ui/memory", get(redirect_memory))
+        .route("/ui/memory/{id}", get(redirect_memory_note))
         .route("/ui/kg", get(kg::index))
         .route("/ui/kg/entities/{id}", get(kg::entity))
         .route("/ui/kg/review", get(kg::review))
@@ -188,6 +187,23 @@ async fn redirect_delegation_detail(headers: HeaderMap, Path(id): Path<i64>, uri
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/delegations/{id}?{q}"),
         _ => format!("/ui/app/delegations/{id}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_memory(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/memory?{q}"),
+        _ => "/ui/app/memory".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_memory_note(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/memory/{seg}?{q}"),
+        _ => format!("/ui/app/memory/{seg}"),
     };
     redirect_to_app(&headers, loc)
 }
