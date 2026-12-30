@@ -268,14 +268,16 @@ async fn every_page_renders_with_its_key_elements() {
     }
     let resp = send(&app, get("/ui", None)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let resp = send(&app, get("/ui/static/htmx-2.0.11.min.js", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let resp = send(&app, get("/ui/static/ui.css", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    // Retired classic static assets are gone (404).
+    for gone in ["/ui/static/htmx-2.0.11.min.js", "/ui/static/ui.css", "/ui/static/handoff.js"] {
+        let resp = send(&app, get(gone, None)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{gone}");
+    }
 }
 
 /// The React page answers at every path its router owns, and each file it
-/// names is one the hub serves.
+/// names is one the hub serves with security headers, while retired classic
+/// static files answer 404.
 #[tokio::test]
 async fn the_react_page_and_its_assets_are_served() {
     let (app, _) = app(local_config());
@@ -285,6 +287,9 @@ async fn the_react_page_and_its_assets_are_served() {
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "{uri}");
         assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{uri}");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+        assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY", "{uri}");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "same-origin", "{uri}");
         html = body_text(resp).await;
         assert!(html.contains("id=\"root\""), "{uri}");
     }
@@ -294,7 +299,15 @@ async fn the_react_page_and_its_assets_are_served() {
         "{html}"
     );
     for uri in assets {
-        assert_eq!(send(&app, get(uri, None)).await.status(), StatusCode::OK, "{uri}");
+        let resp = send(&app, get(uri, None)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{uri}");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+        assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY", "{uri}");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "same-origin", "{uri}");
+    }
+    for gone in ["/ui/static/htmx-2.0.11.min.js", "/ui/static/ui.css", "/ui/static/handoff.js"] {
+        assert_eq!(send(&app, get(gone, None)).await.status(), StatusCode::NOT_FOUND, "{gone}");
     }
 }
 

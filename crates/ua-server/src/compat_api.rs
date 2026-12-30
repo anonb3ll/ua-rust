@@ -104,7 +104,7 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 
 /// External error message safe for HTTP responses: internal errors log at warn
 /// level and return `"internal error"` instead of leaking store or OS details.
-pub(crate) fn public_error_message(e: &UaError) -> String {
+pub fn public_error_message(e: &UaError) -> String {
     match e {
         UaError::Internal(msg) => {
             tracing::warn!(error = %msg, "internal error masked from HTTP response");

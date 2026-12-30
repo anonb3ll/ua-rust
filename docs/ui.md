@@ -1,11 +1,11 @@
 # Control Center (web UI)
 
-`ua serve` serves a server-rendered Control Center at `/ui` on the hub's bind
-address (default `http://127.0.0.1:8765/ui`). It needs no Node toolchain and
-loads nothing from a CDN: remaining classic pages are askama templates with
-htmx 2.0, retired routes redirect to the React app at `/ui/app`, and the static
-files are embedded in release builds with memory-serve (debug builds read
-`crates/ua-server/static/` from disk).
+`ua serve` serves the Control Center at `/ui` on the hub's bind address
+(default `http://127.0.0.1:8765/ui`). It needs no Node toolchain at runtime and
+loads nothing from a CDN: `/ui/app` serves the React Control Center, legacy
+`/ui/*` routes redirect to their `/ui/app/*` equivalents, and the built bundle
+under `crates/ua-server/static/app/` is embedded in release builds with
+memory-serve (debug builds read `crates/ua-server/static/` from disk).
 
 ## Try a first task with two assistants
 
@@ -64,13 +64,15 @@ that section rather than failing the page. Approve, deny and revoke run
 `approval_resolve`, which agent profiles do not expose and which refuses
 self-approval, so an agent token cannot clear its own gate through the UI.
 
-A page is composed from several reads (the Work board makes six
-`task_list` calls). For a **verified human's browser session** (the session
-cookie) those reads run inside `page_reads` (`ua_tools::registry`): every
-check applies as above, but a *skip-eligible* call that succeeds leaves no
-`tool_calls` row, so viewing a page writes nothing to the database. A call
-is skip-eligible when the tool is read-only, no approval gate applies, it
-has no side effect for these arguments, and no policy file is loaded.
+Composed API views (`GET /api/board` and `GET /api/tasks`) combine several
+read-only tool calls (the Work board makes six `task_list` calls plus
+dependency and delegation reads). For a **verified human's browser session**
+(the session cookie) those reads run inside `page_reads`
+(`ua_tools::registry`): every check applies as above, but a *skip-eligible*
+call that succeeds leaves no `tool_calls` row, so viewing the board writes
+nothing to the database. A call is skip-eligible when the tool is read-only,
+no approval gate applies, it has no side effect for these arguments, and no
+policy file is loaded.
 
 Everything else records as usual:
 - refusals reach the ledger;
@@ -88,13 +90,12 @@ call statistics (`metrics_snapshot`, `perf_summary`, `check_anomalies`, the
 call counts, `evidence_report`) leave those rows out, because their
 successful siblings left none.
 
-Any other caller is recorded. An agent token on a `/ui` page records every
-call. `GET /api/board` for a caller other than a human's browser session
-writes **one** summary row per view (tool `api_board`, outcome `ok` or the
-first inner failure's code) instead of its six to eight inner reads, so
-agent activity, performance and evidence reports still see the view. MCP
-and `/api/tools/{name}` calls are never inside a page scope: each records
-one row.
+Any other caller is recorded. `GET /api/board` and `GET /api/tasks` for a
+caller other than a human's browser session write **one** summary row per
+view (tool `api_board` or `api_tasks`, outcome `ok` or the first inner
+failure's code) instead of their inner reads, so agent activity, performance
+and evidence reports still see the view. MCP and `/api/tools/{name}` calls
+are never inside a page scope: each records one row.
 
 The live feed (`/api/events/stream` for JSON clients and the React Activity
 page) opens with one `event_log_query` call as the caller, so a profile or
@@ -297,8 +298,6 @@ machines.
   `allowed_hosts` and the `public_url` host. The names checked are the
   `Host` header and, for HTTP/2 (which may send no `Host`), the
   `:authority`; every name present must be allowed.
-- htmx is configured with `allowEval` and `allowScriptTags` off and
-  `selfRequestsOnly` on.
 
 ## Compatibility API
 
@@ -338,5 +337,5 @@ generic deliverables ([parity.md](parity.md)).
 
 ## Third-party files
 
-The vendored htmx files and their licenses are listed in
+Third-party front-end bundle notices and licenses are listed in
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

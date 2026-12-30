@@ -528,7 +528,7 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/computations",
         "/ui/computations/none",
         "/ui/app",
-        "/ui/static/ui.css",
+        "/ui/static/app/index.html",
         "/healthz",
         "/readyz",
         "/login",
