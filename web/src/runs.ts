@@ -46,6 +46,12 @@ export interface RunRow {
   agent?: string | null;
   status?: string | null;
   outcome?: string | null;
+  harness?: string | null;
+  attempt?: number | string | null;
+  fence?: number | string | null;
+  evidence_ref?: string | null;
+  failure_reason?: string | null;
+  termination_outcome?: string | null;
   started_at?: string | null;
   ended_at?: string | null;
   lease_expires_at?: string | null;

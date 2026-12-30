@@ -20,6 +20,12 @@ export class ApprovalPending extends Error {
   }
 }
 
+export interface SessionMembership {
+  org_id: string;
+  identity: string;
+  role: string;
+}
+
 export interface Session {
   identity: string;
   kind: string;
@@ -27,6 +33,9 @@ export interface Session {
   auth: "cookie" | "bearer" | "none";
   csrf_token?: string;
   org_id?: string;
+  hub_owner?: boolean;
+  owner_dispatch_self_approve_enabled?: boolean;
+  memberships?: SessionMembership[];
 }
 
 async function readJson(resp: Response): Promise<Record<string, unknown>> {

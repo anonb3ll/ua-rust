@@ -13,8 +13,12 @@
  * task as newest.
  */
 import { queryOptions } from "@tanstack/react-query";
-import { ApiError, callTool } from "./api";
-import type { ApprovalListRow } from "./approvals";
+import { ApiError, callTool, type Session } from "./api";
+import {
+  type ApprovalDetailResponse,
+  type ApprovalListRow,
+  fetchApprovalDetail,
+} from "./approvals";
 import {
   type AgentListResponse,
   type AgentRow,
@@ -34,6 +38,9 @@ import type { Priority, TaskObjectResponse } from "./tasks";
 /** Non-agent node backends excluded from dispatch_task routing (`dispatch/tools.rs`). */
 const NON_RUNNABLE_BACKENDS = new Set(["acceptance", "command"]);
 
+/** Live dispatch run states (`crates/ua-tools/src/families/dispatch/states.rs`). */
+const LIVE_DISPATCH_STATES = new Set(["claimed", "launched", "running"]);
+
 /** Look back 7 days for recent completed tasks with a compact limit large enough to avoid truncation. */
 export const RECENT_DONE_WINDOW_DAYS = 7;
 export const DONE_TASKS_LIMIT = 1000;
@@ -45,6 +52,30 @@ export interface NodeRow {
   status?: string | null;
   live?: boolean | number | null;
   backends?: string[] | null;
+  detail?: string | null;
+  worktree_roots?: string[] | null;
+}
+
+export interface OwnedNodeInfo {
+  node: string;
+  status: string;
+  live: boolean;
+  runnableBackends: string[];
+  /** Configured node worktree roots when returned by `node_list` (`detail: "full"`), else `null`. */
+  worktreeRoots: string[] | null;
+}
+
+export interface LiveDispatchRun {
+  runId: string;
+  taskId: number | null;
+  state: string;
+  harness: string;
+  evidenceRef: string;
+  startedAt: string;
+  leaseExpiresAt: string;
+  attempt: number | null;
+  fence: number | null;
+  terminationOutcome: string;
 }
 
 export interface NodeListResponse {
@@ -80,6 +111,7 @@ export interface CompactTaskRow {
   claimed_by?: string | null;
   next_owner?: string | null;
   waiting_on?: string | null;
+  worktree_path?: string | null;
   updated_at?: string | null;
   completed_at?: string | null;
 }
@@ -152,6 +184,9 @@ export interface JoinedAgent {
   approvals: ApprovalListRow[];
   lastResult: AgentLastResult | null;
   startability: AgentStartability;
+  ownedNodes: OwnedNodeInfo[];
+  startableNodes: OwnedNodeInfo[];
+  liveDispatchRuns: LiveDispatchRun[];
   summaryState: AgentSummaryState;
 }
 
@@ -492,6 +527,7 @@ export async function fetchTaskForAssignCheck(taskId: number): Promise<CompactTa
     claimed_by: res.task.claimed_by,
     next_owner: res.task.next_owner,
     waiting_on: res.task.waiting_on,
+    worktree_path: res.task.worktree_path ?? null,
     updated_at: res.task.updated_at,
     completed_at: res.task.completed_at,
   };
@@ -974,6 +1010,43 @@ function runnableBackends(node: NodeRow): string[] {
   return out;
 }
 
+function ownedNodesForAgent(
+  label: string,
+  nodesPanel: PanelResult<NodeListResponse>,
+): OwnedNodeInfo[] {
+  if (!nodesPanel.ok) return [];
+  const out: OwnedNodeInfo[] = [];
+  for (const n of nodesPanel.data.nodes ?? []) {
+    if (asText(n.agent) !== label) continue;
+    const nodeName = asText(n.node).trim();
+    if (!nodeName) continue;
+    const roots = Array.isArray(n.worktree_roots)
+      ? n.worktree_roots.map((r) => asText(r).trim()).filter(Boolean)
+      : null;
+    out.push({
+      node: nodeName,
+      status: asText(n.status).trim() || (isTruthy(n.live) ? "live" : "offline"),
+      live: isNodeLive(n),
+      runnableBackends: runnableBackends(n),
+      worktreeRoots: roots,
+    });
+  }
+  out.sort((a, b) => {
+    if (a.live !== b.live) return a.live ? -1 : 1;
+    return a.node.localeCompare(b.node);
+  });
+  return out;
+}
+
+function parseOptionalInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
 function computeStartability(
   label: string,
   nodesPanel: PanelResult<NodeListResponse>,
@@ -1187,11 +1260,30 @@ export function buildAgentsBoard(
   }
 
   const latestRunByAgent = new Map<string, AgentLastResult>();
+  const liveDispatchRunsByAgent = new Map<string, LiveDispatchRun[]>();
   if (data.runs.ok) {
     for (const r of data.runs.data.runs ?? []) {
-      if (!isFinishedRun(r)) continue;
       const agent = asText(r.agent).trim();
       if (!agent) continue;
+      const runKind = asText(r.kind).trim().toLowerCase();
+      const statusLower = asText(r.status).trim().toLowerCase();
+      if (runKind === "dispatch" && LIVE_DISPATCH_STATES.has(statusLower) && !isFinishedRun(r)) {
+        const list = liveDispatchRunsByAgent.get(agent) ?? [];
+        list.push({
+          runId: r.run_id,
+          taskId: parseTaskId(r.task_id),
+          state: statusLower,
+          harness: asText(r.harness).trim(),
+          evidenceRef: asText(r.evidence_ref).trim(),
+          startedAt: asText(r.started_at),
+          leaseExpiresAt: asText(r.lease_expires_at),
+          attempt: parseOptionalInt(r.attempt),
+          fence: parseOptionalInt(r.fence),
+          terminationOutcome: asText(r.termination_outcome).trim(),
+        });
+        liveDispatchRunsByAgent.set(agent, list);
+      }
+      if (!isFinishedRun(r)) continue;
       const at = asText(r.ended_at) || asText(r.started_at);
       const candidate: AgentLastResult = {
         kind: "run",
@@ -1205,6 +1297,9 @@ export function buildAgentsBoard(
       if (!existing || compareDescTimestamp(candidate.at, existing.at) < 0) {
         latestRunByAgent.set(agent, candidate);
       }
+    }
+    for (const list of liveDispatchRunsByAgent.values()) {
+      list.sort((a, b) => compareDescTimestamp(a.startedAt, b.startedAt));
     }
   }
 
@@ -1235,6 +1330,7 @@ export function buildAgentsBoard(
     ...questionsByAgent.keys(),
     ...approvalsByAgent.keys(),
     ...doingByAgent.keys(),
+    ...liveDispatchRunsByAgent.keys(),
   ]);
 
   const active: JoinedAgent[] = [];
@@ -1271,6 +1367,9 @@ export function buildAgentsBoard(
     }
 
     const startability = computeStartability(label, data.nodes);
+    const ownedNodes = ownedNodesForAgent(label, data.nodes);
+    const startableNodes = ownedNodes.filter((n) => n.live && n.runnableBackends.length > 0);
+    const liveDispatchRuns = liveDispatchRunsByAgent.get(label) ?? [];
 
     // Only blocking questions (`part` / `all`), pending approvals, or a session explicitly
     // reporting `waiting_on_person` escalate the card out of `working`. Non-blocking questions
@@ -1279,12 +1378,15 @@ export function buildAgentsBoard(
       approvals.length > 0 ||
       questions.some(isBlockingQuestion) ||
       sessions.some((s) => asText(s.activity) === "waiting_on_person");
-    const hasWorkingSession = sessions.some(
-      (s) => asText(s.activity) === "working" || (isTruthy(s.live) && asText(s.activity) === ""),
-    );
+    const hasWorkingSession =
+      liveDispatchRuns.length > 0 ||
+      sessions.some(
+        (s) => asText(s.activity) === "working" || (isTruthy(s.live) && asText(s.activity) === ""),
+      );
     const holdsWork =
       sessions.length > 0 ||
       claimedTasks.length > 0 ||
+      liveDispatchRuns.length > 0 ||
       rosterOpenSessions > 0 ||
       rosterActiveTasks > 0;
     const isOffline = isOfflineLiveness(liveness);
@@ -1320,6 +1422,9 @@ export function buildAgentsBoard(
       approvals,
       lastResult,
       startability,
+      ownedNodes,
+      startableNodes,
+      liveDispatchRuns,
       summaryState,
     };
 
@@ -1355,5 +1460,715 @@ export function buildAgentsBoard(
     rosterFailed: !data.agents.ok,
     sessionsFailed: !data.sessions.ok,
     doingTasksFailed: !data.doingTasks.ok,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Start and Stop controls (#3467 Part 2)
+// ---------------------------------------------------------------------------
+
+export type StartAccess =
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason: "loading" | "unverified" | "not_hub_owner" | "config_disabled" | "not_org_owner";
+      message: string;
+    };
+
+function isVerifiedHumanBrowserSession(session: Session | null | undefined): session is Session {
+  return Boolean(
+    session &&
+      session.verified === true &&
+      session.auth === "cookie" &&
+      (session.kind === "human" || session.kind === "person"),
+  );
+}
+
+/**
+ * Determine whether the signed-in browser session may use one-click owner Start
+ * (preview + self-approve + dispatch). Fails closed whenever the hub does not
+ * confirm eligibility so the UI never offers a Start button bound to be refused.
+ */
+export function getStartAccess(session: Session | null | undefined): StartAccess {
+  if (!session) {
+    return { allowed: false, reason: "loading", message: "" };
+  }
+  if (!isVerifiedHumanBrowserSession(session)) {
+    return {
+      allowed: false,
+      reason: "unverified",
+      message:
+        "Another person must approve starting a run (sign in with a browser session as the hub owner to approve your own Start).",
+    };
+  }
+  const orgId = (session.org_id ?? "default").trim() || "default";
+  if (orgId === "default") {
+    if (session.hub_owner !== true) {
+      return {
+        allowed: false,
+        reason: "not_hub_owner",
+        message:
+          "Another person must approve starting a run (only the hub owner can approve their own Start).",
+      };
+    }
+    if (session.owner_dispatch_self_approve_enabled !== true) {
+      return {
+        allowed: false,
+        reason: "config_disabled",
+        message:
+          "Another person must approve starting a run (one-click owner self-approval is turned off in hub settings).",
+      };
+    }
+    return { allowed: true };
+  }
+  const isOrgOwner =
+    Array.isArray(session.memberships) &&
+    session.memberships.some((m) => m.org_id === orgId && m.role === "org_owner");
+  if (!isOrgOwner) {
+    return {
+      allowed: false,
+      reason: "not_org_owner",
+      message:
+        "Another person must approve starting a run (only an organization owner can approve their own Start).",
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Whether the signed-in browser user may cancel a hub-dispatched run (`dispatch_cancel`),
+ * matching `holds_org_operator` (`ua-org/src/authz.rs:452-459`): hub owner in `default` org,
+ * or active `org_owner` in a non-default org.
+ */
+export function canStopDispatch(session: Session | null | undefined): boolean {
+  if (!isVerifiedHumanBrowserSession(session)) {
+    return false;
+  }
+  const orgId = (session.org_id ?? "default").trim() || "default";
+  if (orgId === "default") return session.hub_owner === true;
+  return (
+    Array.isArray(session.memberships) &&
+    session.memberships.some((m) => m.org_id === orgId && m.role === "org_owner")
+  );
+}
+
+/** Normalize a POSIX path by collapsing duplicate slashes and trimming trailing slashes (except "/"). */
+export function normalizePosixPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const collapsed = trimmed.replace(/\/+/g, "/");
+  if (collapsed.length > 1 && collapsed.endsWith("/")) {
+    return collapsed.slice(0, -1);
+  }
+  return collapsed;
+}
+
+/** Require an explicit absolute POSIX path with no traversal segments or control characters. */
+export function isSafeAbsolutePosixPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code === 0 || code < 0x20 || code === 0x7f) return false;
+  }
+  const parts = normalizePosixPath(trimmed).split("/").filter(Boolean);
+  return parts.every((seg) => seg !== "." && seg !== "..");
+}
+
+/** Return true when `candidate` equals or lies inside `root` (both safe absolute POSIX paths). */
+export function isPosixPathInside(candidate: string, root: string): boolean {
+  if (!isSafeAbsolutePosixPath(candidate) || !isSafeAbsolutePosixPath(root)) return false;
+  const normCandidate = normalizePosixPath(candidate);
+  const normRoot = normalizePosixPath(root);
+  if (normRoot === "/") return true;
+  return normCandidate === normRoot || normCandidate.startsWith(`${normRoot}/`);
+}
+
+/** Exact `dispatch_task` arguments accepted by `TaskArgs` (`#[serde(deny_unknown_fields)]`). */
+export interface DispatchTaskArgs {
+  task_id: number;
+  agent: string;
+  node: string;
+  backend: string;
+  prompt?: string;
+  node_timeout_s?: number;
+}
+
+export interface FrozenDispatchRequest {
+  /** Client-only attempt key for double-click / async correlation; never sent to `dispatch_task`. */
+  attemptKey: string;
+  args: DispatchTaskArgs;
+  /** Normalized absolute `task.worktree_path` checked before parking. */
+  intendedCwd: string;
+  taskTitle: string;
+}
+
+export interface BoundNodeDispatch {
+  taskId: number;
+  runId: string;
+  agent: string;
+  node: string;
+  backend: string;
+  nodeCwd: string;
+  nodeTimeoutS: number;
+  promptSource: "task" | "args";
+  promptSha256: string;
+}
+
+export interface DispatchTaskRoutedResponse {
+  ok?: boolean;
+  run_id: string;
+  state?: string;
+  fence?: number;
+  routed?: string;
+  node?: string;
+  backend?: string;
+  cwd?: string;
+  item_id?: string | null;
+  evidence_ref?: string | null;
+  waiting?: unknown;
+  task_id?: number;
+  agent_label?: string;
+  budget_warnings?: string[];
+}
+
+export interface ParkedPreviewData {
+  request: FrozenDispatchRequest;
+  approvalId: number;
+  detail: ApprovalDetailResponse;
+  bound: BoundNodeDispatch | null;
+  blockingIssues: string[];
+  bindingChangedNotice?: {
+    oldApprovalId: number;
+    changedFields: string[];
+    oldStatus: "revoked" | "already_expired" | "revoke_failed";
+    revokeError?: string;
+  };
+}
+
+export type ParkedValidationOutcome =
+  | { kind: "already_started"; runId: string; bound: BoundNodeDispatch | null }
+  | { kind: "already_approved"; data: ParkedPreviewData }
+  | { kind: "preview"; data: ParkedPreviewData };
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * Parse the stored `dispatch_task` node binding using the exact same contract as
+ * `DispatchPreview.tsx`. Returns `null` if the payload is incomplete, omitted, or
+ * fails shape/byte-length checks.
+ */
+export function parseBoundNodeDispatch(
+  approval: Pick<ApprovalDetailResponse, "tool" | "payload" | "payload_complete" | "payload_omissions">,
+): BoundNodeDispatch | null {
+  if (
+    approval.tool !== "dispatch_task" ||
+    approval.payload_complete !== true ||
+    (Array.isArray(approval.payload_omissions) && approval.payload_omissions.length > 0)
+  ) {
+    return null;
+  }
+  if (!approval.payload || typeof approval.payload !== "object" || Array.isArray(approval.payload)) {
+    return null;
+  }
+  const p = approval.payload as Record<string, unknown>;
+  const {
+    task_id,
+    run_id,
+    agent,
+    node,
+    backend,
+    node_cwd,
+    node_timeout_s,
+    prompt_source,
+    prompt_sha256,
+  } = p;
+  if (
+    !isPositiveSafeInt(task_id) ||
+    !isNonEmptyString(run_id) ||
+    !isNonEmptyString(agent) ||
+    !isNonEmptyString(node) ||
+    !isNonEmptyString(backend) ||
+    !isNonEmptyString(node_cwd) ||
+    !isPositiveSafeInt(node_timeout_s) ||
+    !isNonEmptyString(prompt_sha256) ||
+    !/^[0-9a-f]{64}$/.test(prompt_sha256)
+  ) {
+    return null;
+  }
+  if (prompt_source !== "task" && prompt_source !== "args") return null;
+  const prompt = prompt_source === "task" ? p.prompt_text : p.prompt;
+  if (typeof prompt !== "string") return null;
+  const bytes = new TextEncoder().encode(prompt).length;
+  if (prompt_source === "task" && p.prompt_bytes !== bytes) return null;
+
+  return {
+    taskId: task_id,
+    runId: run_id.trim(),
+    agent: agent.trim(),
+    node: node.trim(),
+    backend: backend.trim(),
+    nodeCwd: node_cwd.trim(),
+    nodeTimeoutS: node_timeout_s,
+    promptSource: prompt_source,
+    promptSha256: prompt_sha256,
+  };
+}
+
+/**
+ * Validate the hub-stored approval against the frozen Start request before
+ * permitting Confirm. Explicitly catches silent `node_cwd` fallbacks to generic
+ * worktree roots (`dispatch/tools.rs:616-663`), backend/node/agent/task drift,
+ * incomplete payloads, and server-side approver refusals.
+ */
+export function validateParkedDispatch(
+  detail: ApprovalDetailResponse,
+  request: FrozenDispatchRequest,
+  startableNodes: OwnedNodeInfo[],
+  approvalId: number,
+  bindingChangedNotice?: ParkedPreviewData["bindingChangedNotice"],
+): ParkedValidationOutcome {
+  const bound = parseBoundNodeDispatch(detail);
+  const status = asText(detail.status).trim().toLowerCase();
+  const detailRunId = asText(detail.run_id).trim();
+
+  if (status === "consumed" && detailRunId) {
+    return { kind: "already_started", runId: detailRunId, bound };
+  }
+
+  const blockingIssues: string[] = [];
+  const targetNode = startableNodes.find((n) => n.node === request.args.node) ?? null;
+
+  if (!bound) {
+    blockingIssues.push(
+      "The stored approval payload is incomplete or does not match a node dispatch. Confirm is blocked.",
+    );
+  } else {
+    const parkedCwd = normalizePosixPath(bound.nodeCwd);
+    const expectedCwd = normalizePosixPath(request.intendedCwd);
+    if (parkedCwd !== expectedCwd) {
+      const hitGenericRoot = Boolean(
+        targetNode?.worktreeRoots?.some((r) => normalizePosixPath(r) === parkedCwd),
+      );
+      blockingIssues.push(
+        hitGenericRoot
+          ? `Working directory mismatch: task #${request.args.task_id} is assigned to ${expectedCwd}, but the hub parked the node root ${parkedCwd}. Withdraw this request and fix the task or node worktree before starting.`
+          : `Working directory mismatch: task #${request.args.task_id} is assigned to ${expectedCwd}, but the hub parked ${parkedCwd}. Withdraw this request and verify the assigned worktree before starting.`,
+      );
+    }
+    if (bound.node !== request.args.node) {
+      blockingIssues.push(
+        `Node mismatch: requested ${request.args.node}, but the hub parked ${bound.node}.`,
+      );
+    }
+    if (bound.backend.toLowerCase() !== request.args.backend.toLowerCase()) {
+      blockingIssues.push(
+        `Backend mismatch: requested ${request.args.backend}, but the hub parked ${bound.backend}.`,
+      );
+    }
+    if (bound.agent !== request.args.agent) {
+      blockingIssues.push(
+        `Agent mismatch: requested ${request.args.agent}, but the hub parked ${bound.agent}.`,
+      );
+    }
+    if (bound.taskId !== request.args.task_id) {
+      blockingIssues.push(
+        `Task mismatch: requested #${request.args.task_id}, but the hub parked #${bound.taskId}.`,
+      );
+    }
+  }
+
+  if (status === "approved" && detail.pass?.state === "live") {
+    return {
+      kind: "already_approved",
+      data: {
+        request,
+        approvalId,
+        detail,
+        bound,
+        blockingIssues,
+        bindingChangedNotice,
+      },
+    };
+  }
+
+  if (status !== "pending") {
+    blockingIssues.push(`Approval #${approvalId} is ${status || "no longer pending"} and cannot be confirmed.`);
+  }
+  if (detail.approver?.may_approve === "no") {
+    blockingIssues.push(
+      asText(detail.approver.reason).trim() ||
+        "Another person must approve this request; the hub will not let your session approve it.",
+    );
+  }
+
+  return {
+    kind: "preview",
+    data: {
+      request,
+      approvalId,
+      detail,
+      bound,
+      blockingIssues,
+      bindingChangedNotice,
+    },
+  };
+}
+
+export interface BindingChangedParsed {
+  oldApprovalId: number;
+  changedFields: string[];
+  newApprovalId: number | null;
+  /** True when the hub already expired the old pass on policy drift (`policy_changed`). */
+  alreadyExpired: boolean;
+}
+
+/**
+ * Parse `approval_binding_changed` or `binding_changed` refusal messages from the hub
+ * (`dispatch/tools.rs:956-964`, `approvals.rs:700-712`, `approvals.rs:751-759`).
+ */
+export function parseBindingChangedMessage(
+  message: string,
+  fallbackOldId: number,
+): BindingChangedParsed {
+  const oldMatch =
+    /\bapproval\s+#?(\d+)\s+(?:no longer matches|was decided under|was bound to policy digest)/i.exec(
+      message,
+    );
+  const newMatch = /\bapproval\s+#?(\d+)\s+was requested/i.exec(message);
+  const changedMatch = /\(changed:\s*([^)]+)\)/i.exec(message);
+  const policyChanged = /\(policy_changed\)|was bound to policy digest/i.test(message);
+  const oldParsed = oldMatch?.[1] ? parseOptionalInt(oldMatch[1]) : null;
+  const newParsed = newMatch?.[1] ? parseOptionalInt(newMatch[1]) : null;
+  const changedFields = changedMatch?.[1]
+    ? changedMatch[1]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : policyChanged
+      ? ["policy_digest"]
+      : [];
+  return {
+    oldApprovalId: oldParsed ?? fallbackOldId,
+    changedFields,
+    newApprovalId: newParsed,
+    alreadyExpired: policyChanged,
+  };
+}
+
+/** Call `dispatch_task` with the exact frozen args (never adding unknown keys). */
+export async function dispatchTaskToNode(
+  args: DispatchTaskArgs,
+): Promise<DispatchTaskRoutedResponse> {
+  return callTool<DispatchTaskRoutedResponse>("dispatch_task", args);
+}
+
+export type LostResponseReconciliation =
+  | { kind: "started"; runId: string; fromApproval: boolean }
+  | { kind: "approved_not_started"; detail: ApprovalDetailResponse }
+  | { kind: "still_pending"; detail: ApprovalDetailResponse }
+  | { kind: "unusable"; status: string; detail: ApprovalDetailResponse }
+  | { kind: "unknown"; lookupError: Error };
+
+/**
+ * After a lost/network-failed Step 2 response, inspect the stored approval and
+ * recent dispatch runs before ever offering Start again. Always rethrows HTTP 401.
+ */
+export async function reconcileAfterLostDispatchResponse(
+  data: ParkedPreviewData,
+): Promise<LostResponseReconciliation> {
+  const [approvalRes, runsRes] = await Promise.allSettled([
+    fetchApprovalDetail(data.approvalId),
+    callTool<RunListResponse>("run_list", {
+      kind: "dispatch",
+      agent: data.request.args.agent,
+      task_id: data.request.args.task_id,
+      limit: 20,
+    }),
+  ]);
+  rethrowIfUnauthorized(approvalRes, runsRes);
+
+  const expectedRunId = data.bound?.runId ?? "";
+
+  if (approvalRes.status === "fulfilled") {
+    const detail = approvalRes.value;
+    const status = asText(detail.status).trim().toLowerCase();
+    const runId = asText(detail.run_id).trim();
+    if (status === "consumed" && runId) {
+      return { kind: "started", runId, fromApproval: true };
+    }
+  }
+
+  if (runsRes.status === "fulfilled") {
+    const runs = runsRes.value.runs ?? [];
+    if (expectedRunId) {
+      const exact = runs.find((r) => asText(r.run_id).trim() === expectedRunId);
+      if (exact) {
+        return { kind: "started", runId: exact.run_id, fromApproval: false };
+      }
+    }
+    const liveMatch = runs.find((r) => {
+      const st = asText(r.status).trim().toLowerCase();
+      return (
+        asText(r.kind).trim().toLowerCase() === "dispatch" &&
+        LIVE_DISPATCH_STATES.has(st) &&
+        parseTaskId(r.task_id) === data.request.args.task_id &&
+        asText(r.agent).trim() === data.request.args.agent
+      );
+    });
+    if (liveMatch) {
+      return { kind: "started", runId: liveMatch.run_id, fromApproval: false };
+    }
+  }
+
+  if (approvalRes.status === "fulfilled") {
+    const detail = approvalRes.value;
+    const status = asText(detail.status).trim().toLowerCase();
+    if (status === "approved" && detail.pass?.state === "live") {
+      return { kind: "approved_not_started", detail };
+    }
+    if (status === "pending") {
+      return { kind: "still_pending", detail };
+    }
+    return { kind: "unusable", status: status || "unknown", detail };
+  }
+
+  const err =
+    approvalRes.reason instanceof Error
+      ? approvalRes.reason
+      : runsRes.status === "rejected" && runsRes.reason instanceof Error
+        ? runsRes.reason
+        : new Error("Could not check run or approval status on the hub.");
+  return { kind: "unknown", lookupError: err };
+}
+
+export interface DispatchCancelResponse {
+  ok?: boolean;
+  run_id?: string;
+  state?: string;
+  reason?: string;
+  cessation?: string;
+  termination?: string;
+  termination_outcome?: string;
+  fence?: number;
+  message?: string;
+  [key: string]: unknown;
+}
+
+export interface StopResultNotice {
+  tone: "ok" | "warn" | "neutral";
+  headline: string;
+  stopped: string[];
+  notStopped: string[];
+  runId: string;
+  cessation: string | null;
+  termination: string | null;
+}
+
+/** Cancel one hub-dispatched run through `dispatch_cancel` (per-call CSRF). */
+export async function cancelDispatchRun(params: {
+  runId: string;
+  reason?: string;
+}): Promise<DispatchCancelResponse> {
+  const args: Record<string, unknown> = { run_id: params.runId };
+  const trimmed = params.reason?.trim();
+  if (trimmed) args.reason = trimmed;
+  return callTool<DispatchCancelResponse>("dispatch_cancel", args);
+}
+
+/**
+ * Translate a `dispatch_cancel` response into honest stopped / not-stopped statements
+ * matching hub cessation and termination semantics (`dispatch/mod.rs:814-882`).
+ */
+export function describeDispatchCancelResult(
+  res: DispatchCancelResponse,
+  run: Pick<LiveDispatchRun, "runId" | "evidenceRef">,
+): StopResultNotice {
+  const runId = asText(res.run_id).trim() || run.runId;
+  const cessation = asText(res.cessation).trim().toLowerCase() || null;
+  const termination =
+    asText(res.termination).trim().toLowerCase() ||
+    asText(res.termination_outcome).trim().toLowerCase() ||
+    null;
+  const reason = asText(res.reason).trim().toLowerCase();
+  const state = asText(res.state).trim();
+  const isNodeRouted = run.evidenceRef.startsWith("node:");
+
+  if (res.ok === false) {
+    if (reason === "already_terminal") {
+      return {
+        tone: "neutral",
+        headline: `Run ${runId} had already ended (${state || "terminal"}).`,
+        stopped: ["Nothing new was stopped."],
+        notStopped: ["The run was already in a terminal state before this request."],
+        runId,
+        cessation,
+        termination,
+      };
+    }
+    if (reason === "cancellation_in_progress") {
+      return {
+        tone: "neutral",
+        headline: `Stop requested for ${runId} — cancellation is already in progress.`,
+        stopped: ["No duplicate stop signal was sent."],
+        notStopped: [
+          termination
+            ? `Existing cancellation status: ${termination}.`
+            : "Waiting for the in-progress cancellation to settle.",
+        ],
+        runId,
+        cessation,
+        termination,
+      };
+    }
+    if (reason === "stale_fence") {
+      return {
+        tone: "warn",
+        headline: `Run ${runId} moved to a newer attempt before Stop applied.`,
+        stopped: ["Nothing was stopped."],
+        notStopped: [
+          typeof res.fence === "number"
+            ? `The hub is on fence ${res.fence}; refresh to inspect the current run.`
+            : "Refresh to inspect the current run before stopping.",
+        ],
+        runId,
+        cessation,
+        termination,
+      };
+    }
+    return {
+      tone: "warn",
+      headline: `Stop did not run for ${runId}.`,
+      stopped: ["Nothing was stopped."],
+      notStopped: [
+        asText(res.message).trim() ||
+          (reason ? `The hub returned ${reason}.` : "The hub declined the stop request."),
+      ],
+      runId,
+      cessation,
+      termination,
+    };
+  }
+
+  if (cessation === "confirmed") {
+    if (termination === "killed" || termination === "killed_orphan") {
+      return {
+        tone: "ok",
+        headline: `Stopped ${runId} (cessation confirmed).`,
+        stopped: [
+          "Recorded cancellation on the hub and revoked the run credential.",
+          "Terminated the hub-managed process group and released the task slot.",
+        ],
+        notStopped: ["Sessions opened outside ua were not touched."],
+        runId,
+        cessation,
+        termination,
+      };
+    }
+    if (termination === "already_gone") {
+      return {
+        tone: "ok",
+        headline: isNodeRouted
+          ? `Cancelled queued node run ${runId} before launch.`
+          : `Cancelled ${runId} (no live process remained).`,
+        stopped: isNodeRouted
+          ? [
+              "Cancelled the queued node work item before launch (or it had already ended).",
+              "Revoked the run credential and released the task slot.",
+            ]
+          : [
+              "Recorded cancellation on the hub, revoked the run credential, and released the task slot.",
+            ],
+        notStopped: [
+          isNodeRouted
+            ? "Other sessions running on that machine were not touched."
+            : "Sessions opened outside ua were not touched.",
+        ],
+        runId,
+        cessation,
+        termination,
+      };
+    }
+    return {
+      tone: "ok",
+      headline: `Stopped ${runId} (cessation confirmed).`,
+      stopped: [
+        "Recorded cancellation on the hub, revoked the run credential, and released the task slot.",
+      ],
+      notStopped: ["Sessions opened outside ua were not touched."],
+      runId,
+      cessation,
+      termination,
+    };
+  }
+
+  if (termination === "node_cancel_requested") {
+    return {
+      tone: "warn",
+      headline: `Stop requested for ${runId} — remote stop not confirmed yet.`,
+      stopped: [
+        "Marked the run cancelled on the hub, flagged the node item for cancellation, and revoked the run credential.",
+      ],
+      notStopped: [
+        "The remote node process is not confirmed stopped yet; the task slot stays held until the node reports a receipt.",
+        "Other sessions running on that machine were not touched.",
+      ],
+      runId,
+      cessation,
+      termination,
+    };
+  }
+
+  if (termination === "kill_unconfirmed") {
+    return {
+      tone: "warn",
+      headline: `Stop requested for ${runId} — process may still be running.`,
+      stopped: [
+        "Marked the run cancelled on the hub, revoked the run credential, and signalled the process group.",
+      ],
+      notStopped: [
+        "At least one process remained alive; cessation is unconfirmed and the task slot stays held until retried or confirmed by an operator.",
+        "Sessions opened outside ua were not touched.",
+      ],
+      runId,
+      cessation,
+      termination,
+    };
+  }
+
+  if (termination === "not_ours") {
+    return {
+      tone: "warn",
+      headline: `Stop requested for ${runId} — process was not signalled.`,
+      stopped: ["Marked the run cancelled on the hub and revoked the run credential."],
+      notStopped: [
+        "No process was signalled because the hub could not prove ownership of the process group; cessation is unconfirmed and the task slot stays held.",
+        "Sessions opened outside ua were not touched.",
+      ],
+      runId,
+      cessation,
+      termination,
+    };
+  }
+
+  return {
+    tone: "warn",
+    headline: `Stop requested for ${runId} — cessation not confirmed.`,
+    stopped: ["Marked the run cancelled on the hub and revoked the run credential."],
+    notStopped: [
+      termination
+        ? `Cessation is not confirmed (${termination}); the task slot stays held until an operator confirms it stopped.`
+        : "Cessation is not confirmed; the task slot stays held until an operator confirms it stopped.",
+      "Sessions opened outside ua were not touched.",
+    ],
+    runId,
+    cessation,
+    termination,
   };
 }

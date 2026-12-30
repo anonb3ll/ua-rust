@@ -52,6 +52,8 @@ class FakeEventSource extends EventTarget {
 
 let calls: ToolCall[];
 let answer: (tool: string, args: Record<string, unknown>) => [number, unknown];
+let sessionReply: Record<string, unknown>;
+let customFetch: ((url: string, init?: RequestInit) => Promise<Response> | null) | null;
 
 function defaultAnswer(tool: string, args: Record<string, unknown>): [number, unknown] {
   if (tool === "agent_list") {
@@ -263,11 +265,17 @@ beforeEach(() => {
   calls = [];
   FakeEventSource.instances = [];
   answer = defaultAnswer;
+  sessionReply = { identity: "operator", kind: "human", verified: true, auth: "cookie", csrf_token: "csrf-agents-1" };
+  customFetch = null;
 
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (url === "/api/session") {
-      return Response.json({ identity: "operator", auth: "cookie", csrf_token: "csrf-agents-1" });
+      return Response.json(sessionReply);
+    }
+    if (customFetch) {
+      const custom = customFetch(url, init);
+      if (custom !== null) return custom;
     }
     const tool = url.replace("/api/tools/", "");
     const args = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -303,6 +311,11 @@ function openAgents() {
     path: "/approvals/$id",
     component: () => <p>Approval detail</p>,
   });
+  const runs = createRoute({
+    getParentRoute: () => root,
+    path: "/runs",
+    component: () => <p>Runs</p>,
+  });
   const runDetail = createRoute({
     getParentRoute: () => root,
     path: "/runs/$id",
@@ -314,7 +327,7 @@ function openAgents() {
     component: () => <p>Messages</p>,
   });
   const router = createRouter({
-    routeTree: root.addChildren([agents, work, approvals, approvalDetail, runDetail, messages]),
+    routeTree: root.addChildren([agents, work, approvals, approvalDetail, runs, runDetail, messages]),
     basepath: "/ui/app",
     history: createMemoryHistory({ initialEntries: ["/ui/app/agents"] }),
   });
@@ -1497,4 +1510,1075 @@ it("detects question_list truncation when total > count and blocks free/nothing-
   expect(within(card2).getByText("status unknown")).toBeTruthy();
   expect(within(card2).queryByText("Nothing waiting.")).toBeNull();
   expect(within(card2).getByText(/Wait checks are incomplete/)).toBeTruthy();
+});
+
+// ---------------------------------------------------------------------------
+// Start and Stop controls (#3467 Part 2)
+// ---------------------------------------------------------------------------
+
+const VALID_SHA = "a".repeat(64);
+const UPDATED_SHA = "b".repeat(64);
+
+function ownerStartSession(overrides: Record<string, unknown> = {}) {
+  return {
+    identity: "operator",
+    kind: "human",
+    verified: true,
+    auth: "cookie",
+    org_id: "default",
+    hub_owner: true,
+    owner_dispatch_self_approve_enabled: true,
+    csrf_token: "csrf-start-1",
+    ...overrides,
+  };
+}
+
+function makeParkedDispatchApproval(
+  id: number,
+  overrides: {
+    status?: string;
+    run_id?: string | null;
+    payload?: Record<string, unknown>;
+    payload_complete?: boolean;
+    payload_omissions?: string[];
+    approver?: { may_approve: "yes" | "no"; reason?: string };
+    pass?: { state: string; expires_at?: string };
+  } = {},
+) {
+  const promptText = "Implement task #42 cleanly";
+  const promptBytes = new TextEncoder().encode(promptText).length;
+  return {
+    id,
+    tool: "dispatch_task",
+    status: overrides.status ?? "pending",
+    run_id: overrides.run_id ?? null,
+    payload_complete: overrides.payload_complete ?? true,
+    payload_omissions: overrides.payload_omissions ?? [],
+    payload: {
+      task_id: 42,
+      run_id: `run-42-${id}`,
+      agent: "builder-1",
+      node: "worker-node",
+      backend: "agy",
+      node_cwd: "/srv/work/repo/.worktrees/task-42",
+      node_timeout_s: 1800,
+      prompt_source: "task",
+      prompt_text: promptText,
+      prompt_bytes: promptBytes,
+      prompt_sha256: VALID_SHA,
+      ...(overrides.payload ?? {}),
+    },
+    approver: overrides.approver ?? { may_approve: "yes" },
+    pass: overrides.pass,
+  };
+}
+
+function startBaseAnswer(
+  tool: string,
+  args: Record<string, unknown>,
+  extra?: {
+    worktreePath?: string | null;
+    taskStatus?: string;
+    worktreeRoots?: string[];
+    nodesOverride?: unknown[];
+  },
+): [number, unknown] {
+  if (tool === "node_list") {
+    return [
+      200,
+      {
+        nodes: extra?.nodesOverride ?? [
+          {
+            node: "worker-node",
+            agent: "builder-1",
+            status: "live",
+            live: true,
+            detail: "full",
+            backends: ["agy", "codex", "acceptance"],
+            worktree_roots: extra?.worktreeRoots ?? ["/srv/work"],
+          },
+        ],
+      },
+    ];
+  }
+  if (tool === "task_list" && args.status === "open") {
+    return [
+      200,
+      {
+        tasks: [{ id: 42, title: "Build start flow", status: "open" }],
+      },
+    ];
+  }
+  if (tool === "platform_object_get" && args.kind === "task") {
+    return [
+      200,
+      {
+        uri: `ua://task/${String(args.id)}`,
+        task: {
+          id: Number(args.id),
+          title: "Build start flow",
+          notes: null,
+          status: extra?.taskStatus ?? "open",
+          priority: "high",
+          project: "ua-rust",
+          domain: "general",
+          lane: "default",
+          claimed_by: null,
+          lock_expires_at: null,
+          parent_id: null,
+          next_owner: "builder-1",
+          waiting_on: null,
+          due_at: null,
+          evidence_ref: null,
+          branch: "builder-1/task-42",
+          worktree_path:
+            extra && "worktreePath" in extra
+              ? extra.worktreePath
+              : "/srv/work/repo/.worktrees/task-42",
+          created_at: "2026-12-30T01:00:00Z",
+          updated_at: "2026-12-30T01:00:00Z",
+          completed_at: null,
+          untrusted: false,
+        },
+      },
+    ];
+  }
+  return defaultAnswer(tool, args);
+}
+
+it("shows Start only to eligible owners on startable agents and states plainly when another person must approve", async () => {
+  // 1. Hub owner with config key OFF: no Start button, plain message that another person must approve.
+  sessionReply = ownerStartSession({ owner_dispatch_self_approve_enabled: false });
+  answer = (tool, args) => startBaseAnswer(tool, args);
+  openAgents();
+
+  const card1Off = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(card1Off).queryByRole("button", { name: "Start" })).toBeNull();
+  expect(within(card1Off).getByText(/Another person must approve starting a run/i)).toBeTruthy();
+  expect(within(card1Off).getByText(/turned off in hub settings/i)).toBeTruthy();
+
+  // Manual agent (no owned node) shows neither Start nor the self-approval note.
+  const card2Off = screen.getByRole("article", { name: "builder-2" });
+  expect(within(card2Off).queryByRole("button", { name: "Start" })).toBeNull();
+  expect(within(card2Off).queryByText(/Another person must approve/i)).toBeNull();
+  cleanup();
+
+  // 2. Non-owner human (real hub returns kind: "person") even when config key is ON: no Start button, plain message.
+  sessionReply = ownerStartSession({
+    kind: "person",
+    hub_owner: false,
+    owner_dispatch_self_approve_enabled: true,
+  });
+  openAgents();
+
+  const card1NonOwner = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(card1NonOwner).queryByRole("button", { name: "Start" })).toBeNull();
+  expect(
+    within(card1NonOwner).getByText(/Another person must approve starting a run.*only the hub owner/i),
+  ).toBeTruthy();
+  cleanup();
+
+  // 3. Non-default org (real hub returns kind: "person" for non-hub-owners): org_owner sees Start; member does not.
+  sessionReply = ownerStartSession({
+    kind: "person",
+    org_id: "acme",
+    hub_owner: false,
+    owner_dispatch_self_approve_enabled: false,
+    memberships: [{ org_id: "acme", identity: "operator", role: "member" }],
+  });
+  openAgents();
+  const card1Member = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(card1Member).queryByRole("button", { name: "Start" })).toBeNull();
+  expect(within(card1Member).getByText(/only an organization owner/i)).toBeTruthy();
+  cleanup();
+
+  sessionReply = ownerStartSession({
+    kind: "person",
+    org_id: "acme",
+    hub_owner: false,
+    owner_dispatch_self_approve_enabled: false,
+    memberships: [{ org_id: "acme", identity: "operator", role: "org_owner" }],
+  });
+  openAgents();
+  const card1OrgOwner = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(card1OrgOwner).getByRole("button", { name: "Start" })).toBeTruthy();
+  cleanup();
+
+  // 4. Hub owner with config ON, but owned node is offline: no enabled Start button, plain offline note.
+  sessionReply = ownerStartSession();
+  answer = (tool, args) =>
+    startBaseAnswer(tool, args, {
+      nodesOverride: [
+        {
+          node: "worker-node",
+          agent: "builder-1",
+          status: "offline",
+          live: false,
+          backends: ["agy"],
+        },
+      ],
+    });
+  openAgents();
+  const card1OfflineNode = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(card1OfflineNode).queryByRole("button", { name: "Start" })).toBeNull();
+  expect(within(card1OfflineNode).getByText(/Start unavailable: Node worker-node is offline/i)).toBeTruthy();
+});
+
+it("blocks pre-park when task worktree_path is missing, relative, outside node roots, or task is terminal", async () => {
+  sessionReply = ownerStartSession();
+
+  // Missing worktree_path
+  answer = (tool, args) => startBaseAnswer(tool, args, { worktreePath: null });
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+
+  const alertMissing = await within(panel).findByRole("alert");
+  expect(alertMissing.textContent).toContain("no valid absolute working directory");
+  expect(calls.some((c) => c.tool === "dispatch_task")).toBe(false);
+  cleanup();
+
+  // Worktree outside node's configured worktree_roots
+  calls = [];
+  answer = (tool, args) =>
+    startBaseAnswer(tool, args, {
+      worktreePath: "/elsewhere/repo/.worktrees/task-42",
+      worktreeRoots: ["/srv/work"],
+    });
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card2).getByRole("button", { name: "Start" }));
+  const panel2 = await within(card2).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel2).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel2).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel2).getByRole("button", { name: "Preview start" }));
+
+  const alertOutside = await within(panel2).findByRole("alert");
+  expect(alertOutside.textContent).toContain("outside node worker-node's configured roots");
+  expect(calls.some((c) => c.tool === "dispatch_task")).toBe(false);
+  cleanup();
+
+  // Terminal task
+  calls = [];
+  answer = (tool, args) => startBaseAnswer(tool, args, { taskStatus: "done" });
+  openAgents();
+  const card3 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card3).getByRole("button", { name: "Start" }));
+  const panel3 = await within(card3).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel3).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel3).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel3).getByRole("button", { name: "Preview start" }));
+
+  const alertDone = await within(panel3).findByRole("alert");
+  expect(alertDone.textContent).toContain("already done");
+  expect(calls.some((c) => c.tool === "dispatch_task")).toBe(false);
+});
+
+it("completes the two-step Start flow: parks, shows stored DispatchPreview, resolves one-shot approval, and replays identical dispatch_task without idempotency_key", async () => {
+  sessionReply = ownerStartSession();
+  let dispatchCalls = 0;
+  const approvalActions: Array<{ body: Record<string, unknown>; csrf: string | undefined }> = [];
+
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 91, status: "pending" }];
+      }
+      return [
+        200,
+        {
+          ok: true,
+          run_id: "run-42-91",
+          state: "launched",
+          fence: 1,
+          routed: "node",
+          node: "worker-node",
+          backend: "agy",
+          cwd: "/srv/work/repo/.worktrees/task-42",
+          item_id: "item-91",
+          task_id: 42,
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url, init) => {
+    if (url === "/api/approvals/91") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(91)));
+    }
+    if (url === "/api/action/approval") {
+      approvalActions.push({
+        body: JSON.parse(String(init?.body ?? "{}")),
+        csrf: (init?.headers as Record<string, string>)?.["x-csrf-token"],
+      });
+      return Promise.resolve(Response.json({ ok: true, id: 91, status: "approved" }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+
+  // Reused DispatchPreview renders the exact stored node binding & prompt SHA-256.
+  const preview = await within(panel).findByRole("region", { name: "Node dispatch" });
+  expect(preview.textContent).toContain("run-42-91");
+  expect(preview.textContent).toContain("/srv/work/repo/.worktrees/task-42");
+  expect(preview.textContent).toContain("Implement task #42 cleanly");
+  expect(preview.textContent).toContain(VALID_SHA);
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+
+  const started = await within(panel).findByRole("status", { name: "Started builder-1" });
+  expect(started.textContent).toContain("Started builder-1 on worker-node (agy)");
+  expect(within(started).getByRole("link", { name: "run-42-91" }).getAttribute("href")).toBe(
+    "/ui/app/runs/run-42-91",
+  );
+
+  // Verify CSRF, one-shot approval (no pass_scope), and byte-identical dispatch_task without idempotency_key.
+  expect(approvalActions).toHaveLength(1);
+  expect(approvalActions[0]!.csrf).toBe("csrf-start-1");
+  expect(approvalActions[0]!.body).toEqual({
+    id: 91,
+    decision: "approve",
+    reason: "Approved via Agents Start",
+  });
+  expect("pass_scope" in approvalActions[0]!.body).toBe(false);
+
+  const dispatches = calls.filter((c) => c.tool === "dispatch_task");
+  expect(dispatches).toHaveLength(2);
+  expect(dispatches[0]!.csrf).toBe("csrf-start-1");
+  expect(dispatches[1]!.csrf).toBe("csrf-start-1");
+  expect(dispatches[0]!.args).toEqual({
+    task_id: 42,
+    agent: "builder-1",
+    node: "worker-node",
+    backend: "agy",
+  });
+  expect(dispatches[1]!.args).toEqual(dispatches[0]!.args);
+  expect("idempotency_key" in dispatches[0]!.args).toBe(false);
+});
+
+it("blocks Confirm when the hub silently falls back to a generic node root or payload is incomplete, and Withdraw denies the pending approval", async () => {
+  sessionReply = ownerStartSession();
+  const approvalActions: Record<string, unknown>[] = [];
+
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      return [202, { ok: false, error: "approval_required", approval_id: 95, status: "pending" }];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url, init) => {
+    if (url === "/api/approvals/95") {
+      return Promise.resolve(
+        Response.json(
+          makeParkedDispatchApproval(95, {
+            payload: { node_cwd: "/srv/work" }, // silent fallback to node root!
+          }),
+        ),
+      );
+    }
+    if (url === "/api/action/approval") {
+      approvalActions.push(JSON.parse(String(init?.body ?? "{}")));
+      return Promise.resolve(Response.json({ ok: true, id: 95, status: "denied" }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+
+  const alert = await within(panel).findByRole("alert");
+  expect(alert.textContent).toContain("Working directory mismatch");
+  expect(alert.textContent).toContain("node root /srv/work");
+
+  const confirmBtn = within(panel).getByRole("button", { name: "Confirm & start" }) as HTMLButtonElement;
+  expect(confirmBtn.disabled).toBe(true);
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Withdraw" }));
+  await within(panel).findByText(/Cancelled pending approval #95/i);
+  expect(approvalActions).toEqual([
+    { id: 95, decision: "deny", reason: "Cancelled before start" },
+  ]);
+});
+
+it("handles owner_dispatch_self_approve_disabled at park and self_approval at confirm cleanly", async () => {
+  sessionReply = ownerStartSession();
+
+  // Case A: kill switch flipped off before Park.
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      return [
+        403,
+        {
+          ok: false,
+          error: "denied",
+          reason_code: "owner_dispatch_self_approve_disabled",
+          message: "owner dispatch self-approval is disabled",
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  let fetchedApprovalDetail = false;
+  customFetch = (url) => {
+    if (url.startsWith("/api/approvals/")) {
+      fetchedApprovalDetail = true;
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+
+  const disabledAlert = await within(panel).findByRole("alert");
+  expect(disabledAlert.textContent).toContain("Self-approval is disabled");
+  expect(within(panel).queryByRole("button", { name: "Confirm & start" })).toBeNull();
+  expect(fetchedApprovalDetail).toBe(false);
+  cleanup();
+
+  // Case B: SoD policy rule added between Park and Confirm -> approval_resolve 403 self_approval.
+  calls = [];
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      return [202, { ok: false, error: "approval_required", approval_id: 96, status: "pending" }];
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = (url) => {
+    if (url === "/api/approvals/96") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(96)));
+    }
+    if (url === "/api/action/approval") {
+      return Promise.resolve(
+        Response.json(
+          {
+            error: "denied",
+            reason_code: "self_approval",
+            message: "the approver must differ from the requester",
+          },
+          { status: 403 },
+        ),
+      );
+    }
+    return null;
+  };
+
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card2).getByRole("button", { name: "Start" }));
+  const panel2 = await within(card2).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel2).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel2).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel2).getByRole("button", { name: "Preview start" }));
+  await within(panel2).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel2).getByRole("button", { name: "Confirm & start" }));
+  await waitFor(() => {
+    expect(panel2.textContent).toContain("Another person must approve approval #96");
+  });
+  const confirmBtn = within(panel2).getByRole("button", { name: "Confirm & start" }) as HTMLButtonElement;
+  expect(confirmBtn.disabled).toBe(true);
+});
+
+it("revokes the superseded pass and shows the new preview without auto-approving on approval_binding_changed", async () => {
+  sessionReply = ownerStartSession();
+  let dispatchCalls = 0;
+  const approvalActions: Record<string, unknown>[] = [];
+
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 91, status: "pending" }];
+      }
+      return [
+        403,
+        {
+          ok: false,
+          error: "denied",
+          reason_code: "approval_binding_changed",
+          message:
+            "denied: approval 91 no longer matches what would run (changed: prompt_sha256); approval 92 was requested for the current values",
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url, init) => {
+    if (url === "/api/approvals/91") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(91)));
+    }
+    if (url === "/api/approvals/92") {
+      return Promise.resolve(
+        Response.json(
+          makeParkedDispatchApproval(92, {
+            payload: { prompt_sha256: UPDATED_SHA },
+          }),
+        ),
+      );
+    }
+    if (url === "/api/action/approval") {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      approvalActions.push(body);
+      return Promise.resolve(Response.json({ ok: true, id: body.id }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+  await within(panel).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+
+  const alert = await within(panel).findByRole("alert");
+  expect(alert.textContent).toContain("run inputs changed before start");
+  expect(alert.textContent).toContain("prompt_sha256");
+  expect(alert.textContent).toContain("Previous approval #91 was revoked");
+
+  const updatedPreview = within(panel).getByRole("region", { name: "Node dispatch" });
+  expect(updatedPreview.textContent).toContain(UPDATED_SHA);
+  expect(updatedPreview.textContent).toContain("run-42-92");
+
+  // #91 was approved then revoked; #92 was NEVER auto-approved.
+  expect(approvalActions).toEqual([
+    { id: 91, decision: "approve", reason: "Approved via Agents Start" },
+    { id: 91, decision: "revoke", reason: "Superseded after dispatch binding changed" },
+  ]);
+});
+
+it("shows Approved, not started with Try again (no re-approve) and Withdraw (revokes unused pass)", async () => {
+  sessionReply = ownerStartSession();
+  let dispatchCalls = 0;
+  const approvalActions: Record<string, unknown>[] = [];
+
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 97, status: "pending" }];
+      }
+      if (dispatchCalls === 2) {
+        return [409, { ok: false, error: "conflict", reason_code: "node_retired", message: "node temporarily unavailable" }];
+      }
+      return [409, { ok: false, error: "conflict", reason_code: "node_retired", message: "still unavailable" }];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url, init) => {
+    if (url === "/api/approvals/97") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(97)));
+    }
+    if (url === "/api/action/approval") {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      approvalActions.push(body);
+      return Promise.resolve(Response.json({ ok: true, id: body.id }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+  await within(panel).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+  const alert = await within(panel).findByRole("alert");
+  expect(alert.textContent).toContain("Approved, not started");
+  expect(alert.textContent).toContain("node temporarily unavailable");
+
+  // Try again replays ONLY dispatch_task without calling approval_resolve again.
+  fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+  await waitFor(() => {
+    expect(within(panel).getByRole("alert").textContent).toContain("still unavailable");
+  });
+  expect(approvalActions).toHaveLength(1);
+  expect(calls.filter((c) => c.tool === "dispatch_task")).toHaveLength(3);
+
+  // Withdraw revokes the unused approved pass.
+  fireEvent.click(within(panel).getByRole("button", { name: "Withdraw" }));
+  await within(panel).findByText(/Revoked unused approval #97/i);
+  expect(approvalActions).toEqual([
+    { id: 97, decision: "approve", reason: "Approved via Agents Start" },
+    { id: 97, decision: "revoke", reason: "Withdrawn after dispatch did not start" },
+  ]);
+});
+
+it("reconciles lost Step 2 responses via stored approval and run_list without blindly re-offering Start", async () => {
+  sessionReply = ownerStartSession();
+
+  // Subcase A: dispatch_task network error, but approval #98 is already consumed with run_id.
+  let dispatchCalls = 0;
+  let approvalFetches = 0;
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 98, status: "pending" }];
+      }
+      throw new TypeError("Failed to fetch");
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = (url) => {
+    if (url === "/api/approvals/98") {
+      approvalFetches += 1;
+      if (approvalFetches === 1) {
+        return Promise.resolve(Response.json(makeParkedDispatchApproval(98)));
+      }
+      return Promise.resolve(
+        Response.json(makeParkedDispatchApproval(98, { status: "consumed", run_id: "run-42-98" })),
+      );
+    }
+    if (url === "/api/action/approval") {
+      return Promise.resolve(Response.json({ ok: true, id: 98 }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+  await within(panel).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+  const recovered = await within(panel).findByRole("status", { name: "Started builder-1" });
+  expect(recovered.textContent).toContain("run-42-98 was already started on the hub");
+  expect(within(panel).queryByRole("button", { name: "Preview start" })).toBeNull();
+  cleanup();
+
+  // Subcase B: reconciliation lookups also fail -> unknown_outcome with Check run status (no Start).
+  dispatchCalls = 0;
+  approvalFetches = 0;
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 99, status: "pending" }];
+      }
+      throw new TypeError("Network down");
+    }
+    if (tool === "run_list" && args.kind === "dispatch") {
+      throw new TypeError("Lookup down");
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = (url) => {
+    if (url === "/api/approvals/99") {
+      approvalFetches += 1;
+      if (approvalFetches === 1) {
+        return Promise.resolve(Response.json(makeParkedDispatchApproval(99)));
+      }
+      return Promise.reject(new TypeError("Lookup down"));
+    }
+    if (url === "/api/action/approval") {
+      return Promise.resolve(Response.json({ ok: true, id: 99 }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card2).getByRole("button", { name: "Start" }));
+  const panel2 = await within(card2).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel2).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel2).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel2).getByRole("button", { name: "Preview start" }));
+  await within(panel2).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel2).getByRole("button", { name: "Confirm & start" }));
+  const unknownAlert = await within(panel2).findByRole("alert");
+  expect(unknownAlert.textContent).toContain("Run status unknown");
+  expect(within(panel2).getByRole("button", { name: "Check run status" })).toBeTruthy();
+  expect(within(panel2).queryByRole("button", { name: "Preview start" })).toBeNull();
+});
+
+it("prevents duplicate approvals on rapid double-click of Confirm & start", async () => {
+  sessionReply = ownerStartSession();
+  let resolveApprovalCalls = 0;
+  let releaseResolve!: () => void;
+
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      if (resolveApprovalCalls === 0) {
+        return [202, { ok: false, error: "approval_required", approval_id: 101, status: "pending" }];
+      }
+      return [
+        200,
+        {
+          ok: true,
+          run_id: "run-42-101",
+          state: "launched",
+          node: "worker-node",
+          backend: "agy",
+          cwd: "/srv/work/repo/.worktrees/task-42",
+          task_id: 42,
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url) => {
+    if (url === "/api/approvals/101") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(101)));
+    }
+    if (url === "/api/action/approval") {
+      resolveApprovalCalls += 1;
+      return new Promise<Response>((resolve) => {
+        releaseResolve = () => resolve(Response.json({ ok: true, id: 101 }));
+      });
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+  await within(panel).findByRole("region", { name: "Node dispatch" });
+
+  const confirmBtn = within(panel).getByRole("button", { name: "Confirm & start" });
+  fireEvent.click(confirmBtn);
+  fireEvent.click(confirmBtn);
+
+  await waitFor(() => expect(resolveApprovalCalls).toBe(1));
+  releaseResolve();
+  await within(panel).findByRole("status", { name: "Started builder-1" });
+  expect(resolveApprovalCalls).toBe(1);
+});
+
+it("shows Stop only for live hub-dispatched runs (never manual sessions), keeps active runs out of offline, and preserves honest Stop notice after board refetch drops the cancelled run", async () => {
+  sessionReply = ownerStartSession();
+  const cancelledIds = new Set<string>();
+  const cancelResults: Record<string, [number, unknown]> = {
+    "run-live-node": [
+      200,
+      {
+        ok: true,
+        run_id: "run-live-node",
+        state: "cancelled",
+        cessation: "unknown",
+        termination: "node_cancel_requested",
+      },
+    ],
+    "run-live-local": [
+      200,
+      {
+        ok: true,
+        run_id: "run-live-local",
+        state: "cancelled",
+        cessation: "confirmed",
+        termination: "killed",
+      },
+    ],
+  };
+
+  answer = (tool, args) => {
+    if (tool === "run_list") {
+      return [
+        200,
+        {
+          runs: [
+            {
+              run_id: "run-live-node",
+              kind: "dispatch",
+              agent: "builder-1",
+              task_id: 42,
+              status: cancelledIds.has("run-live-node") ? "cancelled" : "running",
+              harness: "agy",
+              evidence_ref: "node:worker-node/item-7",
+              started_at: "2026-12-30T01:35:00Z",
+            },
+            {
+              run_id: "run-already-stopping",
+              kind: "dispatch",
+              agent: "builder-1",
+              task_id: 43,
+              status: "running",
+              harness: "agy",
+              termination_outcome: "requested",
+              started_at: "2026-12-30T01:34:00Z",
+            },
+            {
+              run_id: "run-live-local",
+              kind: "dispatch",
+              agent: "sleeper-1", // offline roster, but holds live dispatch run -> stays active!
+              task_id: 55,
+              status: cancelledIds.has("run-live-local") ? "cancelled" : "launched",
+              harness: "codex",
+              started_at: "2026-12-30T01:36:00Z",
+            },
+            {
+              run_id: "run-finished-1",
+              kind: "dispatch",
+              agent: "builder-1",
+              task_id: 41,
+              status: "finished",
+              outcome: "finished",
+              ended_at: "2026-12-30T01:20:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "dispatch_cancel") {
+      const id = String(args.run_id);
+      cancelledIds.add(id);
+      return cancelResults[id] ?? [200, { ok: false, run_id: id, reason: "already_terminal" }];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  openAgents();
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+
+  // Interactive session opened outside ua never gets a Stop button.
+  const sessionList = within(card1).getByText("sess-1").closest("li")!;
+  expect(within(sessionList).queryByRole("button", { name: /Stop/i })).toBeNull();
+
+  // Finished dispatch run never gets a Stop button; already-stopping run shows chip instead of button.
+  expect(within(card1).queryByRole("button", { name: "Stop run-finished-1" })).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Stop run-already-stopping" })).toBeNull();
+  expect(within(card1).getByText("Stop requested")).toBeTruthy();
+
+  // Remote node run cancellation transitions run to cancelled on refetch, yet StopNoticeBox stays visible!
+  fireEvent.click(within(card1).getByRole("button", { name: "Stop run-live-node" }));
+  const confirmForm = within(card1).getByRole("form", { name: "Confirm stop run-live-node" });
+  fireEvent.change(within(confirmForm).getByLabelText("Reason (optional)"), {
+    target: { value: "switching tasks" },
+  });
+  fireEvent.click(within(confirmForm).getByRole("button", { name: "Confirm stop" }));
+
+  const nodeNotice = await within(card1).findByRole("status", { name: "Stop result" });
+  await waitFor(() => {
+    expect(within(card1).queryByRole("button", { name: "Stop run-live-node" })).toBeNull();
+  });
+  expect(nodeNotice.textContent).toContain("remote stop not confirmed yet");
+  expect(nodeNotice.textContent).toContain("task slot stays held until the node reports a receipt");
+  expect(nodeNotice.textContent).toContain("Other sessions running on that machine were not touched");
+
+  // Dismiss removes the stop notice cleanly.
+  fireEvent.click(within(nodeNotice).getByRole("button", { name: "Dismiss" }));
+  expect(within(card1).queryByRole("status", { name: "Stop result" })).toBeNull();
+
+  // Offline-roster agent holding a live dispatch run stays in Active (not folded into offline).
+  const sleeperCard = await screen.findByRole("article", { name: "sleeper-1" });
+  fireEvent.click(within(sleeperCard).getByRole("button", { name: "Stop run-live-local" }));
+  const sleeperForm = within(sleeperCard).getByRole("form", { name: "Confirm stop run-live-local" });
+  fireEvent.click(within(sleeperForm).getByRole("button", { name: "Confirm stop" }));
+
+  await waitFor(() => {
+    expect(calls.filter((c) => c.tool === "dispatch_cancel")).toHaveLength(2);
+  });
+  const cancelCalls = calls.filter((c) => c.tool === "dispatch_cancel");
+  expect(cancelCalls[0]!.csrf).toBe("csrf-start-1");
+  expect(cancelCalls[0]!.args).toEqual({ run_id: "run-live-node", reason: "switching tasks" });
+  expect(cancelCalls[1]!.args).toEqual({ run_id: "run-live-local" });
+  cleanup();
+
+  // Non-hub-owner person in default org does NOT see Stop; org_owner person in non-default org DOES see Stop.
+  cancelledIds.clear();
+  sessionReply = ownerStartSession({ kind: "person", hub_owner: false, org_id: "default" });
+  openAgents();
+  const nonOwnerCard = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(nonOwnerCard).queryByRole("button", { name: "Stop run-live-node" })).toBeNull();
+  cleanup();
+
+  sessionReply = ownerStartSession({
+    kind: "person",
+    hub_owner: false,
+    org_id: "acme",
+    memberships: [{ org_id: "acme", identity: "operator", role: "org_owner" }],
+  });
+  openAgents();
+  const orgOwnerCard = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(orgOwnerCard).getByRole("button", { name: "Stop run-live-node" })).toBeTruthy();
+});
+
+it("handles Step 2 HTTP 202 (expired pass re-park), policy_changed without spurious revoke, and 401 during lost-response reconciliation", async () => {
+  sessionReply = ownerStartSession();
+
+  // Case A: Step 2 dispatch_task returns 202 ApprovalPending(112) -> previews #112 cleanly.
+  let dispatchCalls = 0;
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 111, status: "pending" }];
+      }
+      return [202, { ok: false, error: "approval_required", approval_id: 112, status: "pending" }];
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = (url) => {
+    if (url === "/api/approvals/111") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(111)));
+    }
+    if (url === "/api/approvals/112") {
+      return Promise.resolve(
+        Response.json(makeParkedDispatchApproval(112, { payload: { prompt_sha256: UPDATED_SHA } })),
+      );
+    }
+    if (url === "/api/action/approval") {
+      return Promise.resolve(Response.json({ ok: true, id: 111 }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+  await within(panel).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+  await waitFor(() => {
+    expect(within(panel).getByRole("region", { name: "Node dispatch" }).textContent).toContain(
+      "run-42-112",
+    );
+  });
+  cleanup();
+
+  // Case B: binding_changed with policy_changed (old pass already expired) -> no spurious revoke!
+  dispatchCalls = 0;
+  const actions: Record<string, unknown>[] = [];
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 121, status: "pending" }];
+      }
+      return [
+        403,
+        {
+          ok: false,
+          error: "denied",
+          reason_code: "binding_changed",
+          message:
+            "approval 121 was bound to policy digest aaa, but the live policy digest is bbb (policy_changed); approval 122 was requested for the current policy",
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = (url, init) => {
+    if (url === "/api/approvals/121") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(121)));
+    }
+    if (url === "/api/approvals/122") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(122)));
+    }
+    if (url === "/api/action/approval") {
+      actions.push(JSON.parse(String(init?.body ?? "{}")));
+      return Promise.resolve(Response.json({ ok: true, id: 121 }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card2).getByRole("button", { name: "Start" }));
+  const panel2 = await within(card2).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel2).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel2).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel2).getByRole("button", { name: "Preview start" }));
+  await within(panel2).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel2).getByRole("button", { name: "Confirm & start" }));
+  const policyAlert = await within(panel2).findByRole("alert");
+  expect(policyAlert.textContent).toContain("Previous approval #121 expired when policy changed");
+  expect(actions).toHaveLength(1); // approve only, no spurious revoke
+  cleanup();
+
+  // Case C: 401 during lost-response reconciliation transitions out of reconciling cleanly.
+  dispatchCalls = 0;
+  let approvalReads = 0;
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 131, status: "pending" }];
+      }
+      throw new TypeError("Failed to fetch");
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = (url) => {
+    if (url === "/api/approvals/131") {
+      approvalReads += 1;
+      if (approvalReads === 1) {
+        return Promise.resolve(Response.json(makeParkedDispatchApproval(131)));
+      }
+      return Promise.resolve(Response.json({ message: "session expired" }, { status: 401 }));
+    }
+    if (url === "/api/action/approval") {
+      return Promise.resolve(Response.json({ ok: true, id: 131 }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card3 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card3).getByRole("button", { name: "Start" }));
+  const panel3 = await within(card3).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel3).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel3).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel3).getByRole("button", { name: "Preview start" }));
+  await within(panel3).findByRole("region", { name: "Node dispatch" });
+
+  fireEvent.click(within(panel3).getByRole("button", { name: "Confirm & start" }));
+  const authAlert = await within(panel3).findByRole("alert");
+  expect(authAlert.textContent).toContain("Run status unknown");
+  expect(authAlert.textContent).toContain("session expired");
 });
