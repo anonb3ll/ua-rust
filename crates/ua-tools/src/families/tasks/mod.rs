@@ -10,7 +10,7 @@
 
 pub(crate) mod comments;
 pub mod goal_links;
-mod goals;
+pub(crate) mod goals;
 mod graph;
 mod list;
 mod write;

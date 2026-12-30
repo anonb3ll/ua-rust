@@ -47,13 +47,13 @@ struct AppendParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+pub(crate) struct ListParams {
     task_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GetParams {
+pub(crate) struct GetParams {
     comment_id: i64,
 }
 

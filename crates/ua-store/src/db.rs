@@ -989,7 +989,7 @@ impl Db {
         let actor = crate::ledger::current_actor();
         let provenance = crate::approvals::current_caller_provenance();
         let oauth = crate::ledger::current_oauth_context();
-        tokio::task::spawn_blocking(move || db.write_as(actor, provenance, oauth, f))
+        crate::hold::spawn_blocking(move || db.write_as(actor, provenance, oauth, f))
             .await
             .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }
@@ -1000,7 +1000,7 @@ impl Db {
         f: impl FnOnce(&Connection) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.read(f))
+        crate::hold::spawn_blocking(move || db.read(f))
             .await
             .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }
@@ -1011,7 +1011,7 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.read_mut(f))
+        crate::hold::spawn_blocking(move || db.read_mut(f))
             .await
             .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }

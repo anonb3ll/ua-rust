@@ -178,6 +178,10 @@ pub fn status_for(e: &UaError) -> StatusCode {
     }
 }
 
+fn error_response(e: &UaError) -> Response {
+    crate::limits::refused(e).unwrap_or_else(|| (status_for(e), Json(e.to_json())).into_response())
+}
+
 async fn call_tool(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
@@ -189,7 +193,7 @@ async fn call_tool(
     let args = body.map(|Json(v)| v).unwrap_or(Value::Null);
     match grant::scope(id.grant.clone(), state.registry.call(&state.hub, &caller, &name, args)).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (status_for(&e), Json(e.to_json())).into_response(),
+        Err(e) => error_response(&e),
     }
 }
 
@@ -242,7 +246,7 @@ async fn event_stream(
     let auth = events::StreamAuth::from_request(&headers, &caller, "/api/events/stream");
     match events::open(&state, &caller, auth, scope, resume).await {
         Ok(stream) => Sse::new(stream.map(sse_json)).keep_alive(KeepAlive::default()).into_response(),
-        Err(e) => (status_for(&e), Json(e.to_json())).into_response(),
+        Err(e) => error_response(&e),
     }
 }
 

@@ -104,6 +104,7 @@ mod org_active_write_gate;
 mod org_approver_recover;
 mod org_classification;
 mod org_event_attribution;
+mod org_limits_admission;
 mod org_owner_combined_checks;
 mod org_profiles;
 mod org_registry_tenant;

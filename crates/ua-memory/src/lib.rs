@@ -82,7 +82,7 @@ pub const EMBEDDINGS_ENABLED: bool = cfg!(any(feature = "embeddings", feature = 
 
 /// Run blocking work (an embedding model) off the async runtime.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
-    tokio::task::spawn_blocking(f)
+    ua_store::hold::spawn_blocking(f)
         .await
         .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
 }
