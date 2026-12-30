@@ -28,6 +28,11 @@ use crate::families::{governance, nodes};
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, tool};
 
+/// Protocol feature advertised by `node_register` (`hub_features`) when the
+/// hub serves durable claim operations (`claim_op`). Nodes fail closed and
+/// hold claiming when this feature is absent.
+pub const FEATURE: &str = "node_claim_op_v1";
+
 /// How long a node may hold a claim request open.
 pub const CLAIM_MAX_WAIT_S: f64 = 30.0;
 const CLAIM_POLL: Duration = Duration::from_secs(1);

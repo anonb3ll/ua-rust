@@ -132,13 +132,16 @@ const HEARTBEAT_KEYS: [&str; 5] = ["code_sha", "harness_config", "native_session
 const SHED_ORDER: [&str; 4] = ["native_sessions", "repos", "worktree_roots", "harnesses"];
 /// Protocol features this hub serves to nodes, returned at registration.
 /// `node_code_sha`: heartbeats may carry a `code_sha` fact.
+/// `node_claim_op_v1`: `/api/node/claim` serves durable claim operations and
+/// reconciliation (`claim_op`).
 /// `acp_session_mcp`: the hub mints session credentials for ACP items (code
 /// support; whether it is switched on is checked per call).
 /// `node_wake_v3`: the hub serves the idle-session wake long-poll
 /// (`/api/node/wake`, offer version 3); `node_wake_live_sessions`: it reads
 /// `live_sessions` on that poll.
-const HUB_FEATURES: [&str; 4] = [
+const HUB_FEATURES: [&str; 5] = [
     "node_code_sha",
+    super::node_queue::claim::FEATURE,
     super::node_queue::credentials::FEATURE,
     super::wake::FEATURE,
     super::wake::LIVE_SESSIONS_FEATURE,

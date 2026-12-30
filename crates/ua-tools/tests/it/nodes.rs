@@ -156,7 +156,13 @@ async fn register_heartbeat_and_list() {
     assert_eq!(out["first_registration"], true);
     assert_eq!(
         out["hub_features"],
-        json!(["node_code_sha", "acp_session_mcp", "node_wake_v3", "node_wake_live_sessions"])
+        json!([
+            "node_code_sha",
+            "node_claim_op_v1",
+            "acp_session_mcp",
+            "node_wake_v3",
+            "node_wake_live_sessions"
+        ])
     );
     assert_eq!(out["dropped_fact_keys"], json!([]));
     assert_eq!(count_events(&hub, "agent.node.register"), 1);
