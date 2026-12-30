@@ -389,6 +389,7 @@ async fn summary(
                         "message_id": r.get("message_id").cloned().unwrap_or(Value::Null),
                         "seq": r.get("seq").cloned().unwrap_or(json!(0)),
                         "from_agent": r.get("from_agent").cloned().unwrap_or(Value::Null),
+                        "sender_kind": r.get("sender_kind").cloned().unwrap_or(Value::Null),
                         "act": r.get("act").cloned().unwrap_or(Value::Null),
                         "conversation_id": r.get("conversation_id").cloned().unwrap_or(Value::Null),
                         "task_id": r.get("task_id").cloned().unwrap_or(Value::Null),

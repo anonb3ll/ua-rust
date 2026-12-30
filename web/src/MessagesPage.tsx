@@ -8,6 +8,7 @@ import {
   MESSAGES_READONLY_BANNER,
   type MessagesSearch,
   messagesListQuery,
+  normalizeSenderKind,
   parseMessagesSearch,
 } from "./coord";
 import { asText, parseTaskId } from "./runs";
@@ -119,6 +120,7 @@ export function MessagesPage({
                 const read = asText(m.read_at).length > 0;
                 const act = asText(m.act);
                 const fromAgent = asText(m.from_agent);
+                const senderKind = normalizeSenderKind(m.sender_kind);
                 const to = formatMessageRecipient(m);
                 const body = asText(m.body);
                 const preview = messagePreview(body);
@@ -139,7 +141,16 @@ export function MessagesPage({
                           </>
                         )}
                         <span className="chip">{act}</span>{" "}
-                        <strong>{fromAgent}</strong> → {to}: {preview}{" "}
+                        <strong>{fromAgent}</strong>
+                        {senderKind && (
+                          <>
+                            {" "}
+                            <span className="chip" data-sender-kind={senderKind}>
+                              {senderKind}
+                            </span>
+                          </>
+                        )}{" "}
+                        → {to}: {preview}{" "}
                         <span className="text-muted">
                           · <time dateTime={createdAt || undefined}>{createdAt}</time> · seq{" "}
                           {seq}
