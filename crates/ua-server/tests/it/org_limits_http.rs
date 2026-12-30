@@ -342,7 +342,7 @@ async fn limits_that_are_off_change_no_answer() {
             h.get("/api/board").await,
             h.get("/api/nodes").await,
             h.get("/ui/messages").await,
-            h.get("/ui/runs/none").await,
+            h.get("/ui/kg/entities/none").await,
         ] {
             out.push((resp.status(), settled(&text_body(resp).await)));
         }
@@ -392,7 +392,7 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
     ] {
         assert_limited(resp, "requests").await;
     }
-    for path in ["/ui/runs", "/ui/agents"] {
+    for path in ["/ui/messages", "/ui/agents"] {
         let resp = h.get(path).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
         assert!(resp.headers().contains_key(header::RETRY_AFTER), "{path}");
@@ -402,7 +402,7 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
 
     // A caller who is not let in never reaches a budget.
     let before = h.hub.org_limits_usage(&builder()).unwrap();
-    for path in ["/api/board", "/ui/runs", "/api/events/stream", "/api/nodes"] {
+    for path in ["/api/board", "/ui/messages", "/api/events/stream", "/api/nodes"] {
         let resp = h.send(get(path, None, None)).await;
         assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
         assert_ne!(resp.status(), StatusCode::OK, "{path}");
@@ -459,7 +459,7 @@ async fn limits_that_cannot_be_enforced_are_a_503() {
         assert!(!resp.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(text_body(resp).await, format!(r#"{{"error":"{ORGANIZATION_LIMITS_UNAVAILABLE}"}}"#));
     }
-    assert_eq!(h.get("/ui/runs").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h.get("/ui/messages").await.status(), StatusCode::SERVICE_UNAVAILABLE);
     let refused = h.tool("task_list", json!({})).await;
     assert_eq!(refused["result"]["structuredContent"]["error"], ORGANIZATION_LIMITS_UNAVAILABLE, "{refused}");
     // The operator can still look and decide.
@@ -485,15 +485,11 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/api/nodes",
         "/ui/agents",
         "/ui/messages",
-        "/ui/runs",
-        "/ui/routines",
-        "/ui/costs",
         "/ui/kg",
         "/ui/kg?q=x",
         "/ui/kg/review",
         "/ui/kg/graph",
         "/ui/kg/graph?mode=kg_path&from=a&to=b",
-        "/ui/computations",
     ] {
         h.advance(1);
         let resp = h.get(path).await;
@@ -503,14 +499,12 @@ async fn a_request_of_many_calls_is_charged_once() {
         assert_eq!(h.running(), (0, 0), "{path}");
         assert_eq!(h.drain().await, 0, "{path} cost nothing");
     }
-    // Pages of one thing, which is not there.
-    for path in ["/ui/runs/none", "/ui/kg/entities/none", "/ui/computations/none"] {
-        h.advance(1);
-        let resp = h.get(path).await;
-        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
-        assert!(!text_body(resp).await.contains(REFUSED_TEXT), "{path}");
-        assert_eq!(h.drain().await, 0, "{path} cost nothing");
-    }
+    // A page of one thing, which is not there.
+    h.advance(1);
+    let resp = h.get("/ui/kg/entities/none").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(!text_body(resp).await.contains(REFUSED_TEXT));
+    assert_eq!(h.drain().await, 0, "a page of nothing cost nothing");
     let sessions = h.count("agent_sessions");
     let register = json!({
         "external_session_id": "claude_code:1", "wake": true, "include_context_pack": true,
@@ -537,6 +531,12 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/memory/1",
         "/ui/activity",
         "/ui/activity?verify=1",
+        "/ui/runs",
+        "/ui/runs/none",
+        "/ui/routines",
+        "/ui/costs",
+        "/ui/computations",
+        "/ui/computations/none",
         "/ui/app",
         "/ui/static/ui.css",
         "/healthz",
@@ -862,7 +862,7 @@ async fn an_unknown_or_suspended_organization_gets_no_budget_from_an_adapter() {
         for spend in [
             Spend::Call { name: "task_list", args: &args },
             Spend::Call { name: "task_add", args: &args },
-            Spend::Work { operation: "/ui/runs", work: Work::Read },
+            Spend::Work { operation: "/ui/messages", work: Work::Read },
             Spend::Work { operation: "tasks/get", work: Work::Read },
             Spend::Work { operation: "workflow_run", work: Work::Write },
         ] {
