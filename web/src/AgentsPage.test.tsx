@@ -163,7 +163,7 @@ function defaultAnswer(tool: string, args: Record<string, unknown>): [number, un
             question_id: "q-101",
             asked_by: "builder-1",
             task_id: 42,
-            question: "Should we keep the classic link for A1?",
+            question: "Should we keep the classic link for now?",
             blocks: "part",
             created_at: "2026-12-30T01:38:00Z",
           },
@@ -308,8 +308,13 @@ function openAgents() {
     path: "/runs/$id",
     component: () => <p>Run detail</p>,
   });
+  const messages = createRoute({
+    getParentRoute: () => root,
+    path: "/messages",
+    component: () => <p>Messages</p>,
+  });
   const router = createRouter({
-    routeTree: root.addChildren([agents, work, approvals, approvalDetail, runDetail]),
+    routeTree: root.addChildren([agents, work, approvals, approvalDetail, runDetail, messages]),
     basepath: "/ui/app",
     history: createMemoryHistory({ initialEntries: ["/ui/app/agents"] }),
   });
@@ -321,7 +326,7 @@ function openAgents() {
   return { client, router };
 }
 
-it("joins roster, sessions, waits, last results, startability, and A2 placeholder without write buttons", async () => {
+it("joins roster, sessions, waits, last results, startability, and lazy action buttons without extra reads on mount", async () => {
   openAgents();
 
   const card1 = await screen.findByRole("article", { name: "builder-1" });
@@ -349,12 +354,12 @@ it("joins roster, sessions, waits, last results, startability, and A2 placeholde
   expect(within(card1).getByRole("link", { name: "#41" }).getAttribute("href")).toBe(
     "/ui/app/work?task=41",
   );
-  // Dedicated empty actions slot exists with zero action buttons and no roadmap/plan wording.
+  // Actions slot provides explicit Assign task and Message buttons with no roadmap/plan wording.
   const actionsSlot = card1.querySelector('[data-slot="agent-actions"]');
   expect(actionsSlot).not.toBeNull();
-  expect(actionsSlot?.textContent?.trim()).toBe("");
-  expect(within(card1).queryAllByRole("button")).toHaveLength(0);
-  expect(document.body.textContent).not.toMatch(/\bA2\b/);
+  expect(within(card1).getByRole("button", { name: "Assign task" })).toBeTruthy();
+  expect(within(card1).getByRole("button", { name: "Message" })).toBeTruthy();
+  expect(document.body.textContent).not.toMatch(/\bA[123]\b/);
 
   // builder-2 is online with no work -> "free"; owns a live node with no runnable backends -> "started by hand / unknown".
   const card2 = screen.getByRole("article", { name: "builder-2" });
@@ -371,7 +376,7 @@ it("joins roster, sessions, waits, last results, startability, and A2 placeholde
   expect(within(staleCard).getByText("not running")).toBeTruthy();
   expect(within(staleCard).queryByText("free")).toBeNull();
 
-  // Classic view link remains until classic Agents retires after A2.
+  // Classic view link remains until classic Agents retires.
   expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/agents");
 
   // Single SSE stream opened for live refresh (no polling loop).
@@ -379,9 +384,12 @@ it("joins roster, sessions, waits, last results, startability, and A2 placeholde
   expect(FakeEventSource.instances[0]!.url).toContain("agent.session.started");
   expect(FakeEventSource.instances[0]!.url).toContain("agent.question.asked");
   expect(FakeEventSource.instances[0]!.url).toContain("agent.approval.requested");
+  expect(FakeEventSource.instances[0]!.url).toContain("agent.message.request");
 
-  // Existing read tools only (7 board reads + 1 separate done-tasks query with compact limit 1000).
+  // Initial mount makes only the 8 board/done reads (no lazy open-task or message_list reads).
   expect(calls).toHaveLength(8);
+  expect(calls.some((c) => c.tool === "message_list")).toBe(false);
+  expect(calls.some((c) => c.tool === "task_list" && c.args.status === "open")).toBe(false);
   expect(calls.every((c) => c.csrf === "csrf-agents-1")).toBe(true);
   const doneCall = calls.find((c) => c.tool === "task_list" && c.args.status === "done");
   expect(doneCall?.args.limit).toBe(1000);
@@ -733,7 +741,433 @@ it("refreshes live board without re-fetching completed tasks on session events",
       ).length;
       expect(doneCount).toBe(2);
     });
+
+    // Message events with no open message panel do NOT trigger message_list calls.
+    source.emitChannel("agent.message.inform");
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(calls.some((c) => c.tool === "message_list")).toBe(false);
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("assigns an existing open task via task_update(next_owner) and message_send without claiming or sending sender_kind", async () => {
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            {
+              id: 501,
+              title: "Audit deployment checklist",
+              status: "open",
+              next_owner: null,
+              updated_at: "2026-12-30T01:00:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "task_update") {
+      return [200, { id: args.id, next_owner: args.next_owner, status: "open", claimed_by: null }];
+    }
+    if (tool === "message_send") {
+      return [
+        200,
+        {
+          accepted: true,
+          message_id: "msg-assign-501",
+          seq: 410,
+          act: args.act,
+          conversation_id: "conv-501",
+          from_agent: "operator",
+          sender_kind: "person",
+          to_agent: args.to_agent,
+          to_session: args.to_session ?? null,
+          task_id: args.task_id ?? null,
+          target_live: Boolean(args.to_session),
+          availability: {
+            agent: args.to_agent,
+            availability: "available",
+            reason: "live_session",
+            registry_state: "active",
+            liveness: "live_session",
+            live_session: true,
+          },
+          delivery: {
+            state: "admitted",
+            mode: "mailbox_pull",
+            visible_to_recipient: true,
+            appended: "no",
+            summary:
+              "Stored in the recipient's durable mailbox and immediately visible to message_inbox / message_list.",
+          },
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card1).getByRole("button", { name: "Assign task" }));
+
+  const panel = await within(card1).findByRole("region", { name: "Assign task to builder-1" });
+  await waitFor(() => {
+    expect(within(panel).getByRole("option", { name: /#501 · Audit deployment checklist/ })).toBeTruthy();
+  });
+
+  fireEvent.change(within(panel).getByLabelText("Open task"), { target: { value: "501" } });
+  fireEvent.change(within(panel).getByLabelText("Message to agent (optional)"), {
+    target: { value: "Please take this next." },
+  });
+  fireEvent.click(within(panel).getByRole("button", { name: "Assign & message" }));
+
+  await waitFor(() => {
+    expect(within(panel).getByText(/assigned to builder-1/)).toBeTruthy();
+  });
+
+  // Never calls task_claim.
+  expect(calls.some((c) => c.tool === "task_claim")).toBe(false);
+
+  const updateCall = calls.find((c) => c.tool === "task_update");
+  expect(updateCall?.args).toEqual({ id: 501, next_owner: "builder-1" });
+  expect(updateCall?.csrf).toBe("csrf-agents-1");
+
+  const sendCall = calls.find((c) => c.tool === "message_send");
+  expect(sendCall?.args).toEqual({
+    to_agent: "builder-1",
+    act: "request",
+    body: "Task #501: Please take this next.",
+    task_id: 501,
+    expects_reply: true,
+  });
+  expect("sender_kind" in (sendCall?.args ?? {})).toBe(false);
+  expect(sendCall?.csrf).toBe("csrf-agents-1");
+
+  // Honest delivery notice reflects live session + mailbox pull (not pushed) and server sender_kind.
+  const deliveryStatus = within(panel).getByRole("status", { name: "Message delivery status" });
+  expect(deliveryStatus.textContent).toContain("live session is running");
+  expect(deliveryStatus.textContent).toContain("mailbox pull, not pushed");
+  expect(deliveryStatus.querySelector("[data-sender-kind='person']")?.textContent).toContain(
+    "sent as person",
+  );
+  expect(within(panel).getByRole("link", { name: "#501" }).getAttribute("href")).toBe(
+    "/ui/app/work?task=501",
+  );
+});
+
+it("creates and assigns a new task, handles 202 ApprovalPending on notification, and retries message only without duplicating the task", async () => {
+  let sendAttempts = 0;
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [200, { tasks: [] }];
+    }
+    if (tool === "task_add") {
+      return [200, { id: 612 }];
+    }
+    if (tool === "task_update") {
+      return [200, { id: args.id, next_owner: args.next_owner, status: "open" }];
+    }
+    if (tool === "message_send") {
+      sendAttempts += 1;
+      if (sendAttempts === 1) {
+        return [202, { approval_id: 901 }];
+      }
+      return [
+        200,
+        {
+          accepted: true,
+          message_id: "msg-retry-612",
+          seq: 420,
+          act: args.act,
+          conversation_id: "conv-612",
+          to_agent: args.to_agent,
+          task_id: args.task_id,
+          sender_kind: "person",
+          availability: {
+            agent: args.to_agent,
+            availability: "degraded",
+            reason: "heartbeat_stale",
+            registry_state: "active",
+            liveness: "stale",
+            live_session: false,
+          },
+          delivery_warning:
+            "builder-stale is active in the registry, but its last heartbeat is stale with no live session; the message is stored in its mailbox and will wait",
+          delivery: {
+            state: "admitted",
+            mode: "mailbox_pull",
+            visible_to_recipient: true,
+            appended: "no",
+            summary: "Stored in the recipient's durable mailbox.",
+          },
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const staleCard = await screen.findByRole("article", { name: "builder-stale" });
+  fireEvent.click(within(staleCard).getByRole("button", { name: "Assign task" }));
+  const panel = await within(staleCard).findByRole("region", {
+    name: "Assign task to builder-stale",
+  });
+
+  fireEvent.click(within(panel).getByRole("tab", { name: "New task" }));
+  fireEvent.change(within(panel).getByLabelText("Title"), {
+    target: { value: "Verify stale agent wake path" },
+  });
+  fireEvent.change(within(panel).getByLabelText("Priority"), { target: { value: "high" } });
+  fireEvent.change(within(panel).getByLabelText("Project (optional)"), {
+    target: { value: "ua-rust" },
+  });
+  fireEvent.click(within(panel).getByRole("button", { name: "Create, assign & message" }));
+
+  // First attempt parks on message_send -> shows created/assigned task link + approval link + Retry message only.
+  await waitFor(() => {
+    expect(within(panel).getByText(/is assigned to builder-stale/)).toBeTruthy();
+  });
+  expect(within(panel).getByRole("link", { name: "#612" }).getAttribute("href")).toBe(
+    "/ui/app/work?task=612",
+  );
+  expect(within(panel).getByRole("link", { name: "Open the approval" }).getAttribute("href")).toBe(
+    "/ui/app/approvals/901",
+  );
+  expect(calls.filter((c) => c.tool === "task_add")).toHaveLength(1);
+  expect(calls.some((c) => c.tool === "task_claim")).toBe(false);
+
+  // Clicking "Retry message only" sends only message_send and does NOT create a second task.
+  fireEvent.click(within(panel).getByRole("button", { name: "Retry message only" }));
+  await waitFor(() => {
+    expect(within(panel).getByText(/created and assigned to builder-stale/)).toBeTruthy();
+  });
+  expect(calls.filter((c) => c.tool === "task_add")).toHaveLength(1);
+  const delivery = within(panel).getByRole("status", { name: "Message delivery status" });
+  expect(delivery.textContent).toContain("no live session");
+  expect(delivery.textContent).toContain("next checks its inbox");
+  expect(delivery.textContent).toContain("last heartbeat is stale");
+});
+
+it("loads reply threads with sender_kind badges, sends threaded replies, and preserves drafts on 403", async () => {
+  let rejectNextSend = false;
+  answer = (tool, args) => {
+    if (tool === "message_list" && args.to_agent === "builder-1") {
+      return [
+        200,
+        {
+          messages: [
+            {
+              message_id: "msg-1",
+              seq: 10,
+              created_at: "2026-12-30T01:30:00Z",
+              from_agent: "operator",
+              sender_kind: "person",
+              to_agent: "builder-1",
+              act: "request",
+              conversation_id: "conv-alpha",
+              task_id: 42,
+              body: "Please check shard 4.",
+              read_at: "2026-12-30T01:31:00Z",
+              delivery: { state: "read" },
+            },
+            {
+              message_id: "msg-hub-1",
+              seq: 5,
+              created_at: "2026-12-30T01:20:00Z",
+              from_agent: "hub-node",
+              sender_kind: "hub",
+              to_agent: "builder-1",
+              act: "inform",
+              conversation_id: "conv-older",
+              body: "Node notice.",
+              delivery: { state: "admitted" },
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "message_list" && args.from_agent === "builder-1") {
+      return [
+        200,
+        {
+          messages: [
+            {
+              message_id: "msg-2",
+              seq: 11,
+              created_at: "2026-12-30T01:35:00Z",
+              from_agent: "builder-1",
+              sender_kind: "agent",
+              to_agent: "operator",
+              act: "inform",
+              conversation_id: "conv-alpha",
+              reply_to: "msg-1",
+              task_id: 42,
+              body: "Shard 4 is green now.",
+              delivery: { state: "admitted" },
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "message_send") {
+      if (rejectNextSend) {
+        return [403, { message: "message_send is not in this profile" }];
+      }
+      return [
+        200,
+        {
+          accepted: true,
+          message_id: "msg-3",
+          seq: 12,
+          act: args.act,
+          conversation_id: args.conversation_id ?? "conv-alpha",
+          reply_to: args.reply_to ?? null,
+          from_agent: "operator",
+          sender_kind: "person",
+          to_agent: args.to_agent,
+          to_session: args.to_session ?? null,
+          task_id: args.task_id ?? null,
+          target_live: true,
+          availability: {
+            agent: args.to_agent,
+            availability: "available",
+            reason: "live_session",
+            registry_state: "active",
+            liveness: "live_session",
+            live_session: true,
+          },
+          delivery: {
+            state: "admitted",
+            mode: "mailbox_pull",
+            visible_to_recipient: true,
+            appended: "no",
+            summary: "Stored in durable mailbox.",
+          },
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card1).getByRole("button", { name: "Message" }));
+
+  const panel = await within(card1).findByRole("region", { name: "Messages with builder-1" });
+  await waitFor(() => {
+    expect(within(panel).getByText("Shard 4 is green now.")).toBeTruthy();
+  });
+
+  // Read-only guarantee: uses message_list, never message_inbox.
+  expect(
+    calls.some((c) => c.tool === "coordination_manage" && c.args.action === "message_inbox"),
+  ).toBe(false);
+  expect(within(panel).getByText(/never marks them read/)).toBeTruthy();
+
+  // Renders person, agent, and hub sender_kind badges and <bdi> untrusted body framing.
+  expect(panel.querySelector("[data-sender-kind='person']")?.textContent).toBe("person");
+  expect(panel.querySelector("[data-sender-kind='agent']")?.textContent).toBe("agent");
+  expect(panel.querySelector("[data-sender-kind='hub']")?.textContent).toBe("hub");
+  expect(within(panel).getByText("Shard 4 is green now.").tagName).toBe("BDI");
+
+  // Click Reply on builder-1's reply (msg-2), which sits second inside conv-alpha (the newest thread).
+  const msg2Item = within(panel).getByText("Shard 4 is green now.").closest("li")!;
+  fireEvent.click(within(msg2Item).getByRole("button", { name: "Reply" }));
+  expect(within(panel).getByText(/Replying to/)).toBeTruthy();
+  expect(within(panel).getByText("msg-2")).toBeTruthy();
+
+  const textarea = within(panel).getByLabelText("Message") as HTMLTextAreaElement;
+  fireEvent.change(textarea, { target: { value: "Great, please open the PR." } });
+
+  // First test 403 refusal: shows alert and preserves draft text.
+  rejectNextSend = true;
+  fireEvent.click(within(panel).getByRole("button", { name: "Send reply" }));
+  await waitFor(() => {
+    expect(within(panel).getByRole("alert").textContent).toContain(
+      "message_send is not in this profile",
+    );
+  });
+  expect(textarea.value).toBe("Great, please open the PR.");
+
+  // Now allow send: submits reply_to, conversation_id, task_id, session, and NEVER sender_kind.
+  rejectNextSend = false;
+  fireEvent.change(within(panel).getByLabelText("Deliver to"), { target: { value: "sess-1" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Send reply" }));
+
+  await waitFor(() => {
+    expect(within(panel).getByRole("status", { name: "Message delivery status" })).toBeTruthy();
+  });
+  const sentCalls = calls.filter((c) => c.tool === "message_send");
+  const okSend = sentCalls[sentCalls.length - 1]!;
+  expect(okSend.args).toEqual({
+    to_agent: "builder-1",
+    act: "request",
+    body: "Great, please open the PR.",
+    to_session: "sess-1",
+    task_id: 42,
+    reply_to: "msg-2",
+    conversation_id: "conv-alpha",
+    expects_reply: true,
+  });
+  expect("sender_kind" in okSend.args).toBe(false);
+  expect(textarea.value).toBe("");
+});
+
+it("allows messaging an offline agent from the folded disclosure with honest mailbox-pull delivery status", async () => {
+  answer = (tool, args) => {
+    if (tool === "message_list") {
+      return [200, { messages: [] }];
+    }
+    if (tool === "message_send") {
+      return [
+        200,
+        {
+          accepted: true,
+          message_id: "msg-offline-1",
+          seq: 500,
+          act: args.act,
+          conversation_id: "conv-off",
+          to_agent: args.to_agent,
+          sender_kind: "person",
+          availability: {
+            agent: args.to_agent,
+            availability: "unavailable",
+            reason: "agent_paused",
+            registry_state: "paused",
+            liveness: "offline",
+            live_session: false,
+          },
+          delivery_warning:
+            "sleeper-1 is paused in the agent registry; the message is stored in its mailbox and will wait until resumed",
+          delivery: {
+            state: "admitted",
+            mode: "mailbox_pull",
+            visible_to_recipient: true,
+            appended: "no",
+            summary: "Stored in the recipient's durable mailbox.",
+          },
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const summary = await screen.findByText("Offline agents without active work (2)");
+  fireEvent.click(summary);
+  const sleeperRow = screen.getByText("sleeper-1").closest("tr")!;
+  fireEvent.click(within(sleeperRow).getByRole("button", { name: "Message" }));
+
+  const panel = await screen.findByRole("region", { name: "Messages with sleeper-1" });
+  fireEvent.change(within(panel).getByLabelText("Message"), {
+    target: { value: "Check in when you resume." },
+  });
+  fireEvent.click(within(panel).getByRole("button", { name: "Send message" }));
+
+  const status = await within(panel).findByRole("status", { name: "Message delivery status" });
+  expect(status.textContent).toContain("agent is paused");
+  expect(status.textContent).toContain("will wait until resumed");
 });

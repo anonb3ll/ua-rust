@@ -1,14 +1,16 @@
 /**
- * Unified Agents screen queries, pure client-side joins, and startability
- * classification (Control Center A1, task #3465).
+ * Unified Agents screen queries, pure client-side joins, startability
+ * classification, task assignment, and agent messaging / reply threads.
  *
- * Uses existing read tools only (`agent_list`, `session_list`, `node_list`,
- * `coordination_manage` `question_list`, `approval_pending`, `run_list`, and
- * compact `task_list`). Finished tasks live in their own longer-lived query so
- * session/question refreshes do not re-read them on every live event. Every
- * panel settles independently via `Promise.allSettled` and checks truncation
- * flags so a failed or truncated read never marks an agent as free or displays
- * a stale task as newest.
+ * Initial page load uses existing read tools only (`agent_list`, `session_list`,
+ * `node_list`, `coordination_manage` `question_list`, `approval_pending`,
+ * `run_list`, and compact `task_list`). Finished tasks live in their own
+ * longer-lived query so session/question refreshes do not re-read them on every
+ * live event. Open tasks for assignment and per-agent message threads are
+ * fetched lazily only when their inline panel is opened. Every panel settles
+ * independently via `Promise.allSettled` and checks truncation flags so a
+ * failed or truncated read never marks an agent as free or displays a stale
+ * task as newest.
  */
 import { queryOptions } from "@tanstack/react-query";
 import { ApiError, callTool } from "./api";
@@ -18,11 +20,14 @@ import {
   type AgentRow,
   asInt,
   COORD_PAGE_SIZE,
+  type MessageListResponse,
+  type MessageRow,
   type PanelResult,
   type SessionListResponse,
   type SessionRow,
 } from "./coord";
 import { asText, isTruthy, parseTaskId, type RunListResponse, type RunRow } from "./runs";
+import type { Priority } from "./tasks";
 
 /** Non-agent node backends excluded from dispatch_task routing (`dispatch/tools.rs`). */
 const NON_RUNNABLE_BACKENDS = new Set(["acceptance", "command"]);
@@ -173,7 +178,475 @@ export const agentsKeys = {
   all: ["agents"] as const,
   board: () => ["agents", "board"] as const,
   doneTasks: () => ["agents", "done-tasks"] as const,
+  openTasks: () => ["agents", "open-tasks"] as const,
+  messagesAll: () => ["agents", "messages"] as const,
+  messages: (agent: string) => ["agents", "messages", agent] as const,
 };
+
+export const AGENT_MESSAGE_ACTS = ["request", "inform", "query"] as const;
+export type AgentMessageAct = (typeof AGENT_MESSAGE_ACTS)[number];
+
+export type AgentMessageSenderKind = "hub" | "agent" | "person";
+
+export function normalizeAgentSenderKind(raw: unknown): AgentMessageSenderKind | null {
+  return raw === "hub" || raw === "agent" || raw === "person" ? raw : null;
+}
+
+export interface AgentMessageDelivery {
+  state?: string | null;
+  mode?: string | null;
+  visible_to_recipient?: boolean | null;
+  admitted_at?: string | null;
+  appended?: string | null;
+  read_at?: string | null;
+  terminal?: string | null;
+  terminal_at?: string | null;
+  summary?: string | null;
+}
+
+export interface AgentMessageAvailability {
+  agent?: string | null;
+  availability?: string | null;
+  reason?: string | null;
+  registry_state?: string | null;
+  liveness?: string | null;
+  live_session?: boolean | null;
+  last_seen?: string | null;
+}
+
+export interface AgentSessionFallback {
+  requested?: string | null;
+  reason?: string | null;
+  delivered_as?: string | null;
+}
+
+export interface AgentMessageRow extends MessageRow {
+  message_id?: string | null;
+  conversation_id?: string | null;
+  reply_to?: string | null;
+  from_session?: string | null;
+  sender_kind?: string | null;
+  sender_verified?: boolean | null;
+  expects_reply?: boolean | number | null;
+  acked_at?: string | null;
+  answered?: boolean | number | null;
+  answered_by?: string | null;
+  status?: string | null;
+  delivery?: AgentMessageDelivery | null;
+}
+
+export interface AgentMessageListResponse extends MessageListResponse {
+  messages?: AgentMessageRow[];
+}
+
+export interface MessageSendResponse {
+  accepted?: boolean;
+  duplicate?: boolean;
+  message_id?: string | null;
+  seq?: number | string | null;
+  act?: string | null;
+  conversation_id?: string | null;
+  from_agent?: string | null;
+  sender_kind?: string | null;
+  to_agent?: string | null;
+  to_session?: string | null;
+  task_id?: number | string | null;
+  reply_to?: string | null;
+  expects_reply?: boolean;
+  availability?: AgentMessageAvailability | null;
+  delivery?: AgentMessageDelivery | null;
+  target_live?: boolean | null;
+  session_fallback?: AgentSessionFallback | null;
+  delivery_warning?: string | null;
+  loop_warning?: string | null;
+  redacted?: number;
+}
+
+export interface DeliveryNotice {
+  tone: "ok" | "neutral" | "warn";
+  headline: string;
+  details: string[];
+  messageId: string | null;
+  seq: number | null;
+  conversationId: string | null;
+  senderKind: AgentMessageSenderKind | null;
+  taskId: number | null;
+}
+
+export interface AgentConversationThread {
+  conversationId: string;
+  latestSeq: number;
+  messages: AgentMessageRow[];
+}
+
+export interface AgentMessagesData {
+  threads: AgentConversationThread[];
+  totalMessages: number;
+  inboundError: Error | null;
+  outboundError: Error | null;
+}
+
+export const AGENT_MESSAGES_LIMIT = 50;
+export const AGENT_OPEN_TASKS_LIMIT = 200;
+
+/** Lazy read of open tasks for the inline Assign task panel. */
+export function agentOpenTasksQuery() {
+  return queryOptions({
+    queryKey: agentsKeys.openTasks(),
+    queryFn: ({ signal }) =>
+      callTool<CompactTaskListResponse>(
+        "task_list",
+        { status: "open", fields: "compact", limit: AGENT_OPEN_TASKS_LIMIT },
+        signal,
+      ),
+  });
+}
+
+/**
+ * Lazy read-only fetch of messages to and from one agent so reply threads are
+ * readable in place without marking any mailbox read.
+ */
+export function agentMessagesQuery(agent: string) {
+  return queryOptions({
+    queryKey: agentsKeys.messages(agent),
+    queryFn: async ({ signal }): Promise<AgentMessagesData> => {
+      const [toRes, fromRes] = await Promise.allSettled([
+        callTool<AgentMessageListResponse>(
+          "message_list",
+          { to_agent: agent, limit: AGENT_MESSAGES_LIMIT },
+          signal,
+        ),
+        callTool<AgentMessageListResponse>(
+          "message_list",
+          { from_agent: agent, limit: AGENT_MESSAGES_LIMIT },
+          signal,
+        ),
+      ]);
+      rethrowIfUnauthorized(toRes, fromRes);
+      const inbound = toPanelResult(toRes);
+      const outbound = toPanelResult(fromRes);
+      const rows: AgentMessageRow[] = [];
+      if (inbound.ok) rows.push(...(inbound.data.messages ?? []));
+      if (outbound.ok) rows.push(...(outbound.data.messages ?? []));
+      const threads = groupAgentMessages(rows);
+      const totalMessages = threads.reduce((sum, t) => sum + t.messages.length, 0);
+      return {
+        threads,
+        totalMessages,
+        inboundError: inbound.ok ? null : inbound.error,
+        outboundError: outbound.ok ? null : outbound.error,
+      };
+    },
+  });
+}
+
+/**
+ * Deduplicate merged `to_agent` and `from_agent` rows and group into
+ * conversations ordered newest-thread-first, chronological inside each thread.
+ */
+export function groupAgentMessages(rows: AgentMessageRow[]): AgentConversationThread[] {
+  const seen = new Map<string, AgentMessageRow>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const mid = asText(row.message_id).trim();
+    const seq = asInt(row.seq);
+    const key = mid || (seq > 0 ? `seq:${seq}` : `idx:${i}`);
+    if (!seen.has(key)) {
+      seen.set(key, row);
+    }
+  }
+
+  const byConversation = new Map<string, AgentMessageRow[]>();
+  for (const row of seen.values()) {
+    const cid = asText(row.conversation_id).trim() || asText(row.message_id).trim() || `seq-${asInt(row.seq)}`;
+    const list = byConversation.get(cid) ?? [];
+    list.push(row);
+    byConversation.set(cid, list);
+  }
+
+  const threads: AgentConversationThread[] = [];
+  for (const [conversationId, messages] of byConversation.entries()) {
+    messages.sort((a, b) => {
+      const seqDiff = asInt(a.seq) - asInt(b.seq);
+      if (seqDiff !== 0) return seqDiff;
+      return asText(a.created_at).localeCompare(asText(b.created_at));
+    });
+    const latestSeq = messages.reduce((max, m) => Math.max(max, asInt(m.seq)), 0);
+    threads.push({ conversationId, latestSeq, messages });
+  }
+
+  threads.sort((a, b) => {
+    const seqDiff = b.latestSeq - a.latestSeq;
+    if (seqDiff !== 0) return seqDiff;
+    return b.conversationId.localeCompare(a.conversationId);
+  });
+  return threads;
+}
+
+/**
+ * Turn `message_send`'s own `availability`, `delivery`, `target_live`, and
+ * warning fields into an honest delivery notice. Never claims push delivery
+ * when the hub reports `mailbox_pull` / `appended: "no"`.
+ */
+export function describeMessageDelivery(res: MessageSendResponse): DeliveryNotice {
+  const recipient = asText(res.to_agent).trim() || "the agent";
+  const toSession = asText(res.to_session).trim();
+  const avail = res.availability;
+  const availState = asText(avail?.availability).trim().toLowerCase();
+  const availReason = asText(avail?.reason).trim().toLowerCase();
+  const regState = asText(avail?.registry_state).trim().toLowerCase();
+  const hasLiveSession = res.target_live === true || avail?.live_session === true;
+  const pushed = asText(res.delivery?.appended).trim().toLowerCase() === "yes";
+
+  let tone: DeliveryNotice["tone"] = "neutral";
+  let headline: string;
+
+  if (availState === "unavailable") {
+    tone = "warn";
+    const stateText = regState || "unavailable";
+    headline = `Stored in ${recipient}'s mailbox — agent is ${stateText}; it will wait until resumed and the agent checks its inbox.`;
+  } else if (hasLiveSession) {
+    tone = "ok";
+    if (toSession) {
+      headline = pushed
+        ? `Delivered to live session ${toSession} for ${recipient}.`
+        : `Stored for live session ${toSession} — visible now when ${recipient} checks its inbox (mailbox pull, not pushed into the session).`;
+    } else {
+      headline = pushed
+        ? `Delivered to ${recipient}'s live session.`
+        : `Stored in ${recipient}'s mailbox — a live session is running; visible now when ${recipient} checks its inbox (mailbox pull, not pushed into the session).`;
+    }
+  } else if (availState === "degraded") {
+    tone = "warn";
+    headline = `Stored in ${recipient}'s mailbox (no live session) — will be seen when ${recipient} next checks its inbox.`;
+  } else if (availReason === "recent_heartbeat") {
+    tone = "neutral";
+    headline = `Stored in ${recipient}'s mailbox (recent heartbeat, no live session) — will be seen when ${recipient} next checks its inbox.`;
+  } else if (availState === "reachable_by_mailbox") {
+    tone = "neutral";
+    headline = `Stored in ${recipient}'s mailbox — will be seen when ${recipient} next checks its inbox.`;
+  } else {
+    tone = availState === "unknown" ? "warn" : "neutral";
+    headline = `Stored in ${recipient}'s mailbox — no live session recorded; will be seen when ${recipient} next checks its inbox.`;
+  }
+
+  const details: string[] = [];
+  if (res.session_fallback) {
+    const req = asText(res.session_fallback.requested).trim();
+    const reason = asText(res.session_fallback.reason).trim();
+    if (req) {
+      details.push(
+        `Session ${req} was ${reason || "unavailable"}; delivered as label mail to ${recipient} instead.`,
+      );
+      if (tone === "ok") tone = "warn";
+    }
+  }
+  const deliveryWarning = asText(res.delivery_warning).trim();
+  if (deliveryWarning) {
+    details.push(deliveryWarning);
+    tone = "warn";
+  }
+  const loopWarning = asText(res.loop_warning).trim();
+  if (loopWarning) {
+    details.push(loopWarning);
+    tone = "warn";
+  }
+  if (typeof res.redacted === "number" && res.redacted > 0) {
+    details.push(`${res.redacted} secret-like value(s) redacted by the hub.`);
+  }
+  const summary = asText(res.delivery?.summary).trim();
+  if (summary) {
+    details.push(summary);
+  }
+
+  const rawSeq = asInt(res.seq);
+  return {
+    tone,
+    headline,
+    details,
+    messageId: asText(res.message_id).trim() || null,
+    seq: rawSeq > 0 ? rawSeq : null,
+    conversationId: asText(res.conversation_id).trim() || null,
+    senderKind: normalizeAgentSenderKind(res.sender_kind),
+    taskId: parseTaskId(res.task_id),
+  };
+}
+
+export interface SendAgentMessageInput {
+  toAgent: string;
+  act: AgentMessageAct;
+  body: string;
+  toSession?: string;
+  taskId?: number | null;
+  replyTo?: string;
+  conversationId?: string;
+  expectsReply?: boolean;
+}
+
+/**
+ * Send one message via `message_send`. Never sends `sender_kind`: the hub
+ * derives it server-side from the authenticated caller's credential.
+ */
+export async function sendAgentMessage(
+  input: SendAgentMessageInput,
+): Promise<MessageSendResponse> {
+  const args: Record<string, unknown> = {
+    to_agent: input.toAgent,
+    act: input.act,
+    body: input.body,
+    expects_reply: Boolean(input.expectsReply),
+  };
+  const session = input.toSession?.trim();
+  if (session) args.to_session = session;
+  if (typeof input.taskId === "number" && Number.isSafeInteger(input.taskId) && input.taskId > 0) {
+    args.task_id = input.taskId;
+  }
+  const replyTo = input.replyTo?.trim();
+  if (replyTo) args.reply_to = replyTo;
+  const conversationId = input.conversationId?.trim();
+  if (conversationId) args.conversation_id = conversationId;
+  return callTool<MessageSendResponse>("message_send", args);
+}
+
+export function defaultAssignMessage(taskId: number, title?: string | null): string {
+  const cleanTitle = asText(title).trim();
+  return cleanTitle
+    ? `Assigned task #${taskId}: ${cleanTitle}. Please review and claim it when ready.`
+    : `Assigned task #${taskId}. Please review and claim it when ready.`;
+}
+
+export type AssignFailureStep = "add" | "update" | "message";
+
+/** Captures which step failed or parked during task assignment so partial progress is shown honestly. */
+export class AssignStepError extends Error {
+  constructor(
+    readonly step: AssignFailureStep,
+    readonly taskId: number | null,
+    readonly causeError: Error,
+  ) {
+    super(causeError.message);
+    this.name = "AssignStepError";
+  }
+}
+
+export interface AssignResult {
+  taskId: number;
+  created: boolean;
+  delivery: DeliveryNotice;
+}
+
+/**
+ * Assign an existing task to `agent` by setting `next_owner` (never claiming)
+ * and sending one message naming the task.
+ */
+export async function assignExistingTaskToAgent(input: {
+  agent: string;
+  taskId: number;
+  taskTitle?: string | null;
+  note?: string;
+  toSession?: string;
+}): Promise<AssignResult> {
+  try {
+    await callTool("task_update", { id: input.taskId, next_owner: input.agent });
+  } catch (err) {
+    throw new AssignStepError(
+      "update",
+      input.taskId,
+      err instanceof Error ? err : new Error(String(err)),
+    );
+  }
+
+  const trimmedNote = input.note?.trim() ?? "";
+  const body = trimmedNote
+    ? trimmedNote.includes(`#${input.taskId}`)
+      ? trimmedNote
+      : `Task #${input.taskId}: ${trimmedNote}`
+    : defaultAssignMessage(input.taskId, input.taskTitle);
+
+  try {
+    const sent = await sendAgentMessage({
+      toAgent: input.agent,
+      act: "request",
+      body,
+      taskId: input.taskId,
+      toSession: input.toSession,
+      expectsReply: true,
+    });
+    return {
+      taskId: input.taskId,
+      created: false,
+      delivery: describeMessageDelivery(sent),
+    };
+  } catch (err) {
+    throw new AssignStepError(
+      "message",
+      input.taskId,
+      err instanceof Error ? err : new Error(String(err)),
+    );
+  }
+}
+
+/**
+ * Create a new task, assign `next_owner` (never claiming), and send one
+ * message naming the new task.
+ */
+export async function createAndAssignTaskToAgent(input: {
+  agent: string;
+  title: string;
+  priority: Priority;
+  project?: string;
+  notes?: string;
+  message?: string;
+  toSession?: string;
+}): Promise<AssignResult> {
+  const addArgs: Record<string, unknown> = {
+    title: input.title.trim(),
+    priority: input.priority,
+  };
+  const notes = input.notes?.trim();
+  if (notes) addArgs.notes = notes;
+  const project = input.project?.trim();
+  if (project) addArgs.project = project;
+
+  let taskId: number;
+  try {
+    const created = await callTool<{ id: number }>("task_add", addArgs);
+    taskId = created.id;
+  } catch (err) {
+    throw new AssignStepError("add", null, err instanceof Error ? err : new Error(String(err)));
+  }
+
+  try {
+    await callTool("task_update", { id: taskId, next_owner: input.agent });
+  } catch (err) {
+    throw new AssignStepError("update", taskId, err instanceof Error ? err : new Error(String(err)));
+  }
+
+  const trimmedMessage = input.message?.trim() ?? "";
+  const body = trimmedMessage
+    ? trimmedMessage.includes(`#${taskId}`)
+      ? trimmedMessage
+      : `Task #${taskId}: ${trimmedMessage}`
+    : defaultAssignMessage(taskId, input.title.trim());
+
+  try {
+    const sent = await sendAgentMessage({
+      toAgent: input.agent,
+      act: "request",
+      body,
+      taskId,
+      toSession: input.toSession,
+      expectsReply: true,
+    });
+    return {
+      taskId,
+      created: true,
+      delivery: describeMessageDelivery(sent),
+    };
+  } catch (err) {
+    throw new AssignStepError("message", taskId, err instanceof Error ? err : new Error(String(err)));
+  }
+}
 
 function toPanelResult<T>(settled: PromiseSettledResult<T>): PanelResult<T> {
   if (settled.status === "fulfilled") {
