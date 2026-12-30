@@ -1172,6 +1172,12 @@ pub struct DoctorArgs {
     pub refresh: bool,
 }
 
+/// Whether a `system_doctor` call asks for the report alone. `refresh: true`
+/// adds the deep checks, which read the whole ledger and database file.
+pub(crate) fn is_plain_doctor(args: &Value) -> bool {
+    serde_json::from_value::<DoctorArgs>(args.clone()).is_ok_and(|a| !a.refresh)
+}
+
 const LIVE: &str = "LIVE";
 const DORMANT: &str = "DORMANT";
 const DEGRADED: &str = "DEGRADED";
