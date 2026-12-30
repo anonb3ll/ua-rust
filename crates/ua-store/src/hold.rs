@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
+use ua_core::{UaError, UaResult};
 
 /// What a scope keeps alive. The scoping crate downcasts it.
 pub type Hold = Arc<dyn Any + Send + Sync>;
@@ -56,6 +57,28 @@ where
     // Taken first: the worker may start before this function returns.
     let hold = taken();
     Blocking { worker: tokio::task::spawn_blocking(f), hold }
+}
+
+/// Run `f` on a blocking worker under the current hold and wait for it. A
+/// worker that panicked is an internal error.
+///
+/// What a caller's job returns is boxed and its type forgotten until it is
+/// back, so the task that runs it ([`run_erased`]) is compiled once for the
+/// workspace and not once for every job.
+pub async fn run<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
+    let done = run_erased(Box::new(move || Box::new(f()) as Erased)).await?;
+    match done.downcast::<UaResult<T>>() {
+        Ok(out) => *out,
+        // The box holds what `f` returned, and `f` returns a `UaResult<T>`.
+        Err(_) => Err(UaError::internal("blocking task returned another type")),
+    }
+}
+
+/// What a job returned, before [`run`] gives it its type back.
+type Erased = Box<dyn Any + Send>;
+
+async fn run_erased(job: Box<dyn FnOnce() -> Erased + Send>) -> UaResult<Erased> {
+    spawn_blocking(job).await.map_err(|e| UaError::internal(format!("blocking task failed: {e}")))
 }
 
 /// A blocking worker's result, as a `tokio::task::JoinHandle` gives it.
