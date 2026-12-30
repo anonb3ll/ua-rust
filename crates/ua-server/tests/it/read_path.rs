@@ -48,7 +48,7 @@ async fn seed(hub: &TestHub) {
     }
 }
 
-const PAGES: [&str; 4] = ["/ui/kg", "/ui/computations", "/ui/memory", "/ui/activity"];
+const PAGES: [&str; 2] = ["/ui/kg", "/ui/computations"];
 
 #[tokio::test]
 async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
@@ -147,21 +147,20 @@ async fn the_activity_page_verifies_the_chain_only_on_request() {
     let hub = TestHub::new(config());
     seed(&hub).await;
     let cookie = hub.sign_in("operator").await;
-    let page = |uri: &'static str| {
-        let (hub, cookie) = (&hub, cookie.clone());
-        async move { text_body(hub.send(get(uri, Some(&cookie), None)).await).await }
-    };
-    let html = page("/ui/activity").await;
-    assert!(html.contains("Verify the hash chain"), "{html}");
-    assert!(!html.contains("Ledger hash chain verified"), "{html}");
-    assert!(page("/ui/activity?verify=1").await.contains("Ledger hash chain verified"));
+    for (from, to) in [
+        ("/ui/activity", "/ui/app/activity"),
+        ("/ui/activity?verify=1", "/ui/app/activity"),
+        ("/ui/activity?channel_prefix=agent.task.&verify=1", "/ui/app/activity?channel_prefix=agent.task."),
+        ("/ui/activity?channel_prefix=agent.task.", "/ui/app/activity?channel_prefix=agent.task."),
+    ] {
+        let resp = hub.send(get(from, Some(&cookie), None)).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
+        assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
+    }
     assert!(
-        page("/ui/activity?channel_prefix=agent.task.&verify=1").await.contains("Ledger hash chain verified")
-    );
-    let html = page("/ui/activity?channel_prefix=agent.task.").await;
-    assert!(
-        html.contains("name=\"channel_prefix\" value=\"agent.task.\""),
-        "the verify form keeps the filter"
+        !rows(&hub).iter().any(|(tool, _, _)| tool == "event_log_verify"),
+        "retired /ui/activity redirect must never run event_log_verify: {:?}",
+        rows(&hub)
     );
 }
 

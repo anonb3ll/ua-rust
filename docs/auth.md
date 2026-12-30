@@ -37,7 +37,7 @@ other than `default` (active or suspended), `ua serve` refuses to start,
 `ua doctor` fails `auth_lockout` and `origin_security` (even on loopback),
 `system_doctor` reports `MISCONFIGURED`, unauthenticated non-public HTTP
 requests fail closed immediately with `401`, and already-open anonymous event
-streams (`/api/events/stream`, `/ui/activity/stream`) are revoked with
+streams (`/api/events/stream`) are revoked with
 `auth_revoked` (the per-event stream check caches a passing single-organization
 result on `AppState` for up to 1 second to avoid taking a pooled reader on
 every broadcast, while HTTP requests and auth-channel re-checks bypass the
@@ -405,6 +405,15 @@ ua login-link <label>
 `<label>` must be in `human_identities`. It prints a single-use URL that
 expires after `login_link_ttl_secs`. Open it, check that it names your account,
 press Continue, then register a passkey on the page you land on.
+
+WebAuthn passkeys require a domain name (`http://localhost:<port>` on loopback,
+or an `https://` origin), not a numeric IP address such as `http://127.0.0.1:8765`
+or `http://[::1]:8765`. When `public_url` is unset and derives from a numeric
+loopback `bind`, `/login` and `/login/passkeys` omit the passkey ceremony button
+and show how to configure `public_url = "http://localhost:<port>"` (or an
+`https://` origin) and browse to that same origin; consuming a `ua login-link`
+still opens a normal browser session and redirects directly to `/ui` so the
+operator is not stranded at passkey enrollment.
 
 **The session cookie** `ua_session` is encrypted (axum-extra
 `PrivateCookieJar`; the key is generated on first use and kept in the

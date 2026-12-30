@@ -1117,12 +1117,13 @@ async fn a_default_operator_recovers_another_organizations_node_by_id() {
     for who in [operator_b(), device_b(), lead_b()] {
         for action in ["node_retire", "node_forget"] {
             let e = h.manage(&who, action, recover(B_REASON)).await.unwrap_err();
-            assert_eq!(reason(&e), "not_lifecycle_operator", "{}: {action}: {e:?}", who.label);
+            let code = if who.kind == ActorKind::Human { "org_mismatch" } else { "hub_owner_required" };
+            assert_eq!(reason(&e), code, "{}: {action}: {e:?}", who.label);
         }
     }
-    // A default caller that is no lifecycle operator cannot either.
+    // A default caller that is no hub owner cannot either.
     let e = h.manage(&lead_a(), "node_retire", recover(B_REASON)).await.unwrap_err();
-    assert_eq!(reason(&e), "not_lifecycle_operator", "{e:?}");
+    assert_eq!(reason(&e), "hub_owner_required", "{e:?}");
     // Un-retire takes no any_org.
     let e = h.manage(&human(), "node_unretire", recover(B_REASON)).await.unwrap_err();
     assert_eq!(e.code(), "invalid_argument", "{e:?}");
@@ -1152,7 +1153,7 @@ async fn a_default_operator_recovers_another_organizations_node_by_id() {
         format!("{ORG_B}:active")
     );
 
-    // The default lifecycle operator retires, then forgets, B's node in B.
+    // The hub owner retires, then forgets, B's node in B.
     let retired = h.manage(&human(), "node_retire", recover(B_REASON)).await.unwrap();
     let keys: Vec<&str> = retired.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["changed", "event_ulid", "hub_recovery", "node_id", "org_id", "retired"], "{retired}");
@@ -1284,6 +1285,36 @@ async fn a_default_operator_recovers_another_organizations_node_by_id() {
         2,
         "same-org retire must not emit hub_recovery"
     );
+}
+
+/// Hub recovery is hub-owner authority, not `lifecycle_operators`
+/// membership: a hub owner that list leaves out recovers, and a listed agent
+/// keeps its local powers and gains nothing across organizations.
+#[tokio::test]
+async fn node_recovery_follows_hub_ownership_not_the_lifecycle_operators_list() {
+    let h = H::with(|cfg| cfg.lifecycle_operators = Some(vec!["fleet-bot".into()]));
+    h.register(&device_b(), NODE_B, ROOT_B).await;
+    let b_id = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_B}'"));
+    h.register(&device_a(), NODE_A, ROOT_A).await;
+    let fleet = caller("fleet-bot", ActorKind::Agent, DEFAULT_ORG);
+    let person = Caller { kind: ActorKind::Person, ..human() };
+    let recover = json!({ "org_id": ORG_B, "node_id": b_id, "reason": B_REASON, "any_org": true });
+    let before = h.ledger().len();
+    for who in [&fleet, &person] {
+        for action in ["node_retire", "node_forget"] {
+            let e = h.manage(who, action, recover.clone()).await.unwrap_err();
+            assert_eq!(reason(&e), "hub_owner_required", "{} {action}: {e:?}", who.label);
+        }
+    }
+    assert_eq!(h.ledger().len(), before, "a refusal writes nothing");
+    let local = json!({ "node": NODE_A, "reason": "x" });
+    let e = h.manage(&human(), "node_retire", local.clone()).await.unwrap_err();
+    assert_eq!(reason(&e), "not_lifecycle_operator", "the local action still follows the list: {e:?}");
+    h.manage(&fleet, "node_retire", local).await.unwrap();
+    for action in ["node_retire", "node_forget"] {
+        let out = h.manage(&human(), action, recover.clone()).await.unwrap();
+        assert_eq!(out["org_id"], ORG_B, "{action}: {out}");
+    }
 }
 
 /// A refused hub recovery names the id the operator gave, never the node's

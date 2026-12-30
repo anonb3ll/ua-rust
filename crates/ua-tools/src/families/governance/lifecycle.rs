@@ -84,7 +84,7 @@
 //! `agent-1` of another, and a change to a label only another organization
 //! holds is a change to a label nobody here holds.
 //!
-//! Hub recovery: a default-organization lifecycle operator can retire and
+//! Hub recovery: a hub owner, and no other lifecycle operator, can retire and
 //! forget another organization's agent with `any_org=true`, naming it by
 //! `(org_id, agent_id)`. A label is refused as the target
 //! (`ambiguous_target`): once names are local, "which organization's
@@ -385,8 +385,8 @@ pub struct RetireArgs {
     /// Owner of record: an identity label, at most 120 characters.
     pub owner: Option<String>,
     /// Hub recovery: retire the agent `agent_id` of organization `org_id`,
-    /// there. Both are required; a label is refused (`ambiguous_target`). The
-    /// default organization's lifecycle operators only.
+    /// there. Both are required; a label is refused (`ambiguous_target`). Hub
+    /// owners only (`hub_owner_required`).
     pub any_org: Option<bool>,
     /// Hub recovery only: the agent's organization.
     pub org_id: Option<String>,
@@ -404,8 +404,7 @@ pub struct ForgetArgs {
     pub reason: Option<String>,
     /// Hub recovery: forget the retired agent `agent_id` of organization
     /// `org_id`, there. Both are required; a label is refused
-    /// (`ambiguous_target`). The default organization's lifecycle operators
-    /// only.
+    /// (`ambiguous_target`). Hub owners only (`hub_owner_required`).
     pub any_org: Option<bool>,
     /// Hub recovery only: the agent's organization.
     pub org_id: Option<String>,
@@ -857,22 +856,16 @@ enum Target {
 }
 
 /// Whether an action asked for hub recovery (`any_org`): the caller must be a
-/// lifecycle operator of the default organization, the hub-level authority
-/// (checked over [`ua_core::DEFAULT_ORG`], which no other organization's
-/// caller holds).
+/// hub owner ([`ua_org::authz::require_hub_owner`]). A lifecycle operator that
+/// is not one is refused, whatever `lifecycle_operators` lists.
 fn hub_recovery(ctx: &ToolCtx, any_org: Option<bool>, verb: Verb) -> UaResult<bool> {
     if any_org != Some(true) {
         return Ok(false);
     }
-    if !Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::LifecycleOperator], ua_core::DEFAULT_ORG) {
-        return Err(UaError::denied(
-            "not_lifecycle_operator",
-            format!(
-                "hub recovery (agent_{} with any_org) is for the default organization's lifecycle operators only",
-                verb.as_str()
-            ),
-        ));
-    }
+    ua_org::authz::require_hub_owner(
+        &ctx.caller,
+        &format!("hub recovery (agent_{} with any_org)", verb.as_str()),
+    )?;
     Ok(true)
 }
 

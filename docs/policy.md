@@ -527,8 +527,9 @@ Every action works in the caller's organization, on a label local to it
 ([organization.md](organization.md#3-names-are-local-to-one-organization-and-one-resource-type)).
 A label hub configuration names is the default organization's, and refused
 elsewhere (`label_reserved`). `agent_retire` and
-`agent_forget` take `any_org=true` for hub recovery by the default
-organization's lifecycle operators, with `org_id` and `agent_id` in place of
+`agent_forget` take `any_org=true` for hub recovery by a hub owner
+(`hub_owner_required` for anyone else, a `lifecycle_operators` agent
+included), with `org_id` and `agent_id` in place of
 `agent`: a label is refused (`ambiguous_target`), because another organization
 may hold it too. That agent is retired or forgotten in its own organization, and
 the answer for another organization's is only `{agent_id, org_id, changed,

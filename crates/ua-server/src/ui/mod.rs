@@ -1,13 +1,10 @@
 //! Server-rendered Control Center at `/ui`.
 //!
-//! Pages are askama templates (`templates/ui/`), interactivity is htmx with
-//! its SSE extension, and the static files are embedded with memory-serve.
-//! Every read and write goes through [`ua_tools::Registry::call`] with the
-//! request's caller (transport `ui`), so profiles, policy, the approval gate
-//! and the ledger apply exactly as they do for MCP. One read has no tool yet
-//! and uses a read-only query: the ledger's highest sequence number (activity
-//! backfill), which checks that the caller's profile allows `event_log_query`
-//! first.
+//! Pages are askama templates (`templates/ui/`), interactivity is htmx, and
+//! the static files are embedded with memory-serve. Every read and write goes
+//! through [`ua_tools::Registry::call`] with the request's caller (transport
+//! `ui`), so profiles, policy, the approval gate and the ledger apply exactly
+//! as they do for MCP.
 //!
 //! State-changing requests need the CSRF token ([`csrf`]). Actions answer
 //! with `303 See Other` back to the page plus a fixed flash code; a refused
@@ -15,12 +12,10 @@
 
 pub mod csrf;
 
-mod activity;
 mod computations;
 mod coord;
 mod costs;
 mod kg;
-mod memory;
 mod runs;
 mod spa;
 
@@ -68,8 +63,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/runs/{id}", get(runs::run))
         .route("/ui/routines", get(runs::routines))
         .route("/ui/costs", get(costs::page))
-        .route("/ui/memory", get(memory::search))
-        .route("/ui/memory/{id}", get(memory::note))
+        .route("/ui/memory", get(redirect_memory))
+        .route("/ui/memory/{id}", get(redirect_memory_note))
         .route("/ui/kg", get(kg::index))
         .route("/ui/kg/entities/{id}", get(kg::entity))
         .route("/ui/kg/review", get(kg::review))
@@ -80,8 +75,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/computations", get(computations::index))
         .route("/ui/computations/{id}", get(computations::detail))
         .route("/ui/computations/{id}/verify", post(computations::verify))
-        .route("/ui/activity", get(activity::page))
-        .route("/ui/activity/stream", get(activity::stream))
+        .route("/ui/activity", get(redirect_activity))
         .nest("/ui/static", assets)
         .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
 }
@@ -196,6 +190,38 @@ async fn redirect_delegation_detail(headers: HeaderMap, Path(id): Path<i64>, uri
     redirect_to_app(&headers, loc)
 }
 
+async fn redirect_memory(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/memory?{q}"),
+        _ => "/ui/app/memory".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_memory_note(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/memory/{seg}?{q}"),
+        _ => format!("/ui/app/memory/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_activity(headers: HeaderMap, uri: Uri) -> Response {
+    let kept: Vec<&str> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("verify=") && *part != "verify")
+        .collect();
+    let loc = if kept.is_empty() {
+        "/ui/app/activity".to_string()
+    } else {
+        format!("/ui/app/activity?{}", kept.join("&"))
+    };
+    redirect_to_app(&headers, loc)
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "ui/missing.html")]
 pub struct MissingPage {
@@ -254,7 +280,7 @@ impl FromRequestParts<AppState> for Ui {
         let approval = q.get("approval").and_then(|a| a.parse::<i64>().ok());
         let flash = q.get("flash").and_then(|f| flash_text(f, approval));
         let session_csrf = crate::login::csrf_token(&parts.extensions).map(str::to_string);
-        let work = page_work(parts, &q);
+        let work = page_work(parts);
         let mut ui = Self {
             state: state.clone(),
             caller,
@@ -267,32 +293,25 @@ impl FromRequestParts<AppState> for Ui {
         let spend = Spend::Work { operation: parts.uri.path(), work };
         match limits::request(state, &ui.caller, spend).await {
             Ok(permit) => ui.permit = permit,
-            Err(e) => return Err(ui.refused(parts, &e)),
+            Err(e) => return Err(ui.refused(&e)),
         }
         Ok(ui)
     }
 }
 
-/// What the strongest call of a page needs. Every action writes, and so do
-/// a memory search (it records what it served) and the session list (it first
-/// closes the sessions that went stale).
-fn page_work(parts: &Parts, q: &HashMap<String, String>) -> Work {
-    let writes = match parts.uri.path() {
-        "/ui/memory" => q.get("q").is_some_and(|q| !q.trim().is_empty()),
-        "/ui/agents" => true,
-        _ => parts.method == Method::POST,
-    };
+/// What the strongest call of a page needs. Every action (a POST) writes, and
+/// so does the agents page, whose session list first closes the sessions that
+/// went stale. Every other page only reads.
+fn page_work(parts: &Parts) -> Work {
+    let writes = parts.method == Method::POST || parts.uri.path() == "/ui/agents";
     if writes { Work::Write } else { Work::Read }
 }
 
 impl Ui {
     /// The answer when the organization's budget refuses the page: a page
-    /// that says so, or for the event stream what `/api/events/stream` says.
-    fn refused(&self, parts: &Parts, e: &UaError) -> Response {
+    /// that says so.
+    fn refused(&self, e: &UaError) -> Response {
         let Some(flat) = limits::refused(e) else { return limits::status(e).into_response() };
-        if parts.uri.path() == "/ui/activity/stream" {
-            return flat;
-        }
         let page = MissingPage {
             page: self.page("", "Try again later", Some(e.to_string())),
             what: "page".into(),

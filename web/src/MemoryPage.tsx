@@ -36,9 +36,6 @@ export function MemoryPage({
           <h1 className="text-2xl font-semibold">Memory</h1>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/memory" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

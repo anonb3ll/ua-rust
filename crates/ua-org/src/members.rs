@@ -409,13 +409,6 @@ pub fn list(c: &Connection, caller: &Caller) -> UaResult<Vec<store::RosterRow>> 
     store::roster(c, &caller.org_id)
 }
 
-fn require_hub_owner(caller: &Caller, what: &str) -> UaResult<()> {
-    if authz::human(caller) {
-        return authz::require_same_org(caller, DEFAULT_ORG);
-    }
-    Err(UaError::denied("hub_owner_required", format!("{what} is a hub owner's; nothing was written")))
-}
-
 /// Hub owners who are active now, by user id: every bootstrap tombstone's
 /// user that [`people::is_hub_owner`] admits.
 fn active_hub_owners(c: &Connection, cfg: &Config) -> UaResult<Vec<String>> {
@@ -436,7 +429,7 @@ fn active_hub_owners(c: &Connection, cfg: &Config) -> UaResult<Vec<String>> {
 /// reported, not refused: suspension is how a hub owner stops a compromised
 /// account.
 pub fn suspend_user(tx: &mut WriteTx<'_>, cfg: &Config, caller: &Caller, user_id: &str) -> UaResult<Value> {
-    require_hub_owner(caller, "suspending a user")?;
+    authz::require_hub_owner(caller, "suspending a user")?;
     match store::user_status(tx, user_id)?.as_deref() {
         None => return Err(UaError::not_found(format!("no user {user_id:?}"))),
         Some("suspended") => {
@@ -470,7 +463,7 @@ pub fn suspend_user(tx: &mut WriteTx<'_>, cfg: &Config, caller: &Caller, user_id
 /// Reactivate a suspended user (a hub owner only). No credential comes back:
 /// the person signs in again with a new login link.
 pub fn reactivate_user(tx: &mut WriteTx<'_>, caller: &Caller, user_id: &str) -> UaResult<Value> {
-    require_hub_owner(caller, "reactivating a user")?;
+    authz::require_hub_owner(caller, "reactivating a user")?;
     match store::user_status(tx, user_id)?.as_deref() {
         None => return Err(UaError::not_found(format!("no user {user_id:?}"))),
         Some("active") => return Ok(json!({ "changed": false, "user_id": user_id, "status": "active" })),
@@ -513,7 +506,7 @@ pub fn create_org(
     caller: &Caller,
     input: CreateOrg,
 ) -> UaResult<Value> {
-    require_hub_owner(caller, "creating an organization")?;
+    authz::require_hub_owner(caller, "creating an organization")?;
     let rehearsal = ua_store::identity::is_rehearsal(tx).map_err(|e| UaError::internal(e.to_string()))?;
     if !rehearsal {
         return Err(UaError::denied(
@@ -633,7 +626,7 @@ pub fn suspend_org(
     org_id: &str,
     reason: Option<String>,
 ) -> UaResult<Value> {
-    require_hub_owner(caller, "suspending an organization")?;
+    authz::require_hub_owner(caller, "suspending an organization")?;
     let reason = clean_reason(reason)?;
     let (org, status) = named_org(tx, org_id, "suspending")?;
     if status == "suspended" {
@@ -658,7 +651,7 @@ pub fn reactivate_org(
     org_id: &str,
     reason: Option<String>,
 ) -> UaResult<Value> {
-    require_hub_owner(caller, "reactivating an organization")?;
+    authz::require_hub_owner(caller, "reactivating an organization")?;
     let reason = clean_reason(reason)?;
     let (org, status) = named_org(tx, org_id, "reactivating")?;
     if status == "active" {
@@ -699,7 +692,7 @@ pub fn recover_org_approvers(
     caller: &Caller,
     input: RecoverOrgApprovers,
 ) -> UaResult<(Value, bool)> {
-    require_hub_owner(caller, "recovering an organization's approver settings")?;
+    authz::require_hub_owner(caller, "recovering an organization's approver settings")?;
     if input.allowed_profiles.is_none() && input.approval_roles.is_none() {
         return Err(UaError::invalid(
             "nothing to recover: pass allowed_profiles and/or approval_roles; nothing was written",

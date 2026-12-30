@@ -22,7 +22,7 @@
 # - To move the subnet, change `subnet`, `ip_range`, `gateway`, Caddy's `ipv4_address` and
 #   `UA_TRUSTED_PROXIES` together. An existing `ua_edge` network keeps its old
 #   addressing until `docker compose ... down` removes it.
-# - For long-lived SSE (`/api/events/stream`, `/ui/activity/stream`, `/mcp`),
+# - For long-lived SSE (`/api/events/stream`, `/mcp`),
 #   Caddy streams responses without buffering by default; mount a custom
 #   Caddyfile if you use internal PKI, DNS-01 ACME, or custom headers.
 
