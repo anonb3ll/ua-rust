@@ -257,6 +257,270 @@ async fn non_human_operator_is_refused_before_parking_an_approval_when_gated() {
     assert_eq!(parked_after_human, 1, "human call parked exactly one approval");
 }
 
+/// Issue a managed token as `who` and return its id.
+async fn issue_as(hub: &Hub, who: &Caller, label: &str, value: &str) -> i64 {
+    builtin_registry()
+        .call(hub, who, "agent_token_issue", json!({ "agent_label": label, "value": value }))
+        .await
+        .unwrap()["token_id"]
+        .as_i64()
+        .unwrap()
+}
+
+fn authenticates(hub: &Hub, value: &str) -> bool {
+    let reserved = ua_tools::families::agents::Reserved::of(hub.cfg());
+    hub.db()
+        .read(|c| ua_tools::families::tokens::resolve_managed_token(c, &reserved, value))
+        .unwrap()
+        .is_some()
+}
+
+fn exec(hub: &Hub, sql: &str) {
+    hub.db()
+        .write(|tx| {
+            tx.execute_batch(sql)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// `(organization, payload)` of every `agent.token.revoked` event, oldest first.
+fn revocations(hub: &Hub) -> Vec<(String, Value)> {
+    hub.db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT org_id, payload FROM event_log WHERE channel = 'agent.token.revoked' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?)
+        })
+        .unwrap()
+        .into_iter()
+        .map(|(org, payload)| (org, serde_json::from_str(&payload).unwrap()))
+        .collect()
+}
+
+/// Every column of every managed token row but `id`'s.
+fn token_rows_except(hub: &Hub, id: i64) -> Vec<String> {
+    hub.db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT json_array(id, org_id, agent_label, agent_id, token_hash, status, issued_at, expires_at, \
+                 rotated_from, rotated_at, revoked_at, issued_by, note) FROM agent_tokens WHERE id != ?1 ORDER BY id",
+            )?
+            .query_map([id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn revoke_by_id_ends_that_token_only_and_records_it_once() {
+    let (hub, reg) = (hub(), builtin_registry());
+    reg.call(&hub, &agent("builder-1"), "agent_heartbeat", json!({})).await.unwrap();
+    let older = issue_as(&hub, &human(), "builder-1", VALUE_A).await;
+    let newer = issue_as(&hub, &human(), "builder-1", VALUE_B).await;
+    let agent_id: String = hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'builder-1'", [], |r| r.get(0))?))
+        .unwrap();
+    // The agent is renamed and its old name taken again: the id still names
+    // the first agent's token, and the new holder's is left alone.
+    exec(&hub, "UPDATE agents SET label = 'builder-9' WHERE label = 'builder-1'");
+    reg.call(&hub, &agent("builder-1"), "agent_heartbeat", json!({})).await.unwrap();
+    let value_c = "test-token-value-cccccccccccccccccccccccc";
+    issue_as(&hub, &human(), "builder-1", value_c).await;
+    let others = token_rows_except(&hub, older);
+
+    let out = reg.call(&hub, &human(), "agent_token_revoke", json!({ "token_id": older })).await.unwrap();
+    assert_eq!(out, json!({ "token_id": older, "revoked": true }));
+    assert!(!authenticates(&hub, VALUE_A), "the revoked token must stop authenticating");
+    assert!(authenticates(&hub, VALUE_B) && authenticates(&hub, value_c), "the others must keep working");
+    assert_eq!(token_rows_except(&hub, older), others, "no other token row may change");
+    assert_ne!(older, newer);
+
+    let events = revocations(&hub);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let (org, ev) = &events[0];
+    let by: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT originator FROM event_log WHERE channel = 'agent.token.revoked'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(by, "operator");
+    assert_eq!(org, ua_core::DEFAULT_ORG);
+    let revoked_at: String = hub
+        .db()
+        .read(
+            |c| Ok(c.query_row("SELECT revoked_at FROM agent_tokens WHERE id = ?1", [older], |r| r.get(0))?),
+        )
+        .unwrap();
+    assert_eq!(ev["agent"], "builder-1", "the label the token was issued under");
+    assert_eq!(ev["agent_id"], agent_id.as_str());
+    assert_eq!(ev["token_ids"], json!([older]));
+    assert_eq!(ev["count"], 1);
+    assert_eq!(ev["revoked_at"], revoked_at.as_str());
+    assert!(ev.get("reason").is_none() && ev.get("note").is_none(), "{ev}");
+    no_raw_value(ev, VALUE_A);
+    no_raw_value(ev, &digest(VALUE_A));
+
+    // A retry changes nothing and records nothing.
+    let again = reg.call(&hub, &human(), "agent_token_revoke", json!({ "token_id": older })).await.unwrap();
+    assert_eq!(again, json!({ "token_id": older, "revoked": false }));
+    assert_eq!(revocations(&hub).len(), 1);
+}
+
+#[tokio::test]
+async fn revoke_by_id_reads_the_same_for_every_id_that_is_not_an_active_token_here() {
+    let (hub, reg) = (hub(), builtin_registry());
+    exec(
+        &hub,
+        "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+         VALUES ('org-b', 'org-b', 'B', '[\"operator\"]', '2026-01-01T00:00:00+00:00')",
+    );
+    let human_b = Caller { org_id: "org-b".into(), profile: Profile::Operator, ..human() };
+    let foreign = issue_as(&hub, &human_b, "worker-b", VALUE_B).await;
+    let rotated = issue_as(&hub, &human(), "builder-1", VALUE_A).await;
+    reg.call(
+        &hub,
+        &human(),
+        "agent_token_rotate",
+        json!({ "agent_label": "builder-1", "new_value": "test-token-value-dddddddddddddddddddddddd" }),
+    )
+    .await
+    .unwrap();
+    let expired = issue_as(&hub, &human(), "builder-2", "test-token-value-eeeeeeeeeeeeeeeeeeeeeeee").await;
+    exec(
+        &hub,
+        &format!("UPDATE agent_tokens SET expires_at = '2020-01-01T00:00:00+00:00' WHERE id = {expired}"),
+    );
+    let before = token_rows_except(&hub, 0);
+    for id in [foreign, rotated, expired, 9_999, i64::MAX] {
+        let out = reg.call(&hub, &human(), "agent_token_revoke", json!({ "token_id": id })).await.unwrap();
+        assert_eq!(out, json!({ "token_id": id, "revoked": false }));
+    }
+    assert_eq!(token_rows_except(&hub, 0), before);
+    assert!(revocations(&hub).is_empty());
+
+    // The other organization's own caller revokes it, on its own ledger. The
+    // row is unbound (no agent registered the label), so it names no agent id.
+    let out = reg.call(&hub, &human_b, "agent_token_revoke", json!({ "token_id": foreign })).await.unwrap();
+    assert_eq!(out["revoked"], true, "{out}");
+    let events = revocations(&hub);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "org-b");
+    assert_eq!(events[0].1["agent"], "worker-b");
+    assert!(events[0].1["agent_id"].is_null(), "{events:?}");
+
+    for bad in [
+        json!({ "token_id": 0 }),
+        json!({ "token_id": -1 }),
+        json!({ "token_id": "1" }),
+        json!({}),
+        json!({ "token_id": 1, "agent_label": "builder-1" }),
+        json!({ "token_id": 1, "org_id": "org-b" }),
+    ] {
+        let err = reg.call(&hub, &human(), "agent_token_revoke", bad.clone()).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{bad}: {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn revoke_by_id_is_human_only_and_an_approval_covers_one_id() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["operator".into(), "second-operator".into()];
+    cfg.approval_tools = vec!["agent_token_revoke".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let human_op = Caller { profile: Profile::Operator, ..human() };
+    let first = issue_as(&hub, &human_op, "builder-1", VALUE_A).await;
+    let second = issue_as(&hub, &human_op, "builder-1", VALUE_B).await;
+
+    // An agent is refused before anything is parked, whatever its profile,
+    // including one using a person's label.
+    for who in ["builder-1", "bot-op", "operator"] {
+        let who = Caller { profile: Profile::Operator, ..agent(who) };
+        for id in [first, 9_999] {
+            let args = json!({ "token_id": id });
+            let err = reg.call(&hub, &who, "agent_token_revoke", args.clone()).await.unwrap_err();
+            assert_eq!(err.reason_code(), Some("human_only"), "{err:?}");
+            let err = reg.approval_request(&hub, &who, "agent_token_revoke", args).await.unwrap_err();
+            assert_eq!(err.reason_code(), Some("human_only"), "{err:?}");
+        }
+    }
+    let bad = reg.call(&hub, &human_op, "agent_token_revoke", json!({ "token_id": 0 })).await.unwrap_err();
+    assert_eq!(bad.code(), "invalid_argument");
+    let parked = || -> i64 {
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap()
+    };
+    assert_eq!(parked(), 0);
+
+    let gated = |e: ua_core::UaError| match e {
+        ua_core::UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected approval_required, got {other:?}"),
+    };
+    let args = json!({ "token_id": first });
+    let id = gated(reg.call(&hub, &human_op, "agent_token_revoke", args.clone()).await.unwrap_err());
+    let resolver = Caller { label: "second-operator".into(), ..human_op.clone() };
+    reg.call(&hub, &resolver, "approval_resolve", json!({ "id": id, "decision": "approve" })).await.unwrap();
+    // The approval of the first id does not carry over to the second.
+    gated(reg.call(&hub, &human_op, "agent_token_revoke", json!({ "token_id": second })).await.unwrap_err());
+    assert!(authenticates(&hub, VALUE_A) && authenticates(&hub, VALUE_B));
+    let out = reg.call(&hub, &human_op, "agent_token_revoke", args).await.unwrap();
+    assert_eq!(out["revoked"], true, "{out}");
+    assert!(!authenticates(&hub, VALUE_A) && authenticates(&hub, VALUE_B));
+}
+
+#[tokio::test]
+async fn a_policy_that_denies_revoke_by_id_leaves_the_token_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "version: 1\nrules:\n  - {name: no_revoke, type: tool, tool: agent_token_revoke, action: deny}\n  \
+         - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.policy_file = Some(policy);
+    let hub = Hub::in_memory(cfg).unwrap();
+    let id = issue_as(&hub, &human(), "builder-1", VALUE_A).await;
+    let err = builtin_registry()
+        .call(&hub, &human(), "agent_token_revoke", json!({ "token_id": id }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "denied", "{err:?}");
+    assert!(authenticates(&hub, VALUE_A));
+    assert!(revocations(&hub).is_empty());
+}
+
+#[tokio::test]
+async fn revoke_by_id_rolls_back_without_its_event_and_a_race_records_one() {
+    let (hub, reg) = (hub(), builtin_registry());
+    let id = issue_as(&hub, &human(), "builder-1", VALUE_A).await;
+    exec(
+        &hub,
+        "CREATE TRIGGER refuse_revocation BEFORE INSERT ON event_log \
+         WHEN NEW.channel = 'agent.token.revoked' BEGIN SELECT RAISE(ABORT, 'ledger refused'); END",
+    );
+    reg.call(&hub, &human(), "agent_token_revoke", json!({ "token_id": id })).await.unwrap_err();
+    assert!(authenticates(&hub, VALUE_A), "a revocation the ledger refused must not commit");
+    exec(&hub, "DROP TRIGGER refuse_revocation");
+
+    let who = human();
+    let call = || reg.call(&hub, &who, "agent_token_revoke", json!({ "token_id": id }));
+    let (a, b, c) = tokio::join!(call(), call(), call());
+    let won = [a, b, c].into_iter().filter(|r| r.as_ref().unwrap()["revoked"] == true).count();
+    assert_eq!(won, 1);
+    assert_eq!(revocations(&hub).len(), 1);
+}
+
 fn seed_grant(hub: &Hub, family: &str, subject: &str) {
     hub.db()
         .write(|tx| {

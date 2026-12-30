@@ -176,6 +176,12 @@ enum TokenCmd {
     },
     /// Revoke every active token of an identity.
     Revoke { label: String },
+    /// Revoke one token by its id, leaving the identity's other tokens active.
+    RevokeId {
+        /// The token id, as `agent_token_list` shows it.
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        token_id: i64,
+    },
 }
 
 pub(crate) fn load_config(explicit: Option<&std::path::Path>) -> anyhow::Result<Config> {
@@ -1090,6 +1096,21 @@ async fn run_cmd(
                                     "Token for {label} (shown once; store it in the agent's secret store):"
                                 );
                                 println!("{token}");
+                            }
+                            TokenCmd::RevokeId { token_id } => {
+                                let revoked = hub.db().write(|tx| {
+                                    ua_tools::families::tokens::revoke_token_by_id(
+                                        tx,
+                                        ua_core::DEFAULT_ORG,
+                                        token_id,
+                                        "cli",
+                                    )
+                                })?;
+                                if revoked {
+                                    println!("revoked token {token_id}");
+                                } else {
+                                    println!("no active token {token_id}; nothing changed");
+                                }
                             }
                             TokenCmd::Revoke { label } => {
                                 let label = label.trim();

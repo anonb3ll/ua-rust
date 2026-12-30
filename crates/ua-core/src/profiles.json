@@ -238,6 +238,7 @@
  "OPERATOR_ALLOWED_TOOLS": [
   "agent_token_issue",
   "agent_token_list",
+  "agent_token_revoke",
   "agent_token_rotate",
   "approval_pass_revoke",
   "approval_pending",
