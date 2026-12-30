@@ -1022,6 +1022,62 @@ async fn routed(h: &H) -> (String, String) {
     (out["run_id"].as_str().unwrap().to_string(), out["item_id"].as_str().unwrap().to_string())
 }
 
+/// The Runs list and detail must agree on whether work can still be running.
+/// A dispatch and its node item have separate rows, even for the same task.
+async fn dispatch_view(h: &H, run: &str) -> Value {
+    let detail = h.ok(&human(), "run_get", json!({ "run_id": run })).await;
+    let row = &detail["run"];
+    assert_eq!(row["kind"], "dispatch");
+    assert_eq!(row["run_id"], run);
+    let list = h.ok(&human(), "run_list", json!({})).await;
+    let listed = list["runs"].as_array().unwrap().iter().find(|r| r["run_id"] == run).unwrap();
+    for key in ["kind", "task_id", "status", "outcome", "termination_outcome", "ended_at", "failure_reason"] {
+        assert!(row.get(key).is_some(), "missing {key} for {run}");
+        assert_eq!(listed.get(key), row.get(key), "{key} for {run}");
+    }
+    row.clone()
+}
+
+#[tokio::test]
+async fn operator_stop_waits_for_the_node_and_a_stale_stop_spares_the_replacement() {
+    let h = H::new();
+    h.register_default().await;
+    let (run, item) = routed(&h).await;
+    assert_eq!(h.claim().await["item"]["item_id"], item);
+    let stop = json!({ "run_id": run });
+    let cancelled = h.ok(&human(), "dispatch_cancel", stop.clone()).await;
+    assert_eq!(cancelled["termination"], "node_cancel_requested");
+    let pending = dispatch_view(&h, &run).await;
+    assert_eq!(pending["status"], "cancelled");
+    assert_eq!(pending["termination_outcome"], "unknown");
+    assert!(pending["ended_at"].is_string(), "the hub has recorded cancellation");
+    let again = json!({ "task_id": pending["task_id"], "agent": "builder-1", "node": NODE });
+    let err = h.err(&device(), "dispatch_task", again.clone()).await;
+    assert!(err.to_string().contains("already_claimed"), "{err}");
+
+    h.ok(
+        &device(),
+        "node_receipt",
+        json!({ "node": NODE, "item_id": item, "receipt": { "status": "killed", "attempt": 1 } }),
+    )
+    .await;
+    let confirmed = dispatch_view(&h, &run).await;
+    assert_eq!(confirmed["status"], "cancelled");
+    assert_eq!(confirmed["termination_outcome"], "confirmed");
+
+    let next = h.gated(&device(), "dispatch_task", again).await;
+    assert_ne!(next["run_id"], run);
+    assert_eq!(h.claim().await["item"]["item_id"], next["item_id"]);
+    let stale = h.ok(&human(), "dispatch_cancel", stop).await;
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["reason"], "already_terminal");
+    let beat = h.ok(&device(), "node_heartbeat", json!({ "node": NODE, "running": next["item_id"] })).await;
+    assert_eq!(beat["cancel"], json!([]));
+    let active = dispatch_view(&h, next["run_id"].as_str().unwrap()).await;
+    assert_eq!(active["status"], "running");
+    assert!(active["termination_outcome"].is_null());
+}
+
 /// A routed run whose node went silent blocks a new dispatch of its task
 /// until the item is reconciled, or an operator confirms the run itself
 /// (the way out for an item reconciled before the run followed it).
@@ -1036,10 +1092,11 @@ async fn a_lapsed_routed_run_blocks_its_task_until_it_is_resolved() {
             "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{item}'"
         ));
         ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
-        let state = format!("SELECT state FROM dispatch_runs WHERE run_id = '{run}'");
-        assert_eq!(h.scalar(&state), "failed");
-        let tid = h.scalar(&format!("SELECT task_id FROM dispatch_runs WHERE run_id = '{run}'"));
-        let again = json!({ "task_id": tid, "agent": "builder-1", "node": NODE });
+        let lost = dispatch_view(&h, &run).await;
+        assert_eq!(lost["status"], "failed");
+        assert_eq!(lost["failure_reason"], "lease_expired_outcome_unknown");
+        assert_ne!(lost["termination_outcome"], "confirmed");
+        let again = json!({ "task_id": lost["task_id"], "agent": "builder-1", "node": NODE });
         let e = h.err(&device(), "dispatch_task", again.clone()).await;
         for part in ["outcome_unknown", "node_item_reconcile", item.as_str()] {
             assert!(e.to_string().contains(part), "the refusal names {part}: {e}");
@@ -1056,7 +1113,10 @@ async fn a_lapsed_routed_run_blocks_its_task_until_it_is_resolved() {
             let args = json!({ "run_id": run, "note": "the node was rebuilt" });
             h.ok(&human(), "dispatch_confirm_cancellation", args).await;
         }
-        assert_eq!(h.scalar(&state), "failed", "the run keeps its outcome");
+        let settled = dispatch_view(&h, &run).await;
+        assert_eq!(settled["status"], "failed", "the run keeps its outcome");
+        assert_eq!(settled["failure_reason"], lost["failure_reason"]);
+        assert_eq!(settled["termination_outcome"], "confirmed");
         let next = h.gated(&device(), "dispatch_task", again).await;
         assert_ne!(next["run_id"], json!(run), "{next}");
     }
@@ -1355,15 +1415,17 @@ async fn an_interrupted_cancel_of_a_routed_run_is_finished_by_the_queue() {
     let (run, item) = routed(&h).await;
     h.claim().await;
     h.sql(&format!("UPDATE dispatch_runs SET termination_outcome = 'requested' WHERE run_id = '{run}'"));
+    let requested = dispatch_view(&h, &run).await;
+    assert_eq!(requested["status"], "running");
+    assert_eq!(requested["termination_outcome"], "requested");
+    assert!(requested["ended_at"].is_null());
     h.sql(&format!(
         "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{item}'"
     ));
     ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
-    assert_eq!(h.scalar(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{run}'")), "cancelled");
-    assert_eq!(
-        h.scalar(&format!("SELECT termination_outcome FROM dispatch_runs WHERE run_id = '{run}'")),
-        "unknown"
-    );
+    let expired = dispatch_view(&h, &run).await;
+    assert_eq!(expired["status"], "cancelled");
+    assert_eq!(expired["termination_outcome"], "unknown");
 
     // The reaper finishes an interrupted cancel of a queued item.
     let h = H::new();
