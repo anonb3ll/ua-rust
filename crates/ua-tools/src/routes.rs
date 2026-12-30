@@ -284,6 +284,8 @@ pub const MANAGERS: &[Manager] = &[
             ("work_proposal_get", Own),
             ("work_proposal_list", Own),
             ("work_proposal_recover", Own),
+            ("work_proposal_start_preview", Own),
+            ("work_proposal_starts_stop", Own),
             ("work_proposal_withdraw", Own),
         ],
     },

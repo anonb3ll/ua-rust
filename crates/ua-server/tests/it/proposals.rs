@@ -270,3 +270,79 @@ async fn work_proposal_cookie_session_with_enforce_profile_and_policy_file() {
     assert_eq!(next_owner.as_deref(), Some("builder-1"));
     assert_eq!(worktree_path.as_deref(), Some("/srv/work/repo"));
 }
+
+/// The whole path as the hub owner and two agents use it (#3491): a cookie
+/// session with an enforced profile, a policy file, and each agent's own
+/// bearer token.
+#[tokio::test]
+async fn an_owner_approves_a_plan_with_its_start_in_the_browser_and_the_lead_starts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "version: 2\nrules:\n  - name: dispatch_rate\n    type: rate_limit\n    tool: dispatch_task\n    \
+         max_calls: 20\n    window_seconds: 600\n",
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.home = dir.path().join("home");
+    cfg.policy_file = Some(policy);
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.plan_start_approval_enabled = true;
+    let hub = TestHub::new(cfg);
+    let tool = async |token: &str, name: &str, args: Value| {
+        post(&hub, &format!("/api/tools/{name}"), token, args).await
+    };
+
+    // builder-1 owns the node and does the work; builder-2 leads.
+    let facts = json!({ "backends": ["agy"], "worktree_roots": [
+        { "path": "/srv/work", "realpath": "/srv/work", "exists": true }] });
+    let (status, v) = tool(BUILDER, "node_register", json!({ "node": "node-a", "facts": facts })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    for token in [BUILDER, OTHER] {
+        let (status, v) = tool(token, "session_start", json!({ "kind": "interactive" })).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    let plan = json!({ "action": "work_proposal_file", "params": { "title": "Plan", "items": [
+        { "title": "One", "notes": "Do it.", "planned_run": {
+            "agent": "builder-1", "node": "node-a", "backend": "agy", "cwd": "/srv/work/a" } }] } });
+    let (status, v) = tool(OTHER, "coordination_manage", plan).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let pid = v["proposal"]["id"].clone();
+
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+    let click = async |action: &str, params: Value| {
+        let body = json!({ "action": action, "params": params });
+        let resp = hub.send(post_json("/api/tools/coordination_manage", &body, &headers)).await;
+        let status = resp.status();
+        (status, json_body(resp).await)
+    };
+    let decisions = json!([{ "index": 0, "approve": true }]);
+    let ask = json!({ "proposal_id": pid, "decisions": decisions });
+    let (status, v) = click("work_proposal_start_preview", ask).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let sha = v["preview"]["preview_sha256"].clone();
+    let decide = json!({ "proposal_id": pid, "decisions": decisions,
+                         "starts": { "expected_preview_sha256": sha } });
+    // The lead's own token cannot do what the click does.
+    let (status, v) =
+        tool(OTHER, "coordination_manage", json!({ "action": "work_proposal_decide", "params": decide }))
+            .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    let (status, v) = click("work_proposal_decide", decide).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    let get = json!({ "action": "work_proposal_get", "params": { "proposal_id": pid } });
+    let (_, v) = tool(OTHER, "coordination_manage", get.clone()).await;
+    let args = v["proposal"]["starts"][0]["start_args"].clone();
+    let (status, out) = tool(OTHER, "dispatch_task", args.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let (status, v) = tool(BUILDER, "node_claim", json!({ "node": "node-a" })).await;
+    assert_eq!((status, &v["item"]["run_id"]), (StatusCode::OK, &out["run_id"]), "{v}");
+    let (status, v) = tool(OTHER, "dispatch_task", args).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    let (_, v) = tool(OTHER, "coordination_manage", get).await;
+    assert_eq!(v["proposal"]["starts"][0]["state"], "spent", "{v}");
+}

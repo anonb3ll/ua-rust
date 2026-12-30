@@ -2341,6 +2341,9 @@ fn resolve(
                 )?;
             }
         }
+        if new_status == "revoked" {
+            crate::families::governance::plan_starts::approval_revoked(tx, &row.org_id, row.id, &caller.label)?;
+        }
         if row.tool == crate::families::relay::TOOL {
             // The relay keeps a message's text in its approval only while
             // the approval is pending, and drops a withdrawn draft's text.
@@ -2419,6 +2422,95 @@ fn resolve(
         }
         Ok(out)
     })
+}
+
+/// Write the one-shot `dispatch_task` approval behind a plan start
+/// (`docs/plan-starts.md`): requested by the plan's lead, resolved by the hub
+/// owner `caller`, both in this transaction. The rules of [`resolve`] hold:
+/// the resolver must be able to approve in the organization and must not be
+/// the requester. The requested event says `via: plan_start`: the lead filed
+/// the plan, not this call.
+pub(crate) fn insert_plan_start(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    n: &ua_store::plan_starts::NewPlanStart<'_>,
+) -> UaResult<i64> {
+    let org = n.org_id;
+    require_org(tx, org)?;
+    if let Some(e) = approver_refusal_for_org(tx, n.org_id, caller)? {
+        return Err(e);
+    }
+    if n.lead.0.eq_ignore_ascii_case(n.owner.0) {
+        return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
+    }
+    let policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
+    if !policy.digest.eq_ignore_ascii_case(n.policy_digest) {
+        return Err(UaError::denied("binding_changed", "the policy changed during this approval; try again"));
+    }
+    crate::policy_binding::observe_in_tx(tx, &policy)?;
+    let id = ua_store::plan_starts::insert_approval(tx, n)?;
+    crate::policy_binding::stamp_approval_request(tx, n.org_id, id, &policy, None)?;
+    let mut requested = json!({
+        "approval_id": id,
+        "tool": OWNER_DISPATCH_SELF_APPROVE_TOOL,
+        "requested_by": n.lead.0,
+        "payload_sha256": n.payload_sha256,
+        "via": "plan_start",
+    });
+    crate::policy_binding::put_event_fields(&mut requested, &policy);
+    put_pair(&mut requested, "requested_by", (Some("agent"), Some(n.lead.1)));
+    ledger::append(tx, EventInput::new(org, "agent.approval.requested", requested).by(&caller.label))?;
+    let mut resolved = json!({
+        "approval_id": id,
+        "tool": OWNER_DISPATCH_SELF_APPROVE_TOOL,
+        "decision": "approve",
+        "resolved_by": n.owner.0,
+        "resolver_is_requester": false,
+        "transport": n.transport,
+        "payload_sha256": n.payload_sha256,
+        "expires_at": n.expires_at,
+    });
+    put_pair(&mut resolved, "resolved_by", (Some("user"), Some(n.owner.1)));
+    crate::policy_binding::put_event_fields(&mut resolved, &policy);
+    ledger::append(tx, EventInput::new(org, "agent.approval.resolved", resolved).by(&caller.label))?;
+    Ok(id)
+}
+
+/// Revoke the unspent approval of plan start `s`, recorded as
+/// `approval_resolve` records a revoke.
+pub(crate) fn revoke_plan_start(
+    tx: &mut WriteTx<'_>,
+    caller: &Caller,
+    s: &ua_store::plan_starts::PlanStart,
+    reason: &str,
+) -> UaResult<()> {
+    if let Some(e) = approver_refusal_for_org(tx, &s.org_id, caller)? {
+        return Err(e);
+    }
+    let org = s.org_id.as_str();
+    let transport = transport_name(caller);
+    let (kind, id) = requester_pair(tx, caller)?;
+    let pair = if id.is_some() { (kind, id.as_deref()) } else { (None, None) };
+    let by = ua_store::plan_starts::Revoker { label: &caller.label, pair, transport: &transport };
+    if !ua_store::plan_starts::revoke_approval(tx, s, &by, reason, &ua_core::time::now())? {
+        return Ok(());
+    }
+    let (digest, revision, mode) =
+        crate::policy_binding::approval_policy_fields(tx, &s.org_id, s.approval_id)?;
+    let mut event = json!({
+        "approval_id": s.approval_id,
+        "tool": OWNER_DISPATCH_SELF_APPROVE_TOOL,
+        "decision": "revoke",
+        "resolved_by": caller.label,
+        "resolver_is_requester": false,
+        "transport": transport,
+        "payload_sha256": s.payload_sha256,
+    });
+    put_pair(&mut event, "resolved_by", pair);
+    crate::policy_binding::put_stored_event_fields(&mut event, digest.as_deref(), revision, mode.as_deref());
+    ledger::append(tx, EventInput::new(org, "agent.approval.resolved", event).by(&caller.label))?;
+    Ok(())
 }
 
 fn revoke_pass_tool(ctx: &ToolCtx, args: RevokePassArgs) -> UaResult<Value> {

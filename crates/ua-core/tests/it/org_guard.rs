@@ -190,6 +190,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::questions::record` (task #3406): `agent.question.*` events
     // carry the organization of the question.
     ("ua-store/src/questions.rs", "org", 1),
+    // `ua_store::plan_starts::append_event` (task #3491): plan start events
+    // carry the organization of the start.
+    ("ua-store/src/plan_starts.rs", "org", 1),
     // `ua_store::handoff_bindings` (tasks #3103, #3221): binding, receipt
     // grant, and forge-merge events carry the organization of the row they
     // describe.
@@ -217,8 +220,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // events land on the affected organization's ledger partition.
     ("ua-store/src/kg.rs", "org_id", 1),
     // `approvals.rs` (task #3106): approval events (`requested`, `consumed`,
-    // `resolved`, `refused`) are written to the approval row's organization.
-    ("ua-tools/src/approvals.rs", "org", 3),
+    // `resolved`, `refused`) are written to the approval row's organization,
+    // and so are those of a plan start's approval (task #3491).
+    ("ua-tools/src/approvals.rs", "org", 6),
     ("ua-tools/src/approvals.rs", "&row.org_id", 1),
     // `ua-deliverables` (task #3107): deliverable lifecycle events (`created`,
     // `revised`, `release_*`, `tampered`) are written to the deliverable's

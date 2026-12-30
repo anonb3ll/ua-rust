@@ -299,6 +299,7 @@ fn claim_once(
     let row = owned_node(tx, org, node, agent)?;
     let node = row.node.clone();
     sweep_tx(tx, Some((org, &node)), "node-queue-claim")?;
+    let mut unchecked = std::collections::HashSet::new();
     // Queued work whose run went away is cancelled before it can be chosen.
     for item in items_where(
         tx,
@@ -307,6 +308,22 @@ fn claim_once(
     )? {
         if run_gate(tx, &item)?.is_some() {
             cancel_item(tx, org, &item.id, "node-queue-claim", "dispatch run is no longer live")?;
+            continue;
+        }
+        // A run an approved plan started is checked again before it begins.
+        // One that cannot be checked now stays queued; other work goes on.
+        let Some(run_id) = item.run_id.as_deref() else { continue };
+        match governance::plan_starts::claim_drift(tx, hub.cfg(), org, run_id) {
+            Ok(None) => {}
+            Ok(Some((start, why))) => {
+                ua_store::plan_starts::stop_spent(tx, &start, &why, &now())?;
+                let reason = format!("the plan's approved start no longer holds: {why}");
+                cancel_item(tx, org, &item.id, "node-queue-claim", &reason)?;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, item = item.id, "plan start could not be checked; not claimed");
+                unchecked.insert(item.id.clone());
+            }
         }
     }
     // A paused, terminated or retired owner claims nothing, whatever is
@@ -436,6 +453,7 @@ fn claim_once(
                 };
             if (halted && item.backend != "acceptance")
                 || run_halted
+                || unchecked.contains(&item.id)
                 || !gate.admits(&item)
                 || run_gate(tx, &item)?.is_some()
             {

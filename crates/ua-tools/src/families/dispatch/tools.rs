@@ -552,11 +552,16 @@ pub(crate) const NODE_PROMPT_MAX_NOTES_CHARS: usize = 8000;
 /// The default prompt for a run routed to a node: the node's receipt
 /// reports the outcome, so the session is not asked to report it.
 fn node_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &str, node: &str) -> String {
+    node_prompt_text(&task_id.to_string(), str_field(task, "title").unwrap_or_default(), notes, run_id, node)
+}
+
+/// [`node_prompt`]'s text for a task and run named by `task_id` and `run_id`,
+/// which a plan's start preview fills with placeholders: neither exists yet.
+pub(crate) fn node_prompt_text(task_id: &str, title: &str, notes: &str, run_id: &str, node: &str) -> String {
     let notes: String = notes.chars().take(NODE_PROMPT_MAX_NOTES_CHARS).collect();
     format!(
-        "Task #{task_id}: {}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
-         outcome from this session's end; do the work and leave a clear final summary.",
-        str_field(task, "title").unwrap_or_default()
+        "Task #{task_id}: {title}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
+         outcome from this session's end; do the work and leave a clear final summary."
     )
 }
 
@@ -642,6 +647,11 @@ enum Gated {
         reason: Option<String>,
     },
     Blocked(UaError),
+    /// The plan start was unusable; ending it is committed with this answer.
+    PlanEnded {
+        state: &'static str,
+        reason: String,
+    },
 }
 
 /// Normalize an already-validated absolute POSIX path by collapsing duplicate
@@ -720,7 +730,7 @@ fn posix_path_inside(candidate: &str, root: &str) -> bool {
 /// existing resolution (`task.worktree_path` if inside roots, else first
 /// existing root, `cwd_realpath = None`) is preserved unchanged.
 #[allow(clippy::too_many_arguments)]
-fn node_route(
+pub(crate) fn node_route(
     tx: &rusqlite::Connection,
     cfg: &ua_core::Config,
     org: &str,
@@ -913,14 +923,241 @@ fn route_to_node(
     }))
 }
 
+/// The validated inputs [`resolve_start`] turns into what will run.
+pub(crate) struct StartInput<'a> {
+    pub args: &'a TaskArgs,
+    pub agent: &'a str,
+    pub lease: u64,
+    pub node: Option<&'a str>,
+    pub node_timeout: i64,
+    pub harness: Option<(String, ua_core::config::HarnessConfig)>,
+    pub task: &'a Map<String, Value>,
+    /// The task's work order: its notes, or its contract block.
+    pub notes: &'a str,
+}
+
+/// Exactly what one start will run, and the approval payload that binds it.
+pub(crate) struct ResolvedStart {
+    pub run_id: String,
+    pub prompt: String,
+    pub prompt_sha: String,
+    pub workdir: Option<PathBuf>,
+    pub harness: Option<(String, ua_core::config::HarnessConfig)>,
+    pub rerouted_from: Option<Value>,
+    pub route: Option<(node_queue::NodeRow, String, String, Option<String>)>,
+    pub review_cfg: ua_store::task_review::RunReviewConfig,
+    pub payload: Value,
+}
+
+/// Resolve what a start of the task would run and build its approval payload.
+/// `dispatch_task` and a plan's start approval both use this, so an approved
+/// plan start binds the same bytes the later dispatch presents.
+pub(crate) fn resolve_start(
+    tx: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    caller: &Caller,
+    input: StartInput<'_>,
+) -> UaResult<ResolvedStart> {
+    let StartInput { args: a, agent: ag, lease, node, node_timeout, harness: h2, task, notes } = input;
+    let tid = a.task_id;
+    // The harness's provider account must be able to take the run;
+    // with provider_fallback another harness of the provider may.
+    let (h2, rerouted_from) = match h2 {
+        None => (None, None),
+        Some((name, h)) => {
+            let (name, h, from) = provider_accounts::select_harness(tx, cfg, name, h)?;
+            provider_accounts::check_billing_env(tx, &name, &h)?;
+            (Some((name, h)), from)
+        }
+    };
+    let workdir = match &h2 {
+        None => None,
+        Some((name, h)) => {
+            let raw = str_field(task, "worktree_path")
+                .map(str::to_string)
+                .or_else(|| h.workdir.as_ref().map(|p| p.display().to_string()))
+                .ok_or_else(|| {
+                    UaError::invalid(format!(
+                        "task {tid} records no worktree and harness {name:?} sets no workdir"
+                    ))
+                })?;
+            Some(resolve_workdir(&raw, &cfg.home)?)
+        }
+    };
+    let route = match &node {
+        None => None,
+        Some(n) => Some(node_route(
+            tx,
+            cfg,
+            &caller.org_id,
+            n,
+            ag,
+            a.backend.as_deref(),
+            a.node_cwd.as_deref(),
+            task,
+        )?),
+    };
+    let run_id = derive_run_id(tx, &caller.org_id, tid, ag)?;
+    let (prompt, source) = match &a.prompt {
+        Some(p) => (p.clone(), "args"),
+        None => match &route {
+            Some((row, _, _, _)) => (node_prompt(tid, task, notes, &run_id, &row.node), "task"),
+            None => (default_prompt(tid, task, notes, &run_id), "task"),
+        },
+    };
+    if prompt.len() > PROMPT_CAP {
+        return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
+    }
+    let review_on_finish = a.review_on_finish.unwrap_or(false);
+    if !review_on_finish && a.reviewer_user_id.is_some() {
+        return Err(UaError::invalid("reviewer_user_id is valid only when review_on_finish is true"));
+    }
+    let explicit_reviewer = match a.reviewer_user_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("reviewer_user_id must not be blank"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let review_cfg = if review_on_finish {
+        let (uid, label) = if let Some(uid) = explicit_reviewer {
+            let m = ua_store::people::membership_of(tx, &caller.org_id, uid)?.ok_or_else(|| {
+                UaError::denied(
+                    "invalid_reviewer",
+                    format!("reviewer_user_id {uid:?} is not an active member of this organization"),
+                )
+            })?;
+            if !m.user_active || !m.org_active {
+                return Err(UaError::denied(
+                    "invalid_reviewer",
+                    format!("reviewer_user_id {uid:?} is inactive"),
+                ));
+            }
+            let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
+                UaError::denied("invalid_reviewer", format!("reviewer_user_id {uid:?} has unknown role"))
+            })?;
+            ua_org::authz::role_permits_call(
+                ua_org::authz::CallerMembership { role, org_active: m.org_active },
+                false,
+            )?;
+            (m.user_id, m.name)
+        } else if ua_org::authz::person(caller) {
+            if let Some(uid) = ua_org::authz::person_user_id(caller) {
+                let m = ua_org::authz::caller_membership(tx, caller)?.ok_or_else(|| {
+                    UaError::denied(
+                        "reviewer_required",
+                        "caller holds no active human membership in this organization",
+                    )
+                })?;
+                ua_org::authz::role_permits_call(m, false)?;
+                (uid.to_string(), caller.label.clone())
+            } else {
+                let m = ua_store::people::membership_by_name(tx, &caller.org_id, &caller.label)?
+                    .ok_or_else(|| {
+                        UaError::denied(
+                            "reviewer_required",
+                            "review_on_finish requires an active human membership or explicit reviewer_user_id",
+                        )
+                    })?;
+                if !m.user_active || !m.org_active {
+                    return Err(UaError::denied("reviewer_required", "caller human membership is inactive"));
+                }
+                let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
+                    UaError::denied("reviewer_required", "caller human membership has unknown role")
+                })?;
+                ua_org::authz::role_permits_call(
+                    ua_org::authz::CallerMembership { role, org_active: m.org_active },
+                    false,
+                )?;
+                (m.user_id, m.name)
+            }
+        } else {
+            return Err(UaError::denied(
+                "reviewer_required",
+                "review_on_finish requires a verified human caller or an explicit active reviewer_user_id in the organization",
+            ));
+        };
+        ua_store::task_review::RunReviewConfig {
+            review_on_finish: true,
+            reviewer_user_id: Some(uid),
+            reviewer_label: Some(label),
+        }
+    } else {
+        ua_store::task_review::RunReviewConfig::default()
+    };
+
+    let prompt_sha = sha256_hex(&prompt);
+    let mut payload = json!({
+        "task_id": tid,
+        "agent": ag,
+        "lease_seconds": lease,
+        "run_id": run_id,
+        "prompt_source": source,
+        "prompt_sha256": prompt_sha,
+    });
+    if review_cfg.review_on_finish {
+        payload["review_on_finish"] = json!(true);
+        payload["reviewer_user_id"] = json!(review_cfg.reviewer_user_id);
+        payload["reviewer_label"] = json!(review_cfg.reviewer_label);
+    }
+    if let Some(o) = payload.as_object_mut() {
+        o.extend(harness_binding(h2.as_ref(), workdir.as_deref(), ag));
+    }
+    if let Some(from) = &rerouted_from {
+        payload["rerouted_from"] = from.clone();
+    }
+    if let Some((row, backend, cwd, cwd_realpath)) = &route {
+        payload["node"] = json!(row.node);
+        payload["backend"] = json!(backend);
+        payload["node_cwd"] = json!(cwd);
+        if let Some(rp) = cwd_realpath {
+            payload["cwd_realpath"] = json!(rp);
+        }
+        payload["node_timeout_s"] = json!(node_timeout);
+    }
+    match &a.prompt {
+        Some(p) => payload["prompt"] = json!(p),
+        // The approver sees the whole prompt the hub built from the
+        // task, as they see a prompt passed in the arguments.
+        None => {
+            if prompt.chars().count() > PROMPT_SHOW_MAX_CHARS {
+                return Err(UaError::invalid(format!(
+                    "the prompt built from task {} is longer than {PROMPT_SHOW_MAX_CHARS} characters, \
+                     too long to show the approver in full; pass `prompt` explicitly",
+                    a.task_id
+                )));
+            }
+            payload["prompt_bytes"] = json!(prompt.len());
+            payload["prompt_text"] = json!(prompt);
+        }
+    }
+    Ok(ResolvedStart {
+        run_id,
+        prompt,
+        prompt_sha,
+        workdir,
+        harness: h2,
+        rerouted_from,
+        route,
+        review_cfg,
+        payload,
+    })
+}
+
 async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let agent = check_slug("agent", &a.agent)?;
+    // Read here: a task-local does not reach the write transaction's thread.
+    let run_credential = crate::grant::current().is_some();
     {
         let (cfg, caller, agent_check) = (ctx.hub.cfg().clone(), ctx.caller.clone(), agent.clone());
+        let task_id = a.task_id;
         ctx.hub
             .db()
             .read_async(move |c| {
-                check_agent_or_operator(c, &cfg, &caller, "dispatch_task", &agent_check, None)
+                governance::plan_starts::authority(c, &cfg, &caller, &agent_check, task_id, run_credential)
             })
             .await?;
     }
@@ -986,7 +1223,19 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
-            check_agent_or_operator(tx, hub.cfg(), &caller, "dispatch_task", &ag, None)?;
+            // The agent itself or an operator, or the lead of an approved plan
+            // spending that plan's one start of this task.
+            let plan =
+                governance::plan_starts::authority(tx, hub.cfg(), &caller, &ag, tid, run_credential)?;
+            if let Some(p) = &plan {
+                governance::plan_starts::check_args(tx, p, &a)?;
+                if let Some((state, reason)) =
+                    governance::plan_starts::end_if_drifted(tx, hub.cfg(), p, &caller.label)?
+                {
+                    return Ok(Gated::PlanEnded { state, reason });
+                }
+                governance::plan_starts::check_busy(tx, p)?;
+            }
             halt::require_not_halted(tx, &caller.org_id)?;
             let task = require_task(tx, &caller.org_id, tid)?;
             let ag_id = agents::holder_id(tx, &caller.org_id, &ag)?;
@@ -1032,185 +1281,42 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             } else {
                 Vec::new()
             };
-            // The harness's provider account must be able to take the run;
-            // with provider_fallback another harness of the provider may.
-            let (h2, rerouted_from) = match h2 {
-                None => (None, None),
-                Some((name, h)) => {
-                    let (name, h, from) = provider_accounts::select_harness(tx, hub.cfg(), name, h)?;
-                    provider_accounts::check_billing_env(tx, &name, &h)?;
-                    (Some((name, h)), from)
-                }
-            };
-            let workdir = match &h2 {
-                None => None,
-                Some((name, h)) => {
-                    let raw = str_field(&task, "worktree_path")
-                        .map(str::to_string)
-                        .or_else(|| h.workdir.as_ref().map(|p| p.display().to_string()))
-                        .ok_or_else(|| {
-                            UaError::invalid(format!(
-                                "task {tid} records no worktree and harness {name:?} sets no workdir"
-                            ))
-                        })?;
-                    Some(resolve_workdir(&raw, &hub.cfg().home)?)
-                }
-            };
-            let route = match &node {
-                None => None,
-                Some(n) => Some(node_route(
-                    tx,
-                    hub.cfg(),
-                    &caller.org_id,
-                    n,
-                    &ag,
-                    a.backend.as_deref(),
-                    a.node_cwd.as_deref(),
-                    &task,
-                )?),
-            };
-            let run_id = derive_run_id(tx, &caller.org_id, tid, &ag)?;
-            let (prompt, source) = match &a.prompt {
-                Some(p) => (p.clone(), "args"),
-                None => match &route {
-                    Some((row, _, _, _)) => (node_prompt(tid, &task, &notes, &run_id, &row.node), "task"),
-                    None => (default_prompt(tid, &task, &notes, &run_id), "task"),
+            let start = resolve_start(
+                tx,
+                hub.cfg(),
+                &caller,
+                StartInput {
+                    args: &a,
+                    agent: &ag,
+                    lease,
+                    node: node.as_deref(),
+                    node_timeout,
+                    harness: h2,
+                    task: &task,
+                    notes: &notes,
                 },
-            };
-            if prompt.len() > PROMPT_CAP {
-                return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
+            )?;
+            if let Some(p) = &plan
+                && let Some((state, reason)) = governance::plan_starts::end_if_payload_changed(
+                    tx,
+                    p,
+                    &start.payload,
+                    &caller.label,
+                )?
+            {
+                return Ok(Gated::PlanEnded { state, reason });
             }
-            let review_on_finish = a.review_on_finish.unwrap_or(false);
-            if !review_on_finish && a.reviewer_user_id.is_some() {
-                return Err(UaError::invalid(
-                    "reviewer_user_id is valid only when review_on_finish is true",
-                ));
-            }
-            let explicit_reviewer = match a.reviewer_user_id.as_deref() {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        return Err(UaError::invalid("reviewer_user_id must not be blank"));
-                    }
-                    Some(trimmed)
-                }
-                None => None,
-            };
-            let review_cfg = if review_on_finish {
-                let (uid, label) = if let Some(uid) = explicit_reviewer {
-                    let m = ua_store::people::membership_of(tx, &caller.org_id, uid)?.ok_or_else(|| {
-                        UaError::denied(
-                            "invalid_reviewer",
-                            format!("reviewer_user_id {uid:?} is not an active member of this organization"),
-                        )
-                    })?;
-                    if !m.user_active || !m.org_active {
-                        return Err(UaError::denied(
-                            "invalid_reviewer",
-                            format!("reviewer_user_id {uid:?} is inactive"),
-                        ));
-                    }
-                    let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
-                        UaError::denied("invalid_reviewer", format!("reviewer_user_id {uid:?} has unknown role"))
-                    })?;
-                    ua_org::authz::role_permits_call(
-                        ua_org::authz::CallerMembership { role, org_active: m.org_active },
-                        false,
-                    )?;
-                    (m.user_id, m.name)
-                } else if ua_org::authz::person(&caller) {
-                    if let Some(uid) = ua_org::authz::person_user_id(&caller) {
-                        let m = ua_org::authz::caller_membership(tx, &caller)?.ok_or_else(|| {
-                            UaError::denied(
-                                "reviewer_required",
-                                "caller holds no active human membership in this organization",
-                            )
-                        })?;
-                        ua_org::authz::role_permits_call(m, false)?;
-                        (uid.to_string(), caller.label.clone())
-                    } else {
-                        let m = ua_store::people::membership_by_name(tx, &caller.org_id, &caller.label)?
-                            .ok_or_else(|| {
-                                UaError::denied(
-                                    "reviewer_required",
-                                    "review_on_finish requires an active human membership or explicit reviewer_user_id",
-                                )
-                            })?;
-                        if !m.user_active || !m.org_active {
-                            return Err(UaError::denied(
-                                "reviewer_required",
-                                "caller human membership is inactive",
-                            ));
-                        }
-                        let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
-                            UaError::denied("reviewer_required", "caller human membership has unknown role")
-                        })?;
-                        ua_org::authz::role_permits_call(
-                            ua_org::authz::CallerMembership { role, org_active: m.org_active },
-                            false,
-                        )?;
-                        (m.user_id, m.name)
-                    }
-                } else {
-                    return Err(UaError::denied(
-                        "reviewer_required",
-                        "review_on_finish requires a verified human caller or an explicit active reviewer_user_id in the organization",
-                    ));
-                };
-                ua_store::task_review::RunReviewConfig {
-                    review_on_finish: true,
-                    reviewer_user_id: Some(uid),
-                    reviewer_label: Some(label),
-                }
-            } else {
-                ua_store::task_review::RunReviewConfig::default()
-            };
-
-            let prompt_sha = sha256_hex(&prompt);
-            let mut payload = json!({
-                "task_id": tid,
-                "agent": ag,
-                "lease_seconds": lease,
-                "run_id": run_id,
-                "prompt_source": source,
-                "prompt_sha256": prompt_sha,
-            });
-            if review_cfg.review_on_finish {
-                payload["review_on_finish"] = json!(true);
-                payload["reviewer_user_id"] = json!(review_cfg.reviewer_user_id);
-                payload["reviewer_label"] = json!(review_cfg.reviewer_label);
-            }
-            if let Some(o) = payload.as_object_mut() {
-                o.extend(harness_binding(h2.as_ref(), workdir.as_deref(), &ag));
-            }
-            if let Some(from) = &rerouted_from {
-                payload["rerouted_from"] = from.clone();
-            }
-            if let Some((row, backend, cwd, cwd_realpath)) = &route {
-                payload["node"] = json!(row.node);
-                payload["backend"] = json!(backend);
-                payload["node_cwd"] = json!(cwd);
-                if let Some(rp) = cwd_realpath {
-                    payload["cwd_realpath"] = json!(rp);
-                }
-                payload["node_timeout_s"] = json!(node_timeout);
-            }
-            match &a.prompt {
-                Some(p) => payload["prompt"] = json!(p),
-                // The approver sees the whole prompt the hub built from the
-                // task, as they see a prompt passed in the arguments.
-                None => {
-                    if prompt.chars().count() > PROMPT_SHOW_MAX_CHARS {
-                        return Err(UaError::invalid(format!(
-                            "the prompt built from task {} is longer than {PROMPT_SHOW_MAX_CHARS} characters, \
-                             too long to show the approver in full; pass `prompt` explicitly",
-                            a.task_id
-                        )));
-                    }
-                    payload["prompt_bytes"] = json!(prompt.len());
-                    payload["prompt_text"] = json!(prompt);
-                }
-            }
+            let ResolvedStart {
+                run_id,
+                prompt,
+                prompt_sha,
+                workdir,
+                harness: h2,
+                rerouted_from,
+                route,
+                review_cfg,
+                payload,
+            } = start;
             let (gate_outcome, policy_changed) = approvals::gate_via_with_policy_detail(
                 tx,
                 hub.cfg(),
@@ -1223,6 +1329,10 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 gate_ctx.policy_rule.as_deref(),
                 gate_ctx.admission_policy_digest.as_deref(),
             )?;
+            // A plan start spends its own approval or nothing: any other answer
+            // rolls back, so nothing is parked. And nothing but the plan path
+            // spends a plan start's approval.
+            governance::plan_starts::check_gate(tx, &caller.org_id, plan.as_ref(), &gate_outcome)?;
             if let Some(pc) = policy_changed {
                 return Ok(Gated::PolicyChanged(pc));
             }
@@ -1277,6 +1387,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 ],
             )?;
             ua_store::task_review::set_run_review_config(tx, &caller.org_id, &run_id, &review_cfg)?;
+            governance::plan_starts::run_created(tx, &caller, plan.as_ref(), tid, &run_id)?;
             let approved_node_cwd =
                 if a.node_cwd.is_some() { route.as_ref().map(|(_, _, cwd, _)| cwd.as_str()) } else { None };
             bind_task(tx, &caller.org_id, tid, &run_id, &ag, &lease_at, approved_node_cwd)?;
@@ -1331,6 +1442,9 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             return Ok(out);
         }
         Gated::Blocked(err) => return Err(err),
+        Gated::PlanEnded { state, reason } => {
+            return Err(governance::plan_starts::ended_error(tid, state, Some(&reason)));
+        }
         Gated::Pending { approval_id, stale: None } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_task".into(), approval_id });
         }

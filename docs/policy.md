@@ -584,7 +584,9 @@ notes, the markers carrying its frozen contract digest (and `[planned_run:
 …]` when present), and a closing `[end contract]` line. Approving an item
 with a planned run also sets the spawned task's `next_owner` to
 `planned_run.agent` and `worktree_path` to `planned_run.cwd` in the same
-transaction, without claiming or dispatching it. Editing an item on approval
+transaction, without claiming or dispatching it; a hub owner may also approve
+one start of it for the plan's lead ([plan-starts.md](plan-starts.md), off by
+default). Editing an item on approval
 (including changing or clearing `planned_run`) re-freezes `contract_digest`
 while keeping `filed_digest` unchanged. `task_claim`, `task_update` into
 `doing`, `dispatch_task` (local and node-routed), `dispatch_resume` and every

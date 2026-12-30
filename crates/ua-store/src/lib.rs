@@ -51,6 +51,7 @@ pub mod metrics_store;
 pub mod node_rebuild;
 pub mod org;
 pub mod people;
+pub mod plan_starts;
 pub mod principal_backfill;
 pub mod principal_ids;
 pub mod principal_rebuild;

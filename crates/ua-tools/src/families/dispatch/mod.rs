@@ -37,8 +37,8 @@ use ua_store::{SchemaPart, WriteTx};
 
 pub use reaper::{reap_expired_leases, spawn_reaper, startup_sweep};
 pub(crate) use tools::{
-    NODE_PROMPT_MAX_NOTES_CHARS, cancel_run, request_cancellation_in_tx, stop_runs_of_suspended_org,
-    validate_safe_posix_path,
+    NODE_PROMPT_MAX_NOTES_CHARS, StartInput, TaskArgs, cancel_run, node_prompt_text, node_route,
+    request_cancellation_in_tx, resolve_start, stop_runs_of_suspended_org, validate_safe_posix_path,
 };
 
 use crate::registry::Registry;
