@@ -18,6 +18,7 @@ import {
   LiveBanner,
   SecondApprovalCard,
 } from "./ApprovalsPage";
+import { DispatchPreview } from "./DispatchPreview";
 import { POLL_FALLBACK_MS, useApprovalsLive } from "./live";
 import { timeAgo } from "./time";
 
@@ -199,6 +200,7 @@ function ApprovalDetailBody({ id }: { id: string }) {
             )}
           </dl>
 
+          <DispatchPreview approval={a} />
           <ApprovalContext display={a.display} />
           <DiffBlock display={a.display} />
 
