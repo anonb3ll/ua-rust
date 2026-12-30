@@ -9,7 +9,7 @@
 
 #[path = "../../examples/bench_mixed.rs"]
 #[allow(dead_code)]
-mod bench_mixed;
+pub(crate) mod bench_mixed;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

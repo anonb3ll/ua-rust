@@ -10,6 +10,7 @@ pub mod events;
 pub mod github_api;
 pub mod guard;
 pub mod inbox_api;
+pub(crate) mod limits;
 pub mod listen;
 pub mod login;
 #[cfg(feature = "mcp-server")]

@@ -17,6 +17,7 @@ mod kg;
 mod spa;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use askama::Template;
 use askama_web::WebTemplate;
@@ -24,15 +25,18 @@ use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query};
 use axum::http::header::{HeaderMap, HeaderName};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_tools::Spend;
+use ua_tools::org_limits::{Permit, Work};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, session_key};
+use crate::limits;
 
 /// Every `/ui` route, with the CSRF middleware and the embedded assets.
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -297,6 +301,9 @@ pub struct Ui {
     pub csrf: String,
     pub session_csrf: Option<String>,
     pub flash: Option<String>,
+    /// The organization's budget for this one page or action: every call it
+    /// makes rides on it.
+    permit: Option<Arc<Permit>>,
 }
 
 impl FromRequestParts<AppState> for Ui {
@@ -319,11 +326,55 @@ impl FromRequestParts<AppState> for Ui {
         let approval = q.get("approval").and_then(|a| a.parse::<i64>().ok());
         let flash = q.get("flash").and_then(|f| flash_text(f, approval));
         let session_csrf = crate::login::csrf_token(&parts.extensions).map(str::to_string);
-        Ok(Self { state: state.clone(), caller, verified: id.verified, csrf, session_csrf, flash })
+        let work = page_work(parts);
+        let mut ui = Self {
+            state: state.clone(),
+            caller,
+            verified: id.verified,
+            csrf,
+            session_csrf,
+            flash,
+            permit: None,
+        };
+        let spend = Spend::Work { operation: parts.uri.path(), work };
+        match limits::request(state, &ui.caller, spend).await {
+            Ok(permit) => ui.permit = permit,
+            Err(e) => return Err(ui.refused(&e)),
+        }
+        Ok(ui)
     }
 }
 
+/// What the strongest call of a page needs. Every action (a POST) writes, and
+/// so does the agents page, whose session list first closes the sessions that
+/// went stale. Every other page only reads.
+fn page_work(parts: &Parts) -> Work {
+    let writes = parts.method == Method::POST || parts.uri.path() == "/ui/agents";
+    if writes { Work::Write } else { Work::Read }
+}
+
 impl Ui {
+    /// The answer when the organization's budget refuses the page: a page
+    /// that says so.
+    fn refused(&self, e: &UaError) -> Response {
+        let Some(flat) = limits::refused(e) else { return limits::status(e).into_response() };
+        let page = MissingPage {
+            page: self.page("", "Try again later", Some(e.to_string())),
+            what: "page".into(),
+            back: "/ui",
+        };
+        let mut resp = render(flat.status(), page);
+        if let Some(wait) = flat.headers().get(header::RETRY_AFTER) {
+            resp.headers_mut().insert(header::RETRY_AFTER, wait.clone());
+        }
+        resp
+    }
+
+    /// Run part of this page's work on the page's own budget.
+    fn held<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> {
+        limits::holding(self.permit.clone(), fut)
+    }
+
     /// Call a tool as this request's caller.
     pub async fn call(&self, tool: &str, args: Value) -> UaResult<Value> {
         let provenance = ua_core::CallerProvenance::new(
@@ -334,7 +385,7 @@ impl Ui {
         );
         ua_tools::approvals::with_caller_provenance(
             provenance,
-            self.state.registry.call(&self.state.hub, &self.caller, tool, args),
+            self.held(self.state.registry.call(&self.state.hub, &self.caller, tool, args)),
         )
         .await
     }
@@ -424,7 +475,7 @@ pub fn outcome(tool: &str, r: UaResult<Value>) -> Outcome {
     match r {
         Ok(v) => Outcome::Done(v),
         Err(UaError::ApprovalRequired { approval_id, .. }) => Outcome::Parked(approval_id),
-        Err(e) => Outcome::Failed(crate::api::status_for(&e), describe(tool, &e)),
+        Err(e) => Outcome::Failed(limits::status(&e), describe(tool, &e)),
     }
 }
 

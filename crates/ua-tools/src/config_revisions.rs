@@ -741,7 +741,7 @@ async fn gated_write(
 // ---------------------------------------------------------------------------
 // Actions.
 
-fn kind_of(kind: Option<&str>) -> UaResult<&'static str> {
+pub(crate) fn kind_of(kind: Option<&str>) -> UaResult<&'static str> {
     let k = kind.unwrap_or("policy");
     KINDS
         .into_iter()

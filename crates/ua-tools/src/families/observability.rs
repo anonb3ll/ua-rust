@@ -1093,6 +1093,23 @@ async fn read<T: Send + 'static>(
     ctx.hub.db().read_async(f).await
 }
 
+/// [`metrics_snapshot`], and while organization limits are in force the use
+/// the caller's own organization makes of them: that organization's alone,
+/// whichever organizations the reader's events cover.
+async fn metrics(ctx: &ToolCtx) -> UaResult<Value> {
+    let path = ctx.hub.db().path().map(Path::to_path_buf);
+    let wal_peak = ctx.hub.db().wal_peak_bytes();
+    let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
+    let org = ctx.caller.org_id.clone();
+    let now = ctx.hub.cfg().clock.timestamp();
+    let mut out =
+        read(ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await?;
+    if let Some(usage) = ctx.hub.org_limits_usage(&ctx.caller) {
+        out["organization_limits"] = json!(usage);
+    }
+    Ok(out)
+}
+
 async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
     let act = canonical_action(&a.action)?;
     let p = a.params;
@@ -1104,12 +1121,7 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
         }
         "metrics" => {
             let _: NoArgs = parse_params("observability", act, p)?;
-            let path = ctx.hub.db().path().map(Path::to_path_buf);
-            let wal_peak = ctx.hub.db().wal_peak_bytes();
-            let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-            let org = ctx.caller.org_id.clone();
-            let now = ctx.hub.cfg().clock.timestamp();
-            read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await
+            metrics(&ctx).await
         }
         "anomalies" => {
             let _: NoArgs = parse_params("observability", act, p)?;
@@ -1512,6 +1524,41 @@ fn hub_resource_check(caller: &Caller, capability: &str, gate: &str, check: impl
         return check();
     }
     finding(capability, DORMANT, "not available to this organization", gate)
+}
+
+/// Organization limits (`docs/organization-limits.md`), once a file turns them
+/// on: the caller's own organization's use, and whether the file is sound.
+/// The fault text can name a path or another organization, so it is a hub
+/// resource. Nothing while limits are off, except the fault that keeps a
+/// changed file from turning them on, for the one organization that can fix it.
+fn organization_limits_checks(hub: &crate::Hub, caller: &Caller) -> Vec<Value> {
+    const GATE: &str = "organization_limits_file";
+    // Before the use: reading the fault loads a changed file.
+    let fault = hub.org_limits_fault();
+    let usage = hub.org_limits_usage(caller);
+    let refusing = matches!(hub.org_limits(), crate::admission::Limits::Faulted);
+    let mut checks = Vec::new();
+    if let Some(usage) = &usage {
+        let refused = usage.refused.values().sum::<u64>();
+        let detail = format!(
+            "{} call(s) running, {} of them writes; {refused} refused since the hub started; settings \
+             revision {}",
+            usage.in_flight, usage.writes_in_flight, usage.revision
+        );
+        let mut row = finding("organization_limits", LIVE, detail, GATE);
+        row["usage"] = json!(usage);
+        checks.push(row);
+    } else if refusing {
+        let detail = "limits are enabled and cannot be enforced; only control calls are answered";
+        checks.push(finding("organization_limits", MISCONFIGURED, detail, GATE));
+    }
+    if usage.is_some() || refusing || (fault.is_some() && caller.org_id == ua_core::DEFAULT_ORG) {
+        checks.push(hub_resource_check(caller, GATE, GATE, || match &fault {
+            Some(fault) => finding(GATE, MISCONFIGURED, fault.as_str(), GATE),
+            None => finding(GATE, LIVE, "the file is valid and in force", GATE),
+        }));
+    }
+    checks
 }
 
 /// Whether each coding-agent harness of the hub's OS user has its own sandbox
@@ -2812,6 +2859,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         finding("edition", LIVE, format!("edition {}", cfg.edition), "UA_EDITION"),
     ];
     checks.extend(harness_sandbox_checks(&ctx.caller));
+    checks.extend(organization_limits_checks(&ctx.hub, &ctx.caller));
     let mut summary: BTreeMap<String, i64> = ["live", "dormant", "degraded", "misconfigured", "unknown"]
         .iter()
         .map(|k| (k.to_string(), 0))
@@ -3055,14 +3103,7 @@ pub fn register(r: &mut Registry) {
             "Cluster snapshot: per-agent ledger event counts by kind for the last 7 days, tasks by status, \
              done-task cycle time in days, tool-call totals (own calls only for a restricted reader) \
              and the database size.",
-            |ctx: ToolCtx, _a: NoArgs| async move {
-                let path = ctx.hub.db().path().map(Path::to_path_buf);
-                let wal_peak = ctx.hub.db().wal_peak_bytes();
-                let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-                let org = ctx.caller.org_id.clone();
-                let now = ctx.hub.cfg().clock.timestamp();
-                read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await
-            },
+            |ctx: ToolCtx, _a: NoArgs| async move { metrics(&ctx).await },
         )
         .family("observability")
         .read_only(),

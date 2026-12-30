@@ -6,6 +6,7 @@
 //! returns the same item (or the same no) while the binding still holds;
 //! `mode = "reconcile"` never selects work and settles a pending operation.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, params};
@@ -14,6 +15,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
 use ua_store::WriteTx;
+
+use crate::admission;
+use crate::org_limits::{Permit, Work};
 
 use super::{
     CHANNEL, Dedupe, Item, LEASE_GRACE_S, acceptance, after, before, cancel_item, check_item_id, clip,
@@ -623,6 +627,17 @@ pub struct ClaimArgs {
     pub claim_op: Option<Value>,
 }
 
+/// The tool, as its permits name it.
+const CLAIM: &str = "node_claim";
+
+/// Run `fut` holding this attempt's own permit, if it has one.
+async fn held<F: Future>(permit: &Option<Arc<Permit>>, fut: F) -> F::Output {
+    match permit {
+        Some(permit) => ua_store::hold::scope(permit.clone(), fut).await,
+        None => fut.await,
+    }
+}
+
 async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     let agent = device_agent(&ctx.caller)?;
     let wait = match a.wait_s {
@@ -673,14 +688,34 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                 continue;
             }
         }
+        // One write of the organization's budget per attempt, never held while
+        // waiting. The first attempt runs on the call's own permit, given back
+        // below; each later one takes its own. A refused attempt has touched
+        // nothing and is made again while the wait lasts. After it the refusal
+        // is the answer, not an empty claim: no last look was taken, so a
+        // `claim_op` is still open and the same id picks it up again.
+        let permit = if first {
+            None
+        } else {
+            match admission::acquire(&ctx.hub.org_limits(), &ctx.caller, CLAIM, Work::Write) {
+                Ok(permit) => permit,
+                Err(e) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let retry = e.details().and_then(|d| d["retry_after_seconds"].as_u64());
+                    let Some(retry) = retry.filter(|_| !left.is_zero()) else { return Err(e) };
+                    tokio::time::sleep(Duration::from_secs(retry).max(CLAIM_POLL).min(left)).await;
+                    continue;
+                }
+            }
+        };
         first = false;
         let (hub, agent2, node, op2) = (ctx.hub.clone(), agent.clone(), a.node.clone(), op.clone());
         let org = ctx.caller.org_id.clone();
-        let out = ctx
+        let write = ctx
             .hub
             .db()
-            .write_async(move |tx| claim_once(tx, &hub, &org, &agent2, &node, op2.as_ref(), last))
-            .await?;
+            .write_async(move |tx| claim_once(tx, &hub, &org, &agent2, &node, op2.as_ref(), last));
+        let out = held(&permit, write).await?;
         if let Some(refused) = out.refused {
             return Err(refused.error());
         }
@@ -691,8 +726,11 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                 // this node's items (the serve sweep covers every node).
                 let (hub, node) = (ctx.hub.clone(), nodes::validate_node_name(&a.node)?);
                 let org = ctx.caller.org_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    command::deliver_pending(&hub, command::NoticeScope::Node(&org, &node))
+                let _ = held(&permit, async move {
+                    ua_store::hold::spawn_blocking(move || {
+                        command::deliver_pending(&hub, command::NoticeScope::Node(&org, &node))
+                    })
+                    .await
                 })
                 .await;
             }
@@ -702,6 +740,8 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             }
             return Ok(v);
         }
+        drop(permit);
+        admission::release(CLAIM);
         tokio::time::sleep(CLAIM_POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
     }
 }
@@ -709,7 +749,7 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
-            "node_claim",
+            CLAIM,
             "Device plane: your node claims its oldest runnable work item, waiting up to wait_s (max 30) for one. \
              The claim adds one to the item's attempt and sets a lease of timeout_s + 300 seconds, renewed by \
              node_heartbeat(running=item_id). With claim_op the claim is durable: asking again under the same id \
