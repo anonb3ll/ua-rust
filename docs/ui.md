@@ -1,11 +1,11 @@
 # Control Center (web UI)
 
-`ua serve` serves a server-rendered Control Center at `/ui` on the hub's bind
-address (default `http://127.0.0.1:8765/ui`). It needs no Node toolchain and
-loads nothing from a CDN: remaining classic pages are askama templates with
-htmx 2.0, retired routes redirect to the React app at `/ui/app`, and the static
-files are embedded in release builds with memory-serve (debug builds read
-`crates/ua-server/static/` from disk).
+`ua serve` serves the Control Center at `/ui` on the hub's bind address
+(default `http://127.0.0.1:8765/ui`). It needs no Node toolchain at runtime and
+loads nothing from a CDN: `/ui/app` serves the React Control Center, legacy
+`/ui/*` routes redirect to their `/ui/app/*` equivalents, and the built bundle
+under `crates/ua-server/static/app/` is embedded in release builds with
+memory-serve (debug builds read `crates/ua-server/static/` from disk).
 
 ## Try a first task with two assistants
 
@@ -45,8 +45,8 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
 | Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | React plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
 | Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
-| Agents | `/ui/agents` | The roster with liveness and live sessions. |
-| Messages | `/ui/messages` | Messages, filtered by recipient and unread. |
+| Agents | `/ui/app/agents` | React unified per-agent roster with live sessions, current work, pending questions and approvals, last result, startability, and inline task assignment and messaging. Legacy `/ui/agents` answers `302 Found` to `/ui/app/agents` preserving query strings. |
+| Messages | `/ui/app/messages` | React read-only mailbox view (`message_list`) filtered by recipient and unread, showing server-stamped `sender_kind`, expandable HTML-escaped bodies, trust levels, and task links. Legacy `/ui/messages` answers `302 Found` to `/ui/app/messages` preserving query strings. |
 | Runs | `/ui/app/runs`, `/ui/app/runs/{id}` | React run list from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. Legacy `/ui/runs` and `/ui/runs/{id}` answer `302 Found` to them preserving query strings. |
 | Routines | `/ui/app/routines` | React routine list (`routine_list`) with each routine's trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. Legacy `/ui/routines` answers `302 Found` to it preserving query strings. |
 | Costs | `/ui/app/costs` | React read-only cost ledger rollup (`cost_rollup`) grouped by org, agent, task, session, run, provider, model or billing, with time-range filters and incomplete/unknown-cost indicators. Legacy `/ui/costs` answers `302 Found` to it preserving query strings. |
@@ -69,13 +69,15 @@ a live browser session (`UiSessionFence`) may approve their own one-shot
 rule for `dispatch_task` (recorded as `self_approved: true`; decision-side
 browser proof only; every other tool and credential keeps `self_approval`).
 
-A page is composed from several reads (the Work board makes six
-`task_list` calls). For a **verified human's browser session** (the session
-cookie) those reads run inside `page_reads` (`ua_tools::registry`): every
-check applies as above, but a *skip-eligible* call that succeeds leaves no
-`tool_calls` row, so viewing a page writes nothing to the database. A call
-is skip-eligible when the tool is read-only, no approval gate applies, it
-has no side effect for these arguments, and no policy file is loaded.
+Composed API views (`GET /api/board` and `GET /api/tasks`) combine several
+read-only tool calls (the Work board makes six `task_list` calls plus
+dependency and delegation reads). For a **verified human's browser session**
+(the session cookie) those reads run inside `page_reads`
+(`ua_tools::registry`): every check applies as above, but a *skip-eligible*
+call that succeeds leaves no `tool_calls` row, so viewing the board writes
+nothing to the database. A call is skip-eligible when the tool is read-only,
+no approval gate applies, it has no side effect for these arguments, and no
+policy file is loaded.
 
 Everything else records as usual:
 - refusals reach the ledger;
@@ -93,13 +95,12 @@ call statistics (`metrics_snapshot`, `perf_summary`, `check_anomalies`, the
 call counts, `evidence_report`) leave those rows out, because their
 successful siblings left none.
 
-Any other caller is recorded. An agent token on a `/ui` page records every
-call. `GET /api/board` for a caller other than a human's browser session
-writes **one** summary row per view (tool `api_board`, outcome `ok` or the
-first inner failure's code) instead of its six to eight inner reads, so
-agent activity, performance and evidence reports still see the view. MCP
-and `/api/tools/{name}` calls are never inside a page scope: each records
-one row.
+Any other caller is recorded. `GET /api/board` and `GET /api/tasks` for a
+caller other than a human's browser session write **one** summary row per
+view (tool `api_board` or `api_tasks`, outcome `ok` or the first inner
+failure's code) instead of their inner reads, so agent activity, performance
+and evidence reports still see the view. MCP and `/api/tools/{name}` calls
+are never inside a page scope: each records one row.
 
 The live feed (`/api/events/stream` for JSON clients and the React Activity
 page) opens with one `event_log_query` call as the caller, so a profile or
@@ -183,11 +184,13 @@ UI prints JSON.
   offering Start again; Stop appears only on live hub-dispatched runs via
   `dispatch_cancel`, never on manually opened sessions, and reports what was
   stopped and what was not confirmed), and SSE live refresh over
-  `/api/events/stream` (classic `/ui/agents` remains available as fallback).
+  `/api/events/stream` (legacy `/ui/agents` answers `302 Found` to
+  `/ui/app/agents` preserving query strings).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
-  expandable HTML-escaped bodies, trust levels, and task links (classic
-  `/ui/messages` remains available as fallback).
+  expandable HTML-escaped bodies, trust levels, and task links (legacy
+  `/ui/messages` answers `302 Found` to `/ui/app/messages` preserving query
+  strings).
 - **Runs** (`/ui/app/runs`, detail at `/ui/app/runs/{id}`): read-only run
   receipts from `run_list` and `run_get` with URL-synced agent, kind, and
   client-side status filters (newest 200 runs), abandoned indicators, task /
@@ -245,17 +248,15 @@ UI prints JSON.
   `/ui/kg/review`, and `/ui/kg/graph` answer `302 Found` to them preserving
   query strings; classic `/ui/kg/review/*` POST routes are retired).
 
-Every Control Center navigation screen now has a React view under `/ui/app`;
-classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
-`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/runs`,
+Every Control Center navigation screen is now served by the React app under
+`/ui/app`; all legacy classic routes (`/ui/inbox`, `/ui/approvals/{id}`,
+`/ui/work`, `/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`,
+`/ui/delegations/{id}`, `/ui/agents`, `/ui/messages`, `/ui/runs`,
 `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
 `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph`,
-`/ui/computations`, `/ui/computations/{id}`, and `/ui/activity` answer
+`/ui/computations`, `/ui/computations/{id}`, and `/ui/activity`) answer
 `302 Found` to their `/ui/app` views (or `200 OK` with `HX-Redirect` and
-`Vary: HX-Request` when requested with `HX-Request: true`, so htmx-boosted
-links from remaining classic pages perform a full page load of the React app);
-classic `/ui/agents` and `/ui/messages` remain available as fallbacks until
-retired.
+`Vary: HX-Request` when requested with `HX-Request: true`).
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
@@ -314,8 +315,6 @@ machines.
   `allowed_hosts` and the `public_url` host. The names checked are the
   `Host` header and, for HTTP/2 (which may send no `Host`), the
   `:authority`; every name present must be allowed.
-- htmx is configured with `allowEval` and `allowScriptTags` off and
-  `selfRequestsOnly` on.
 
 ## Compatibility API
 
@@ -355,5 +354,5 @@ generic deliverables ([parity.md](parity.md)).
 
 ## Third-party files
 
-The vendored htmx files and their licenses are listed in
+Third-party front-end bundle notices and licenses are listed in
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

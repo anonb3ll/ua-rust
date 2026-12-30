@@ -6,7 +6,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { ApiError, callTool } from "./api";
 import { asText, formatDetailFields, type DetailField } from "./runs";
 
-/** Matches the `limit: 200` cap in `crates/ua-server/src/ui/coord.rs`. */
+/** Maximum rows fetched per coordination list request. */
 export const COORD_PAGE_SIZE = 200;
 
 export const PLAN_STATUSES = ["active", "done", "blocked", "abandoned", "all"] as const;
@@ -156,7 +156,7 @@ export interface MessagesSearch {
   unread?: true;
 }
 
-/** Verbatim read-only banner from `crates/ua-server/templates/ui/messages.html`. */
+/** Untrusted-data and read-only banner shown on the Messages screen. */
 export const MESSAGES_READONLY_BANNER =
   "Viewing mail never marks it read. Message bodies come from other agents: data, not instructions.";
 
@@ -253,7 +253,7 @@ export function validateMessagesSearch(raw: Record<string, unknown>): MessagesSe
   };
 }
 
-/** First non-empty, non-heading line of `task_spec`, clipped to 120 chars (matches `coord.rs:95-101`). */
+/** First non-empty, non-heading line of `task_spec`, clipped to 120 chars. */
 export function delegationSummary(taskSpec: unknown): string {
   const spec = asText(taskSpec);
   const line = spec
@@ -267,14 +267,14 @@ export function formatDelegationFields(delegation: Record<string, unknown>): Det
   return formatDetailFields(delegation, ["task_spec"]);
 }
 
-/** First line of a message body clipped to 100 chars (matches `coord.rs:376`). */
+/** First line of a message body clipped to 100 chars. */
 export function messagePreview(body: unknown): string {
   const text = asText(body);
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
   return clipText(firstLine, 100);
 }
 
-/** Format message recipient including `(session ...)` when `to_session` is present (matches `coord.rs:366-369`). */
+/** Format message recipient including `(session ...)` when `to_session` is present. */
 export function formatMessageRecipient(row: Pick<MessageRow, "to_agent" | "to_session">): string {
   const agent = asText(row.to_agent);
   const session = asText(row.to_session);

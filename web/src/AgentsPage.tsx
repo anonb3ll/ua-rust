@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type FormEvent, Fragment, useRef, useState } from "react";
+import { type FormEvent, Fragment, useEffect, useRef, useState } from "react";
 import {
   AGENT_MESSAGE_ACTS,
   type AgentLastResult,
@@ -190,9 +190,6 @@ export function AgentsPage() {
           >
             {LIVE_LABEL[live]}
           </span>
-          <a href="/ui/agents" className="text-sm">
-            Classic view
-          </a>
           <button type="button" className="btn" disabled={isFetching} onClick={handleRefresh}>
             {isFetching ? "Refreshing…" : "Refresh"}
           </button>
@@ -445,6 +442,7 @@ function AgentCard({
   doneTasksTruncated: boolean;
 }) {
   const [openPanel, setOpenPanel] = useState<AgentActionPanel>(null);
+  const [startInFlight, setStartInFlight] = useState(false);
   const [stopNotices, setStopNotices] = useState<StopResultNotice[]>([]);
   const summary = SUMMARY_BADGE[agent.summaryState];
   const metaParts = [agent.kind, agent.host].filter(Boolean);
@@ -465,6 +463,7 @@ function AgentCard({
   }
 
   function toggle(panel: Exclude<AgentActionPanel, null>) {
+    if (startInFlight) return;
     setOpenPanel((cur) => (cur === panel ? null : panel));
   }
 
@@ -676,6 +675,7 @@ function AgentCard({
           type="button"
           className={openPanel === "assign" ? "btn btn-primary" : "btn"}
           aria-expanded={openPanel === "assign"}
+          disabled={startInFlight}
           onClick={() => toggle("assign")}
         >
           Assign task
@@ -684,6 +684,7 @@ function AgentCard({
           type="button"
           className={openPanel === "message" ? "btn btn-primary" : "btn"}
           aria-expanded={openPanel === "message"}
+          disabled={startInFlight}
           onClick={() => toggle("message")}
         >
           Message
@@ -693,6 +694,7 @@ function AgentCard({
             type="button"
             className={openPanel === "start" ? "btn btn-primary" : "btn"}
             aria-expanded={openPanel === "start"}
+            disabled={startInFlight}
             onClick={() => toggle("start")}
           >
             Start
@@ -720,7 +722,14 @@ function AgentCard({
       )}
       {openPanel === "start" && startAccess.allowed && (
         <div className="mt-3">
-          <AgentStartPanel agent={agent} onClose={() => setOpenPanel(null)} />
+          <AgentStartPanel
+            agent={agent}
+            onInFlightChange={setStartInFlight}
+            onClose={() => {
+              setStartInFlight(false);
+              setOpenPanel(null);
+            }}
+          />
         </div>
       )}
     </article>
@@ -767,7 +776,15 @@ function isNetworkOrServerError(err: unknown): boolean {
   return err instanceof Error && !(err instanceof ApprovalPending);
 }
 
-function AgentStartPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
+function AgentStartPanel({
+  agent,
+  onClose,
+  onInFlightChange,
+}: {
+  agent: JoinedAgent;
+  onClose: () => void;
+  onInFlightChange?: (inFlight: boolean) => void;
+}) {
   const client = useQueryClient();
   const openTasksQuery = useQuery(agentOpenTasksQuery());
   const busyRef = useRef(false);
@@ -794,6 +811,11 @@ function AgentStartPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () =
     phase.kind === "confirming" ||
     phase.kind === "reconciling" ||
     phase.kind === "withdrawing";
+
+  useEffect(() => {
+    onInFlightChange?.(inFlight);
+    return () => onInFlightChange?.(false);
+  }, [inFlight, onInFlightChange]);
 
   const activeNodeInfo =
     agent.startableNodes.find((n) => n.node === selectedNode) ?? null;
@@ -1828,7 +1850,13 @@ function HubDispatchRunRow({
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<Error | null>(null);
 
-  const alreadyStopping = run.terminationOutcome.toLowerCase() === "requested";
+  const stopUnconfirmed =
+    run.stopState !== null && !run.stopState.confirmed && run.stopState.recorded !== null;
+  const alreadyStopping =
+    stopUnconfirmed ||
+    (run.stopState !== null && !run.stopState.confirmed) ||
+    run.terminationOutcome.toLowerCase() === "requested";
+  const stopChipLabel = run.stopState && !run.stopState.confirmed ? run.stopState.label : "Stop requested";
 
   async function handleConfirmStop(e: FormEvent) {
     e.preventDefault();
@@ -1858,7 +1886,10 @@ function HubDispatchRunRow({
           <Link to="/runs/$id" params={{ id: run.runId }} className="font-mono">
             {run.runId}
           </Link>
-          <span className="chip chip-ok">{run.state}</span>
+          <span className={stopUnconfirmed ? "chip chip-warn" : "chip chip-ok"}>{run.state}</span>
+          {stopUnconfirmed && run.stopState?.recorded && (
+            <span className="text-muted">({run.stopState.recorded})</span>
+          )}
           {run.taskId !== null && (
             <Link to="/work" search={{ task: run.taskId }}>
               #{run.taskId}
@@ -1871,7 +1902,7 @@ function HubDispatchRunRow({
         {(alreadyStopping || allowStop) && (
           <div>
             {alreadyStopping ? (
-              <span className="chip chip-warn">Stop requested</span>
+              <span className="chip chip-warn">{stopChipLabel}</span>
             ) : !confirmOpen ? (
               <button
                 type="button"
@@ -3078,6 +3109,7 @@ function DeliveryNoticeBox({ notice }: { notice: DeliveryNotice }) {
 
 function SessionItem({ session }: { session: SessionRow }) {
   const live = isTruthy(session.live);
+  const kind = asText(session.kind).trim();
   const taskId = parseTaskId(session.task_id);
   const taskTitle = asText(session.task_title);
   const heartbeat = asText(session.last_heartbeat_at);
@@ -3127,6 +3159,12 @@ function SessionItem({ session }: { session: SessionRow }) {
 
       <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
         <span className="font-mono">{session.id}</span>
+        {kind && (
+          <>
+            <span>·</span>
+            <span>{kind}</span>
+          </>
+        )}
         {branch && (
           <>
             <span>·</span>

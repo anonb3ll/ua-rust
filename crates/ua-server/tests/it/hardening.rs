@@ -776,8 +776,9 @@ async fn host_guard_covers_login_and_oauth_and_proxied_api_origin() {
     assert_eq!(hub.send(make_xf("10.0.0.5:43210")).await.status(), StatusCode::OK);
     assert_eq!(hub.send(make_xf("10.0.0.9:43210")).await.status(), StatusCode::FORBIDDEN);
 
-    // UI error helper masks UaError::Internal details.
-    let masked = ua_server::ui::describe("task_list", &UaError::internal("sqlite disk path /secret/db"));
+    // Public error helper masks UaError::Internal details.
+    let masked =
+        ua_server::compat_api::public_error_message(&UaError::internal("sqlite disk path /secret/db"));
     assert_eq!(masked, "internal error");
 }
 

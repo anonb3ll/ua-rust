@@ -112,8 +112,10 @@ async fn unauthenticated_requests_fail_closed_immediately_when_second_org_appear
     let tools = h.send(post_json("/api/tools/task_list", &json!({}), &[])).await;
     assert_eq!(tools.status(), StatusCode::OK);
 
-    let ui = h.send(get("/ui/messages", None, None)).await;
+    let ui = h.send(get("/ui/app", None, None)).await;
     assert_eq!(ui.status(), StatusCode::OK);
+    let legacy = h.send(get("/ui/messages", None, None)).await;
+    assert_eq!(legacy.status(), StatusCode::FOUND);
 
     // 2. Create a second (active) organization while the hub is running: zero window.
     insert_org(&h.state.hub, "org-b", "active");
@@ -122,6 +124,7 @@ async fn unauthenticated_requests_fail_closed_immediately_when_second_org_appear
         get("/api/whoami", None, None),
         get("/api/tools", None, None),
         post_json("/api/tools/message_list", &json!({}), &[]),
+        get("/ui/app", None, None),
         get("/ui/messages", None, None),
     ] {
         let resp = h.send(req).await;

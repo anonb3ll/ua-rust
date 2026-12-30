@@ -237,7 +237,7 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
           <summary className="cursor-pointer font-medium">Draft and review with two AI assistants</summary>
           <div className="mt-3 grid gap-4">
             <p className="text-muted">
-              Choose two <a href="/ui/agents">assistants</a> that use this workspace, each with its own name. Paste the
+              Choose two <Link to="/agents">assistants</Link> that use this workspace, each with its own name. Paste the
               first message into one app and the second into the other. Each app looks up the task by number using its
               own permissions.
             </p>

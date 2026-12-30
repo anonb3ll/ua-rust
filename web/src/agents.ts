@@ -32,6 +32,7 @@ import {
   type SessionListResponse,
   type SessionRow,
 } from "./coord";
+import { dispatchStop } from "./dispatchStop";
 import { asText, isTruthy, parseTaskId, type RunListResponse, type RunRow } from "./runs";
 import type { Priority, TaskObjectResponse } from "./tasks";
 
@@ -65,6 +66,8 @@ export interface OwnedNodeInfo {
   worktreeRoots: string[] | null;
 }
 
+export type DispatchStopState = NonNullable<ReturnType<typeof dispatchStop>>;
+
 export interface LiveDispatchRun {
   runId: string;
   taskId: number | null;
@@ -76,6 +79,7 @@ export interface LiveDispatchRun {
   attempt: number | null;
   fence: number | null;
   terminationOutcome: string;
+  stopState: DispatchStopState | null;
 }
 
 export interface NodeListResponse {
@@ -1267,7 +1271,13 @@ export function buildAgentsBoard(
       if (!agent) continue;
       const runKind = asText(r.kind).trim().toLowerCase();
       const statusLower = asText(r.status).trim().toLowerCase();
-      if (runKind === "dispatch" && LIVE_DISPATCH_STATES.has(statusLower) && !isFinishedRun(r)) {
+      const stopState = dispatchStop(r);
+      const stopUnconfirmed =
+        stopState !== null && !stopState.confirmed && stopState.recorded !== null;
+      if (
+        (runKind === "dispatch" && LIVE_DISPATCH_STATES.has(statusLower) && !isFinishedRun(r)) ||
+        stopUnconfirmed
+      ) {
         const list = liveDispatchRunsByAgent.get(agent) ?? [];
         list.push({
           runId: r.run_id,
@@ -1280,10 +1290,11 @@ export function buildAgentsBoard(
           attempt: parseOptionalInt(r.attempt),
           fence: parseOptionalInt(r.fence),
           terminationOutcome: asText(r.termination_outcome).trim(),
+          stopState,
         });
         liveDispatchRunsByAgent.set(agent, list);
       }
-      if (!isFinishedRun(r)) continue;
+      if (!isFinishedRun(r) || stopUnconfirmed) continue;
       const at = asText(r.ended_at) || asText(r.started_at);
       const candidate: AgentLastResult = {
         kind: "run",
@@ -1378,8 +1389,11 @@ export function buildAgentsBoard(
       approvals.length > 0 ||
       questions.some(isBlockingQuestion) ||
       sessions.some((s) => asText(s.activity) === "waiting_on_person");
+    const hasActiveDispatch = liveDispatchRuns.some(
+      (r) => !(r.stopState !== null && !r.stopState.confirmed && r.stopState.recorded !== null),
+    );
     const hasWorkingSession =
-      liveDispatchRuns.length > 0 ||
+      hasActiveDispatch ||
       sessions.some(
         (s) => asText(s.activity) === "working" || (isTruthy(s.live) && asText(s.activity) === ""),
       );
