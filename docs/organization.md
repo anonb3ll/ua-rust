@@ -2006,7 +2006,7 @@ token issuance off until these proofs pass.
     last heartbeat, and its own retired node names; no `other_org_*`
     count). Neutral hub lines, `DORMANT` "not available to this
     organization" whatever the hub holds, for `hub_auth`, `http_bind`,
-    `approval_gating`, `vault`, `workspace_root`, `database`, `schema`,
+    `approval_gating`, `vault`, `workspace_root`, `database`, `store_writer`, `schema`,
     `notify_webhook`, `slack`, `search_provider` and `policy_file`. The hub skips these
     checks for other organizations. The neutral lines conceal the
     listener port and auth state, approval counts, Slack
