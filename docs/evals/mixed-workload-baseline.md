@@ -89,7 +89,10 @@ One JSON file per run (`schema: ua-bench-mixed/1`):
     p50/p95/p99/max. Delay is receive time minus the event's ULID timestamp,
     which is minted inside the write transaction, so it covers commit,
     broadcast, the visibility check and the response body.
-  - `cpu`: user and system seconds (`getrusage`), cores busy, utilization.
+  - `cpu`: user and system seconds (`getrusage`), cores busy, utilization
+    and steal percentage. The scope is `hub plus generator (in-process)`.
+  - `org_limits` on each local phase records the intended and effective
+    modes, the exact limits document and its SHA-256 digest.
   - `rss`: the phase's peak RSS (Linux: `VmHWM` after a reset at measure
     start; elsewhere the process-lifetime `ru_maxrss`).
   - `wal`: WAL size before, after and peak (sampled every 50 ms), and growth;
@@ -164,6 +167,29 @@ optional multi-organization / paced / noisy-neighbor inputs `orgs` (e.g.
 `burst_clients` (`1`–`64`), and `seed`. The JSON results and markdown summaries
 are uploaded as the `bench-mixed-<tier>` artifact, and the summaries go to the
 job summary.
+
+### Organization limits on disposable copies
+
+The workflow's `org_limits` choice defaults to `off`. Selecting `on` uses
+[the fixed limits file](mixed-org-limits.yaml) from the candidate for both
+builds. An enabled baseline must also support the flag. For the fairness
+experiment leave `baseline_ref` empty and pin the same revision for all six
+reports. The workflow passes `--checkout candidate` so Git reads the revision
+and tracked changes in the checkout used for the build. A missing checkout
+or revision mismatch stops the run.
+
+Locally, use `--org-limits off` (default) or `--org-limits FILE`. A file must
+enable limits. Its contents appear in the report, so supply only the synthetic
+limits settings. The harness snapshots the document once in its temporary
+directory. Both modes seed and probe without limits, then hold the serve lock
+on each measured copy and read the active mode back from the serving hub.
+A configuration fault or mismatch stops the phase before traffic starts.
+External drivers cannot set the remote hub's limits.
+
+Request budgets start empty. Before opening streams, both local paced modes
+idle for two seconds outside warmup and measurement. This fills the eight
+request tokens at four per second for the fixed experiment. Stream attempts
+measure setup and delivery, without asserting a separate subscriber cap.
 
 ## Comparing a baseline and a candidate
 
@@ -299,8 +325,21 @@ unpaced clients respectively, with 80% writes and eight stream attempts.
 
 ```sh
 python3 scripts/mixed-fairness-selftest.py
-python3 scripts/mixed-fairness.py A2.json A3a.json A3b.json
+python3 scripts/mixed-fairness.py --expect-limits off off/A2.json off/A3a.json off/A3b.json
+python3 scripts/mixed-fairness.py --expect-limits on on/A2.json on/A3a.json on/A3b.json
 ```
+
+Run the checker from the pinned revision. It verifies the document bytes
+against the fixed settings or the disabled document, recomputes SHA-256 and
+checks that intended and effective modes agree throughout the triple.
+Use `--expect-limits` to catch a whole triple from the wrong arm.
+
+Keep the same runner class and image family across all six reports.
+`meta.runner` records the class, image, image version and instance (workflow
+run, attempt and tier identify the runner job). Record any differences
+between triples. Never compare absolute CPU across runner instances.
+If either arm shows utilization near saturation or high steal, mark CPU
+attribution inconclusive and hold progression. Review this manually.
 
 The checker requires the new counters and one phase per file. It compares
 each peer to the same organization in A2, then aggregates over those nine

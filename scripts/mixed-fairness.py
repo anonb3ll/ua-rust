@@ -2,6 +2,7 @@
 """Compare one pinned, in-process quiet run with both burst sizes offline."""
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,7 @@ SEED = "0x55414d4958454431"
 BUCKETS = range(10)
 ORGS = ["default", "org-b"] + [f"org-{i}" for i in range(3, 11)]
 LIMIT = 64 * 1024 * 1024
+LIMITS_FILE = Path(__file__).resolve().parents[1] / "docs/evals/mixed-org-limits.yaml"
 
 
 def require(condition, message):
@@ -30,6 +32,20 @@ def count(value):
     return value
 
 
+def limits_evidence(phase):
+    limits = phase["org_limits"]
+    mode = limits["intended"]
+    require(mode in ("off", "on") and limits["effective"] == mode,
+            "missing or mismatched effective limits mode")
+    document = limits["document"]
+    require(isinstance(document, str) and
+            hashlib.sha256(document.encode()).hexdigest() == limits["sha256"],
+            "limits document SHA-256 mismatch")
+    expected = LIMITS_FILE.read_bytes() if mode == "on" else b"enabled: false\n"
+    require(document.encode() == expected, "unexpected limits document for requested mode")
+    return mode, limits["sha256"]
+
+
 def phase(report, clients):
     require(report["schema"] == "ua-bench-mixed/1", "wrong schema")
     require(report["seed"]["errors"] == {}, "seed errors")
@@ -39,6 +55,9 @@ def phase(report, clients):
             "need a clean pinned release")
     require(meta["host"]["cpu_model"] and count(meta["host"]["cpu_count"]) > 0 and
             meta["sqlite_version"], "missing runner metadata")
+    runner = meta["runner"]
+    require(all(runner[k] for k in ("class", "instance", "image", "image_version")),
+            "missing runner evidence")
     work = report["workload"]
     require(work["transport"].startswith("in-process "), "need local WAL and stream delays")
     expected = dict(orgs=[10], organizations=ORGS, tasks_per_org=1000, notes_per_org=1000,
@@ -46,6 +65,11 @@ def phase(report, clients):
     for field, value in expected.items():
         require(work[field] == value, f"unexpected workload {field}")
     p, = report["phases"]
+    require(p["pre_warmup_idle_s"] == 2, "unexpected pre-warmup idle")
+    cpu = p["cpu"]
+    require(cpu["scope"] == "hub plus generator (in-process)", "unexpected CPU scope")
+    for field in ("user_s", "sys_s", "cores_busy", "utilization", "steal_pct"):
+        number(cpu[field])
     for field, value in dict(rate_per_org_rpm=120, warmup_s=180, duration_s=300, bucket_s=30,
                              burst_orgs=int(bool(clients)), burst_clients=clients,
                              burst_sse=8 if clients else 0).items():
@@ -102,11 +126,17 @@ def check_org(row, role):
             all(count(sse[k]) == 0 for k in ("gaps", "disconnects", "revoked")), "stream delivery")
 
 
-def compare(quiet, small, large):
+def compare(quiet, small, large, *, expected_mode=None):
     control = phase(quiet, 0)
+    mode, digest = limits_evidence(control)
+    require(expected_mode is None or mode == expected_mode, "unexpected limits arm")
     output = {}
     for label, clients, report in [("A3a", 8, small), ("A3b", 16, large)]:
         burst = phase(report, clients)
+        require(limits_evidence(burst) == (mode, digest), f"{label} changed limits mode or SHA-256")
+        for key in ("class", "image"):
+            require(report["meta"]["runner"][key] == quiet["meta"]["runner"][key],
+                    f"{label} changed runner {key}")
         for key in ("revision", "sqlite_version", "features"):
             require(report["meta"][key] == quiet["meta"][key], f"{label} changed {key}")
         for key in ("os", "arch", "cpu_model", "cpu_count"):
@@ -151,16 +181,22 @@ def compare(quiet, small, large):
             "aggregate_completion_ratio": aggregate("fulfilled_in_window"),
         }
     return {"revision": quiet["meta"]["revision"], "captured_checks": output,
+            "org_limits": mode, "limits_sha256": digest,
+            "runners": [r["meta"]["runner"] for r in (quiet, small, large)],
+            "cpu_review": "Hold as inconclusive if near saturation or high steal. "
+                          "Do not compare absolute CPU across runner instances.",
             "not_evaluated": ["internal busy retries", "free disk", "isolation",
                               "panic and ledger verification", "rollout"]}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-limits", choices=("off", "on"))
     for name in ("A2", "A3a", "A3b"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(compare(*(json.loads(path.read_text()) for path in vars(args).values())), indent=2))
+        reports = [json.loads(path.read_text()) for path in (args.A2, args.A3a, args.A3b)]
+        print(json.dumps(compare(*reports, expected_mode=args.expect_limits), indent=2))
     except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as error:
         sys.exit(f"fairness check incomplete or failed: {error}")

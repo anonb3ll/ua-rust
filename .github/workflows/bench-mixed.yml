@@ -51,6 +51,12 @@ on:
         description: "Optional unpaced clients per burster org (1-64; harness default 8)"
         required: false
         default: ""
+      org_limits:
+        description: "Organization limits on measured copies (fixed experiment settings)"
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+        required: true
       seed:
         description: "Optional PRNG seed (decimal or 0x-prefixed hex)"
         required: false
@@ -82,8 +88,10 @@ jobs:
           BURST_ORGS: ${{ inputs.burst_orgs }}
           BURST_CLIENTS: ${{ inputs.burst_clients }}
           SEED: ${{ inputs.seed }}
+          ORG_LIMITS: ${{ inputs.org_limits }}
         run: |
           set -euo pipefail
+          [[ "$ORG_LIMITS" == off || "$ORG_LIMITS" == on ]] || { echo "::error::org_limits must be off or on"; exit 1; }
           CLIENTS_CLEAN=${CLIENTS// /}
           TIERS_CLEAN=${TIERS// /}
           ORGS_CLEAN=${ORGS// /}
@@ -201,6 +209,9 @@ jobs:
       BURST_ORGS: ${{ inputs.burst_orgs }}
       BURST_CLIENTS: ${{ inputs.burst_clients }}
       SEED: ${{ inputs.seed }}
+      ORG_LIMITS: ${{ inputs.org_limits }}
+      BENCH_RUNNER_CLASS: ubuntu-latest
+      BENCH_RUNNER_INSTANCE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.tier }}
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -271,10 +282,15 @@ jobs:
           if [ -n "$SEED" ]; then
             ARGS+=(--seed "$SEED")
           fi
-          baseline/target/release/examples/bench_mixed "${ARGS[@]}" \
+          # Older OFF baselines have no --checkout or --org-limits.
+          cd baseline
+          if [[ "$ORG_LIMITS" == on ]]; then
+            ARGS+=(--org-limits ../candidate/docs/evals/mixed-org-limits.yaml)
+          fi
+          target/release/examples/bench_mixed "${ARGS[@]}" \
             --label baseline \
-            --revision "$(git -C baseline rev-parse HEAD)" \
-            --out "results/baseline-$TIER.json" --summary-md "results/baseline-$TIER.md"
+            --revision "$(git rev-parse HEAD)" \
+            --out "../results/baseline-$TIER.json" --summary-md "../results/baseline-$TIER.md"
       - name: Run the candidate
         run: |
           set -euo pipefail
@@ -299,9 +315,14 @@ jobs:
           if [ -n "$SEED" ]; then
             ARGS+=(--seed "$SEED")
           fi
+          if [[ "$ORG_LIMITS" == on ]]; then
+            ARGS+=(--org-limits candidate/docs/evals/mixed-org-limits.yaml)
+          else
+            ARGS+=(--org-limits off)
+          fi
           candidate/target/release/examples/bench_mixed "${ARGS[@]}" \
             --label candidate \
-            --revision "$(git -C candidate rev-parse HEAD)" \
+            --checkout candidate --revision "$GITHUB_SHA" \
             --out "results/candidate-$TIER.json" --summary-md "results/candidate-$TIER.md"
       - name: Summary
         if: always()
