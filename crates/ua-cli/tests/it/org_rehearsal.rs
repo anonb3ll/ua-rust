@@ -135,6 +135,7 @@ const POST_M1: [&str; 96] = [
     "organization.v2.approver_profile",
     "approvals.v10.oauth_grant_binding",
     "code.v7.partial",
+    "dispatch.v8.review_on_finish",
 ];
 
 use std::os::unix::fs::PermissionsExt;

@@ -2,6 +2,8 @@
 //! CTO rulings `#1620` & `#1627` and design v3 (`#1628`), through the governed
 //! registry on a real store.
 
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -14,9 +16,10 @@ use ua_store::evidence::{
 };
 use ua_store::evidence_bundle::{
     ATTESTATION_DSSE_FILE, BundleCheckpointFile, BundleExportFormat, BundleManifest, BundleVerifyTrust,
-    DSSE_PAYLOAD_TYPE_IN_TOTO, ExportBundleOptions, build_v4_attestation_statement,
-    default_predicate_type_for_format, export_bundle, is_jcs_bundle_format, serialize_bundle_json,
-    sha256_hex, sign_dsse_ed25519, snapshot_checkpoint, to_jcs_bytes, verify_bundle_dir,
+    DSSE_PAYLOAD_TYPE_IN_TOTO, ExportBundleOptions, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES,
+    TraceResult, build_v4_attestation_statement, default_predicate_type_for_format, export_bundle,
+    is_jcs_bundle_format, serialize_bundle_json, sha256_hex, sign_dsse_ed25519, snapshot_checkpoint,
+    to_jcs_bytes, verify_bundle_dir_with_options,
 };
 use ua_tools::{Hub, Registry, ToolCtx, builtin_registry, tool};
 
@@ -549,6 +552,14 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
         )
         .await;
     assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 1);
+    // Defect #2: settle_task appends the awaiting-review note line to tasks.notes
+    // (preserving the frozen prefix verbatim), matching the non-review finish path.
+    let notes_after_r1 = h.scalar_str(&format!("SELECT notes FROM tasks WHERE id = {tid}"));
+    assert!(notes_after_r1.starts_with(frozen_notes), "frozen prefix must remain intact: {notes_after_r1:?}");
+    assert!(
+        notes_after_r1.contains(&format!("[dispatch] run {r1} finished (fence 1, awaiting review):")),
+        "expected awaiting-review note line appended by settle_task: {notes_after_r1:?}"
+    );
 
     // Empty note refused with zero side effects.
     let e = h
@@ -588,8 +599,8 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
         h.scalar_opt_str(&format!("SELECT next_owner FROM tasks WHERE id = {tid}")).as_deref(),
         Some("builder-1")
     );
-    // tasks.notes MUST remain byte-identically untouched!
-    assert_eq!(h.scalar_str(&format!("SELECT notes FROM tasks WHERE id = {tid}")), frozen_notes);
+    // task_review_send_back MUST leave tasks.notes byte-identically untouched!
+    assert_eq!(h.scalar_str(&format!("SELECT notes FROM tasks WHERE id = {tid}")), notes_after_r1);
 
     // Person-attributed task_comment exists.
     assert_eq!(
@@ -789,10 +800,11 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
         q["rows"].as_array().unwrap().iter().find(|r| r["kind"] == "task" && r["id"] == manual).unwrap();
     assert!(mrow["waiting_review_run_id"].is_null());
 
-    // 2. Manual task_update leaving waiting_review hides pending_review_run on reads,
-    //    and re-dispatching clears stale waiting_review_run_id while keeping review_generation monotonic.
+    // 2. Manual task_update leaving waiting_review clears waiting_review_run_id
+    //    AND bumps review_generation (1 -> 2), so a later manual return to
+    //    waiting_review (2 -> 3) never revives the old review or reuses gen 1.
     let tid = h.routed_task("Manual exit + redispatch", None, json!({})).await;
-    let (_r1, _, _) = h
+    let (r1, _, _) = h
         .run_to_finished(
             &op,
             &h.co_owner(),
@@ -802,6 +814,11 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
     assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 1);
 
     h.ok(&op, "task_update", json!({ "id": tid, "status": "open", "next_owner": "operator" })).await;
+    assert!(
+        h.scalar_opt_str(&format!("SELECT waiting_review_run_id FROM tasks WHERE id = {tid}")).is_none(),
+        "manual status exit from waiting_review must clear waiting_review_run_id"
+    );
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 2);
     let obj = h.ok(&op, "platform_object_get", json!({ "kind": "task", "id": tid.to_string() })).await;
     assert!(
         obj["task"].get("pending_review_run").is_none(),
@@ -811,7 +828,45 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
     let row2 = q2["rows"].as_array().unwrap().iter().find(|r| r["kind"] == "task" && r["id"] == tid).unwrap();
     assert!(row2["waiting_review_run_id"].is_null());
 
-    // Re-dispatch clears waiting_review_run_id and next finish bumps review_generation monotonically (1 -> 2).
+    // Manually returning to waiting_review bumps review_generation (2 -> 3) and
+    // leaves waiting_review_run_id NULL; stale R1 Accept & Send back both refuse
+    // with zero row, comment, message, or event side effects.
+    h.ok(&op, "task_update", json!({ "id": tid, "status": "waiting_review", "next_owner": "operator" }))
+        .await;
+    assert!(
+        h.scalar_opt_str(&format!("SELECT waiting_review_run_id FROM tasks WHERE id = {tid}")).is_none(),
+        "manual return to waiting_review must not revive an old waiting_review_run_id"
+    );
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 3);
+
+    let events_before = h.scalar_i64("SELECT COUNT(*) FROM event_log");
+    let comments_before = h.scalar_i64("SELECT COUNT(*) FROM task_comments");
+    let msgs_before = h.scalar_i64("SELECT COUNT(*) FROM message_index");
+    let e_revive_acc = h
+        .manage(&op, "task_review_accept", json!({ "task_id": tid, "run_id": r1, "review_generation": 1 }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e_revive_acc), "review_run_mismatch", "{e_revive_acc:?}");
+    let e_revive_sb = h
+        .manage(
+            &op,
+            "task_review_send_back",
+            json!({ "task_id": tid, "run_id": r1, "review_generation": 1, "note": "stale revive" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e_revive_sb), "review_run_mismatch", "{e_revive_sb:?}");
+    assert_eq!(h.scalar_i64("SELECT COUNT(*) FROM event_log"), events_before);
+    assert_eq!(h.scalar_i64("SELECT COUNT(*) FROM task_comments"), comments_before);
+    assert_eq!(h.scalar_i64("SELECT COUNT(*) FROM message_index"), msgs_before);
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "waiting_review");
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 3);
+
+    // Exiting waiting_review again bumps generation (3 -> 4).
+    h.ok(&op, "task_update", json!({ "id": tid, "status": "open" })).await;
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 4);
+
+    // Re-dispatch keeps review_generation strictly monotonic on next finish (4 -> 5).
     let (r2, _, _) = h
         .run_to_finished(
             &op,
@@ -823,7 +878,75 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
         h.scalar_opt_str(&format!("SELECT waiting_review_run_id FROM tasks WHERE id = {tid}")).as_deref(),
         Some(r2.as_str())
     );
-    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 2);
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), 5);
+}
+
+#[tokio::test]
+async fn r2_without_evidence_does_not_inherit_r1_evidence_in_needs_you_or_drawer() {
+    let h = H::new();
+    h.register_node().await;
+    let op = h.operator_person();
+    let tid = h.routed_task("R2 null evidence isolation", None, json!({})).await;
+
+    // R1 finishes with evidence E1 (stored on both R1 and tasks.evidence_ref).
+    let (r1, item1, _) = h
+        .run_to_finished(
+            &op,
+            &h.co_owner(),
+            json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
+        )
+        .await;
+    let e1 = format!("node:{NODE}:{item1}");
+    assert_eq!(
+        h.scalar_opt_str(&format!("SELECT evidence_ref FROM tasks WHERE id = {tid}")).as_deref(),
+        Some(e1.as_str())
+    );
+
+    // Send back -> R2 runs and finishes, then simulate a run whose own
+    // dispatch_runs.evidence_ref is NULL while tasks.evidence_ref still holds E1
+    // (the exact condition where pending-review reads must NOT fall back to R1).
+    h.manage(
+        &op,
+        "task_review_send_back",
+        json!({ "task_id": tid, "run_id": r1, "review_generation": 1, "note": "rework without evidence" }),
+    )
+    .await
+    .unwrap();
+    let (r2, _, _) = h
+        .run_to_finished(
+            &op,
+            &h.co_owner(),
+            json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "prompt": "v2", "review_on_finish": true }),
+        )
+        .await;
+    h.sql(&format!(
+        "UPDATE dispatch_runs SET evidence_ref = NULL WHERE run_id = '{r2}'; \
+         UPDATE tasks SET evidence_ref = '{e1}' WHERE id = {tid};"
+    ));
+
+    // Task still carries R1's old evidence_ref, while R2's own evidence_ref is NULL.
+    assert_eq!(
+        h.scalar_opt_str(&format!("SELECT evidence_ref FROM tasks WHERE id = {tid}")).as_deref(),
+        Some(e1.as_str())
+    );
+    assert!(
+        h.scalar_opt_str(&format!("SELECT evidence_ref FROM dispatch_runs WHERE run_id = '{r2}'")).is_none()
+    );
+
+    // Defect #3: neither needs_you nor platform_object_get(kind="task").pending_review_run
+    // may fall back to R1's stale tasks.evidence_ref when R2 has no evidence.
+    let q = h.manage(&op, "needs_you", json!({})).await.unwrap();
+    let qrow = q["rows"].as_array().unwrap().iter().find(|r| r["kind"] == "task" && r["id"] == tid).unwrap();
+    assert_eq!(qrow["waiting_review_run_id"], r2);
+    assert!(qrow["evidence_ref"].is_null(), "needs_you must not show R1 evidence when R2 has none: {qrow}");
+
+    let obj = h.ok(&op, "platform_object_get", json!({ "kind": "task", "id": tid.to_string() })).await;
+    let pr = &obj["task"]["pending_review_run"];
+    assert_eq!(pr["run_id"], r2);
+    assert!(
+        pr["evidence_ref"].is_null(),
+        "pending_review_run.evidence_ref must be null when R2 has none: {pr}"
+    );
 }
 
 #[tokio::test]
@@ -1066,97 +1189,285 @@ async fn waiting_review_keeps_dependents_off_frontier_and_routine_active_until_a
     assert_ne!(fire3["task_id"].as_i64().unwrap(), parent);
 }
 
+fn git_cmd(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .expect("git must run");
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_test_repo(dir: &Path) {
+    git_cmd(dir, &["init", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    git_cmd(dir, &["add", "README.md"]);
+    git_cmd(dir, &["commit", "-m", "chore: init"]);
+}
+
+fn assert_owner_review_required(e: &UaError, expected_run_id: &str, ctx: &str) {
+    match e {
+        UaError::ConflictCode { reason_code, reason } => {
+            assert_eq!(
+                reason_code, "owner_review_required",
+                "{ctx}: unexpected code {reason_code:?} ({reason})"
+            );
+            assert!(
+                reason.contains(expected_run_id),
+                "{ctx}: expected run id {expected_run_id:?} in message {reason:?}"
+            );
+        }
+        other => panic!("{ctx}: expected ConflictCode(owner_review_required), got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
-    let h = H::new();
-    h.register_node().await;
-    let op = h.operator_person();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    init_test_repo(&ws);
+    let policy_path = tmp.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "version: 1\nenabled: true\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n",
+    )
+    .unwrap();
 
-    let tid = h.routed_task("Evidence lineage task", None, json!({})).await;
+    let mut cfg = Config::for_home(tmp.path());
+    cfg.workspace = Some(ws.clone());
+    cfg.policy_file = Some(policy_path);
+    cfg.human_identities = vec!["operator".into(), "co-owner".into()];
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.profiles.insert("co-owner".into(), "coordinator".into());
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    cfg.profiles.insert("lead-1".into(), "coordinator".into());
+    let hub = Hub::in_memory(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    let reg = builtin_registry();
 
-    // R1 finishes -> record its receipt_hash and check canonical recomputation.
-    let (r1, _, _) = h
-        .run_to_finished(
-            &op,
-            &h.co_owner(),
-            json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
-        )
-        .await;
-    let r1_hash_before = h.scalar_str(&format!(
-        "SELECT receipt_hash FROM dispatch_receipts WHERE run_id = '{r1}' ORDER BY id DESC LIMIT 1"
-    ));
-
-    // Recompute canonical receipt hash over the 9 dispatch_runs fields + 4 receipt fields
-    // (must remain invariant to review_on_finish / reviewer_user_id / reviewer_label columns).
-    let r1_for_read = r1.clone();
-    let recomputed: String = h
-        .hub
+    let op_uid: String = hub
         .db()
-        .read(move |c| {
-            let body: Value = c.query_row(
-                "SELECT run_id, fence, task_id, agent_label, state, evidence_ref, failure_reason, exit_code, \
-                 termination_outcome, source, reported_by, event_ulid, created_at \
-                 FROM dispatch_receipts WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
-                [&r1_for_read],
-                |r| {
-                    Ok(json!({
-                        "run_id": r.get::<_, String>(0)?,
-                        "fence": r.get::<_, i64>(1)?,
-                        "task_id": r.get::<_, i64>(2)?,
-                        "agent_label": r.get::<_, String>(3)?,
-                        "state": r.get::<_, String>(4)?,
-                        "evidence_ref": r.get::<_, Option<String>>(5)?,
-                        "failure_reason": r.get::<_, Option<String>>(6)?,
-                        "exit_code": r.get::<_, Option<i64>>(7)?,
-                        "termination_outcome": r.get::<_, Option<String>>(8)?,
-                        "source": r.get::<_, String>(9)?,
-                        "reported_by": r.get::<_, String>(10)?,
-                        "event_ulid": r.get::<_, Option<String>>(11)?,
-                        "created_at": r.get::<_, String>(12)?,
-                    }))
-                },
-            )?;
-            Ok(hex::encode(Sha256::digest(ua_core::canonical::to_string(&body).as_bytes())))
+        .read(|c| {
+            Ok(c.query_row("SELECT user_id FROM org_bootstrap WHERE label = 'operator'", [], |r| r.get(0))?)
         })
         .unwrap();
-    assert_eq!(
-        r1_hash_before, recomputed,
-        "dispatch_receipts hash must stay independent of new review columns"
-    );
+    let op =
+        Caller { kind: ActorKind::Human, ..person_session("operator", &op_uid, Profile::Coordinator, false) };
+    let co_owner = Caller { label: "co-owner".into(), ..owner_token() };
+    let dev = agent("builder-1");
+    let lead = Caller { profile: Profile::Coordinator, ..agent("lead-1") };
 
-    // Send back -> R2 finishes -> Accept.
-    h.manage(
+    reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub,
         &op,
-        "task_review_send_back",
-        json!({ "task_id": tid, "run_id": r1, "review_generation": 1, "note": "retry cleanly" }),
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/rework" } }),
     )
     .await
     .unwrap();
-    let (r2, _, _) = h
-        .run_to_finished(
-            &op,
-            &h.co_owner(),
-            json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "prompt": "v2", "review_on_finish": true }),
-        )
-        .await;
-    h.manage(&op, "task_review_accept", json!({ "task_id": tid, "run_id": r2, "review_generation": 3 }))
+
+    let tid = reg
+        .call(&hub, &op, "task_add", json!({ "title": "Evidence lineage rework task" }))
         .await
+        .unwrap()["id"]
+        .as_i64()
         .unwrap();
 
-    // R1 row and receipt hash stay completely immutable after rework + R2 + accept.
-    let r1_hash_after = h.scalar_str(&format!(
-        "SELECT receipt_hash FROM dispatch_receipts WHERE run_id = '{r1}' ORDER BY id DESC LIMIT 1"
-    ));
+    let wt_rel = format!(".worktrees/task-{tid}");
+    let branch = format!("task-{tid}");
+    reg.call(&hub, &dev, "git_worktree_add", json!({ "path": wt_rel, "branch": branch })).await.unwrap();
+    let wt = ws.join(&wt_rel);
+    let wt_rel_db = wt_rel.clone();
+    let branch_db = branch.clone();
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET branch = ?1, worktree_path = ?2 WHERE id = ?3",
+                (&branch_db, &wt_rel_db, tid),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Helper for gated dispatch_task under policy.
+    let dispatch_reviewed = |prompt: &str| {
+        let reg = &reg;
+        let hub = &hub;
+        let op = &op;
+        let co_owner = &co_owner;
+        let args = json!({
+            "task_id": tid, "agent": "builder-1", "prompt": prompt, "review_on_finish": true
+        });
+        async move {
+            let out = match reg.call(hub, op, "dispatch_task", args.clone()).await {
+                Ok(v) => v,
+                Err(UaError::ApprovalRequired { approval_id, .. }) => {
+                    reg.call(
+                        hub,
+                        co_owner,
+                        "approval_resolve",
+                        json!({ "id": approval_id, "decision": "approve" }),
+                    )
+                    .await
+                    .unwrap();
+                    reg.call(hub, op, "dispatch_task", args).await.unwrap()
+                }
+                Err(e) => panic!("dispatch_task failed unexpectedly: {e:?}"),
+            };
+            out["run_id"].as_str().unwrap().to_string()
+        }
+    };
+
+    // R1: commit c1, record deliverable revision 1 bound to live R1, finish R1 -> waiting_review.
+    let r1 = dispatch_reviewed("attempt v1").await;
+    std::fs::write(wt.join("widget.txt"), "v1\n").unwrap();
+    git_cmd(&wt, &["add", "widget.txt"]);
+    git_cmd(&wt, &["commit", "-m", "feat: widget v1"]);
+    let c1 = git_cmd(&wt, &["rev-parse", "HEAD"]);
+    let deliv = reg
+        .call(&hub, &dev, "deliverable_create", json!({ "task_id": tid, "title": "widget" }))
+        .await
+        .unwrap();
+    let deliv_id = deliv["deliverable"]["id"].as_i64().unwrap();
+    reg.call(
+        &hub,
+        &dev,
+        "deliverable_revise",
+        json!({ "deliverable_id": deliv_id, "commit": c1, "summary": "r1 draft", "run_id": r1 }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &dev,
+        "dispatch_report_self",
+        json!({ "state": "finished", "run_id": r1, "fence": 1, "evidence": c1 }),
+    )
+    .await
+    .unwrap();
+
+    let r1_read = r1.clone();
+    let (r1_hash_before, r1_recomputed): (String, String) = hub
+        .db()
+        .read(move |c| {
+            let (stored, body): (String, Value) = c.query_row(
+                "SELECT receipt_hash, json_object( \
+                   'run_id', run_id, 'fence', fence, 'task_id', task_id, 'agent_label', agent_label, \
+                   'state', state, 'evidence_ref', evidence_ref, 'failure_reason', failure_reason, \
+                   'exit_code', exit_code, 'termination_outcome', termination_outcome, 'source', source, \
+                   'reported_by', reported_by, 'event_ulid', event_ulid, 'created_at', created_at \
+                 ) FROM dispatch_receipts WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+                [&r1_read],
+                |r| {
+                    let stored: String = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    Ok((stored, serde_json::from_str(&raw).unwrap()))
+                },
+            )?;
+            Ok((stored, hex::encode(Sha256::digest(ua_core::canonical::to_string(&body).as_bytes()))))
+        })
+        .unwrap();
+    assert_eq!(
+        r1_hash_before, r1_recomputed,
+        "dispatch_receipts hash must stay independent of new review columns"
+    );
+
+    // Send back R1 -> run R2 -> commit c2 + revision 2 + policy authorization -> finish R2 -> Accept -> Merge!
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({
+            "action": "task_review_send_back",
+            "params": { "task_id": tid, "run_id": r1, "review_generation": 1, "note": "retry cleanly" }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let r2 = dispatch_reviewed("attempt v2").await;
+    assert_ne!(r1, r2);
+    std::fs::write(wt.join("widget.txt"), "v2\n").unwrap();
+    git_cmd(&wt, &["add", "widget.txt"]);
+    git_cmd(&wt, &["commit", "-m", "feat: widget v2"]);
+    let c2 = git_cmd(&wt, &["rev-parse", "HEAD"]);
+    reg.call(
+        &hub,
+        &dev,
+        "deliverable_revise",
+        json!({ "deliverable_id": deliv_id, "commit": c2, "summary": "r2 fixed", "run_id": r2 }),
+    )
+    .await
+    .unwrap();
+    let authz = reg
+        .call(
+            &hub,
+            &op,
+            "policy_authorization_record",
+            json!({ "repo": "acme/rework", "head_sha": c2, "task_id": tid, "policy_ref": "release-v1" }),
+        )
+        .await
+        .unwrap();
+    let authz_id = authz["authorization"]["id"].as_i64().unwrap();
+    assert_eq!(authz["authorization"]["run_id"], r2);
+    assert_eq!(authz["authorization"]["attempt"], 1);
+    assert_eq!(authz["authorization"]["fence"], 1);
+
+    reg.call(
+        &hub,
+        &dev,
+        "dispatch_report_self",
+        json!({ "state": "finished", "run_id": r2, "fence": 1, "evidence": c2 }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({
+            "action": "task_review_accept",
+            "params": { "task_id": tid, "run_id": r2, "review_generation": 3 }
+        }),
+    )
+    .await
+    .unwrap();
+    let merged = reg
+        .call(&hub, &lead, "git_merge_task", json!({ "task_id": tid, "policy_authorization_id": authz_id }))
+        .await
+        .unwrap();
+    assert_eq!(merged["success"], true);
+
+    // R1 row and receipt hash stay completely immutable after rework + R2 + accept + merge.
+    let r1_read_after = r1.clone();
+    let r1_hash_after: String = hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT receipt_hash FROM dispatch_receipts WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+                [&r1_read_after],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(r1_hash_before, r1_hash_after);
 
-    // Export a signed v5 evidence bundle and verify cleanly (including egress schema for agent.task.review_sent_back).
+    // Export a signed v5 hub bundle and verify STRICT (`require_proven_match = true`).
     let sk = SigningKey::from_bytes(&[7u8; 32]);
     let key_id = "test-review-key";
     let pk = hex::encode(sk.verifying_key().to_bytes());
     let now = ua_core::time::now();
     let cp_id = "cp-task-review-v5";
-    h.hub
-        .db()
+    hub.db()
         .write(|tx| {
             key_add(tx, key_id, &pk, "operator", None)?;
             let (seq, hash): (i64, String) =
@@ -1188,8 +1499,7 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
 
     let out_dir = tempfile::tempdir().unwrap();
     let bundle_dir = out_dir.path().join("bundle-v5");
-    h.hub
-        .db()
+    hub.db()
         .read(|c| {
             export_bundle(
                 c,
@@ -1207,7 +1517,6 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
         })
         .unwrap();
 
-    // Sign bundle offline and verify with verify_bundle_dir.
     let cp_path = bundle_dir.join("ledger/checkpoint.json");
     let mut cp_file: BundleCheckpointFile =
         serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
@@ -1232,6 +1541,369 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
     }
 
     let trust = BundleVerifyTrust::from_anchor(TrustAnchor { key_id: key_id.into(), public_key: pk });
-    let report = verify_bundle_dir(&bundle_dir, &trust).unwrap();
-    assert!(report.ok, "v5 bundle with rework must verify cleanly: {report:?}");
+    let report = verify_bundle_dir_with_options(
+        &bundle_dir,
+        &trust,
+        MAX_BUNDLE_FILE_BYTES,
+        MAX_BUNDLE_TOTAL_BYTES,
+        true,
+    )
+    .unwrap();
+    assert!(report.ok && report.exit_code == 0, "v5 strict bundle verify after rework failed: {report:?}");
+    let pt = report.policy_trace.expect("policy_trace");
+    let at = report.attempt_trace.expect("attempt_trace");
+    assert_eq!(pt.result, TraceResult::ProvenMatch);
+    assert_eq!(at.result, TraceResult::ProvenMatch);
+    assert!(at.independently_verified);
+    assert_eq!(at.run_id.as_deref(), Some(r2.as_str()));
+    assert_eq!(at.attempt, Some(1));
+    assert_eq!(at.fence, Some(1));
+
+    // Verify artifacts/index.json preserves BOTH R1's revision binding and R2's released binding.
+    let artifacts_index: Value =
+        serde_json::from_slice(&std::fs::read(bundle_dir.join("artifacts/index.json")).unwrap()).unwrap();
+    let entries = artifacts_index.as_array().expect("artifacts/index.json top-level array");
+    let rev1 = entries.iter().find(|e| e["revision"] == 1).expect("rev1 in artifacts/index.json");
+    assert_eq!(rev1["run_id"], r1);
+    assert_eq!(rev1["attempt"], 1);
+    assert_eq!(rev1["release_status"], "unreleased");
+    let rev2 = entries.iter().find(|e| e["revision"] == 2).expect("rev2 in artifacts/index.json");
+    assert_eq!(rev2["run_id"], r2);
+    assert_eq!(rev2["attempt"], 1);
+    assert_eq!(rev2["recorded_run_id"], r2);
+    assert_eq!(rev2["recorded_attempt"], 1);
+    assert_eq!(rev2["recorded_fence"], 1);
+}
+
+#[tokio::test]
+async fn agent_cannot_close_or_claim_during_review_on_finish_or_pending_review() {
+    let h = H::new();
+    h.register_node().await;
+    let op = h.operator_person();
+
+    // (a) InFlight: worker cannot close/cancel a review_on_finish task, but CAN append notes & evidence.
+    let tid = h.routed_task("Mid-run agent guard", None, json!({})).await;
+    let args = json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true });
+    let aid = match h.err(&op, "dispatch_task", args.clone()).await {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    h.ok(&h.co_owner(), "approval_resolve", json!({ "id": aid, "decision": "approve" })).await;
+    let launched = h.ok(&op, "dispatch_task", args).await;
+    let r1 = launched["run_id"].as_str().unwrap().to_string();
+    let item_id = launched["item_id"].as_str().unwrap().to_string();
+    let claimed = h.ok(&agent("builder-1"), "node_claim", json!({ "node": NODE })).await;
+    assert_eq!(claimed["item"]["item_id"], item_id);
+
+    let events_in_flight = h.scalar_i64("SELECT COUNT(*) FROM event_log");
+    for bad_status in ["done", "cancelled"] {
+        let e = h.err(&agent("builder-1"), "task_update", json!({ "id": tid, "status": bad_status })).await;
+        assert_owner_review_required(&e, &r1, &format!("in-flight status={bad_status}"));
+    }
+    assert_eq!(h.scalar_i64("SELECT COUNT(*) FROM event_log"), events_in_flight);
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "doing");
+
+    // Non-person task_delete on an InFlight task is also refused.
+    let e_del_inflight = h.err(&agent("builder-1"), "task_delete", json!({ "id": tid })).await;
+    assert_owner_review_required(&e_del_inflight, &r1, "in-flight task_delete");
+    assert_eq!(h.scalar_i64(&format!("SELECT COUNT(*) FROM tasks WHERE id = {tid}")), 1);
+
+    // Worker can still report progress (notes + evidence_ref) without changing status to terminal.
+    h.ok(
+        &agent("builder-1"),
+        "task_update",
+        json!({ "id": tid, "append_note": "progress note", "evidence_ref": "pr#999" }),
+    )
+    .await;
+
+    // Run finishes cleanly -> enters waiting_review with r1 bound as promised.
+    h.ok(
+        &agent("builder-1"),
+        "node_receipt",
+        json!({ "node": NODE, "item_id": item_id, "receipt": { "status": "finished", "attempt": 1 } }),
+    )
+    .await;
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "waiting_review");
+    assert_eq!(
+        h.scalar_opt_str(&format!("SELECT waiting_review_run_id FROM tasks WHERE id = {tid}")).as_deref(),
+        Some(r1.as_str())
+    );
+
+    // (b) Pending: agent status changes, next_owner, waiting_on, archived=true, task_claim
+    // (both with live claim lease and after lease expiry), and task_delete ALL refuse with zero mutation.
+    let gen_before = h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}"));
+    let events_pending = h.scalar_i64("SELECT COUNT(*) FROM event_log");
+    for st in ["done", "cancelled", "open", "doing", "blocked", "waiting_review"] {
+        let e = h.err(&agent("builder-1"), "task_update", json!({ "id": tid, "status": st })).await;
+        assert_owner_review_required(&e, &r1, &format!("pending status={st}"));
+    }
+    for (label, payload) in [
+        ("next_owner=builder-2", json!({ "id": tid, "next_owner": "builder-2" })),
+        ("next_owner=clear", json!({ "id": tid, "next_owner": "" })),
+        ("waiting_on=other", json!({ "id": tid, "waiting_on": "other" })),
+        ("waiting_on=clear", json!({ "id": tid, "waiting_on": "" })),
+        ("archived=true", json!({ "id": tid, "archived": true })),
+    ] {
+        let e = h.err(&agent("builder-1"), "task_update", payload).await;
+        assert_owner_review_required(&e, &r1, &format!("pending {label}"));
+    }
+    // task_claim refused while worker lease is live AND after worker lease expires.
+    let e_claim_live = h.err(&agent("builder-2"), "task_claim", json!({ "id": tid })).await;
+    assert_owner_review_required(&e_claim_live, &r1, "pending task_claim (live lease)");
+    h.sql(&format!("UPDATE tasks SET lock_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = {tid};"));
+    let e_claim_expired = h.err(&agent("builder-2"), "task_claim", json!({ "id": tid })).await;
+    assert_owner_review_required(&e_claim_expired, &r1, "pending task_claim (expired lease)");
+
+    // (g) Non-person task_delete on pending-review task refused.
+    let e_del_pending = h.err(&agent("builder-1"), "task_delete", json!({ "id": tid })).await;
+    assert_owner_review_required(&e_del_pending, &r1, "pending task_delete");
+
+    assert_eq!(h.scalar_i64("SELECT COUNT(*) FROM event_log"), events_pending);
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "waiting_review");
+    assert_eq!(
+        h.scalar_opt_str(&format!("SELECT next_owner FROM tasks WHERE id = {tid}")).as_deref(),
+        Some("operator")
+    );
+    assert!(h.scalar_opt_str(&format!("SELECT archived_at FROM tasks WHERE id = {tid}")).is_none());
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), gen_before);
+
+    // (c) Worker can still append a note and update evidence_ref on a pending-review task;
+    // status, review_generation, next_owner, and waiting_review_run_id stay untouched.
+    h.ok(
+        &agent("builder-1"),
+        "task_update",
+        json!({ "id": tid, "append_note": "follow-up detail", "evidence_ref": "pr#1000" }),
+    )
+    .await;
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "waiting_review");
+    assert_eq!(h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")), gen_before);
+    assert_eq!(
+        h.scalar_opt_str(&format!("SELECT waiting_review_run_id FROM tasks WHERE id = {tid}")).as_deref(),
+        Some(r1.as_str())
+    );
+    assert_eq!(
+        h.scalar_opt_str(&format!("SELECT next_owner FROM tasks WHERE id = {tid}")).as_deref(),
+        Some("operator")
+    );
+
+    // (g) Subtree guard: non-person task_delete on a parent whose child is InFlight or Pending refuses.
+    let parent = h.ok(&agent("builder-1"), "task_add", json!({ "title": "Parent of reviewed child" })).await
+        ["id"]
+        .as_i64()
+        .unwrap();
+    let child = h
+        .ok(&agent("builder-1"), "task_add", json!({ "title": "Reviewed child", "parent_id": parent }))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    h.sql(&format!("UPDATE tasks SET worktree_path = '/srv/work/widget' WHERE id = {child};"));
+    let child_args =
+        json!({ "task_id": child, "agent": "builder-1", "node": NODE, "review_on_finish": true });
+    let child_aid = match h.err(&op, "dispatch_task", child_args.clone()).await {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    h.ok(&h.co_owner(), "approval_resolve", json!({ "id": child_aid, "decision": "approve" })).await;
+    let child_launch = h.ok(&op, "dispatch_task", child_args).await;
+    let child_run = child_launch["run_id"].as_str().unwrap().to_string();
+    let child_item = child_launch["item_id"].as_str().unwrap().to_string();
+    h.ok(&agent("builder-1"), "node_claim", json!({ "node": NODE })).await;
+
+    // Parent delete refused while child is InFlight.
+    let e_parent_inflight = h.err(&agent("builder-1"), "task_delete", json!({ "id": parent })).await;
+    assert_owner_review_required(&e_parent_inflight, &child_run, "parent task_delete (child in-flight)");
+    assert_eq!(h.scalar_i64(&format!("SELECT COUNT(*) FROM tasks WHERE id IN ({parent}, {child})")), 2);
+
+    // Finish child -> child enters Pending; parent delete still refused for non-person.
+    h.ok(
+        &agent("builder-1"),
+        "node_receipt",
+        json!({ "node": NODE, "item_id": child_item, "receipt": { "status": "finished", "attempt": 1 } }),
+    )
+    .await;
+    let e_parent_pending = h.err(&agent("builder-1"), "task_delete", json!({ "id": parent })).await;
+    assert_owner_review_required(&e_parent_pending, &child_run, "parent task_delete (child pending)");
+    assert_eq!(h.scalar_i64(&format!("SELECT COUNT(*) FROM tasks WHERE id IN ({parent}, {child})")), 2);
+
+    // Verified person keeps task_delete escape hatch on the subtree.
+    let del_ok = h.ok(&op, "task_delete", json!({ "id": parent })).await;
+    assert_eq!(del_ok["deleted"], true);
+    assert_eq!(del_ok["children_deleted"], 1);
+
+    // (d) Verified person keeps manual task_update escape hatch (clears waiting_review_run_id & bumps gen).
+    h.ok(&op, "task_update", json!({ "id": tid, "status": "done" })).await;
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "done");
+    assert!(h.scalar_opt_str(&format!("SELECT waiting_review_run_id FROM tasks WHERE id = {tid}")).is_none());
+    assert_eq!(
+        h.scalar_i64(&format!("SELECT review_generation FROM tasks WHERE id = {tid}")),
+        gen_before + 1
+    );
+
+    // (f) Tasks WITHOUT review_on_finish remain unchanged: agent can close mid-run.
+    let plain_tid = h.routed_task("Plain non-review task", None, json!({})).await;
+    let plain_args = json!({ "task_id": plain_tid, "agent": "builder-1", "node": NODE });
+    let plain_aid = match h.err(&agent("builder-1"), "dispatch_task", plain_args.clone()).await {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    h.ok(&owner_token(), "approval_resolve", json!({ "id": plain_aid, "decision": "approve" })).await;
+    let plain_launch = h.ok(&agent("builder-1"), "dispatch_task", plain_args).await;
+    let plain_item = plain_launch["item_id"].as_str().unwrap().to_string();
+    h.ok(&agent("builder-1"), "node_claim", json!({ "node": NODE })).await;
+    h.ok(&agent("builder-1"), "task_update", json!({ "id": plain_tid, "status": "done" })).await;
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {plain_tid}")), "done");
+    h.ok(
+        &agent("builder-1"),
+        "node_receipt",
+        json!({ "node": NODE, "item_id": plain_item, "receipt": { "status": "finished", "attempt": 1 } }),
+    )
+    .await;
+
+    // (e) Manual waiting_review with no bound run stays claimable by an agent.
+    let manual_wr = h
+        .routed_task(
+            "Manual waiting_review without review_on_finish",
+            None,
+            json!({ "status": "waiting_review" }),
+        )
+        .await;
+    let claimed_wr = h.ok(&agent("builder-2"), "task_claim", json!({ "id": manual_wr })).await;
+    assert_eq!(claimed_wr["claimed"], true);
+}
+
+#[tokio::test]
+async fn pre_migration_dispatch_receipt_hash_survives_v8_schema_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pre_v8.db");
+
+    // 1. Open a real SQLite DB with every schema part BEFORE `dispatch.v8.review_on_finish`.
+    let pre_parts: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != ua_store::task_review::TASK_REVIEW_PART.name)
+        .collect();
+    let pre_db = ua_store::Db::open(&db_path, &pre_parts).unwrap();
+
+    // Confirm none of the v8 columns exist in the pre-migration schema.
+    let (has_rof_pre, has_wrr_pre): (bool, bool) = pre_db
+        .read(|c| {
+            let mut s1 = c.prepare("PRAGMA table_info(dispatch_runs)")?;
+            let rof = s1
+                .query_map([], |r| r.get::<_, String>(1))?
+                .any(|col| col.as_deref() == Ok("review_on_finish"));
+            let mut s2 = c.prepare("PRAGMA table_info(tasks)")?;
+            let wrr = s2
+                .query_map([], |r| r.get::<_, String>(1))?
+                .any(|col| col.as_deref() == Ok("waiting_review_run_id"));
+            Ok((rof, wrr))
+        })
+        .unwrap();
+    assert!(!has_rof_pre, "pre-v8 dispatch_runs must not have review_on_finish");
+    assert!(!has_wrr_pre, "pre-v8 tasks must not have waiting_review_run_id");
+
+    // Record a settled pre-v8 task, dispatch_runs row, and dispatch_receipts row
+    // using the exact pre-v8 columns and canonical receipt_hash projection.
+    let pre_run_id = "run-pre-v8-0001";
+    let ts = "2026-12-01T12:00:00+00:00";
+    let pre_body = json!({
+        "run_id": pre_run_id,
+        "fence": 1,
+        "task_id": 1,
+        "agent_label": "builder-1",
+        "state": "finished",
+        "evidence_ref": "pr#pre-v8",
+        "failure_reason": Value::Null,
+        "exit_code": 0,
+        "termination_outcome": Value::Null,
+        "source": "self_report",
+        "reported_by": "builder-1",
+        "event_ulid": "01JPRE80000000000000000001",
+        "created_at": ts,
+    });
+    let pre_hash = hex::encode(Sha256::digest(ua_core::canonical::to_string(&pre_body).as_bytes()));
+    let pre_hash_ins = pre_hash.clone();
+    pre_db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, status, priority, project, domain, lane, \
+                 created_at, updated_at, completed_at, evidence_ref) \
+                 VALUES (1, 'default', 'Pre-v8 receipt task', 'done', 'med', 'default', 'general', 'default', \
+                 ?1, ?1, ?1, 'pr#pre-v8')",
+                [ts],
+            )?;
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, org_id, task_id, agent_label, state, actor, \
+                 attempt, fence, evidence_ref, exit_code, created_at, updated_at, ended_at) \
+                 VALUES (?1, 'default', 1, 'builder-1', 'finished', 'operator', 1, 1, 'pr#pre-v8', 0, ?2, ?2, ?2)",
+                [pre_run_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO dispatch_receipts (run_id, org_id, fence, task_id, agent_label, state, \
+                 source, reported_by, evidence_ref, exit_code, event_ulid, receipt_hash, created_at) \
+                 VALUES (?1, 'default', 1, 1, 'builder-1', 'finished', 'self_report', 'builder-1', \
+                 'pr#pre-v8', 0, '01JPRE80000000000000000001', ?2, ?3)",
+                [pre_run_id, pre_hash_ins.as_str(), ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(pre_db);
+
+    // 2. Upgrade the exact same SQLite file with all current parts (applying `dispatch.v8.review_on_finish`).
+    let post_db = ua_store::Db::open(&db_path, &ua_tools::schema_parts()).unwrap();
+    let (stored_after, recomputed_after, rof_default, rev_uid, wrr, rev_gen): (
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = post_db
+        .read(move |c| {
+            let (rof, ruid): (i64, Option<String>) = c.query_row(
+                "SELECT review_on_finish, reviewer_user_id FROM dispatch_runs WHERE run_id = ?1",
+                [pre_run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (wrr, rg): (Option<String>, i64) = c.query_row(
+                "SELECT waiting_review_run_id, review_generation FROM tasks WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (stored, body): (String, Value) = c.query_row(
+                "SELECT receipt_hash, json_object( \
+                   'run_id', run_id, 'fence', fence, 'task_id', task_id, 'agent_label', agent_label, \
+                   'state', state, 'evidence_ref', evidence_ref, 'failure_reason', failure_reason, \
+                   'exit_code', exit_code, 'termination_outcome', termination_outcome, 'source', source, \
+                   'reported_by', reported_by, 'event_ulid', event_ulid, 'created_at', created_at \
+                 ) FROM dispatch_receipts WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+                [pre_run_id],
+                |r| {
+                    let stored: String = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    Ok((stored, serde_json::from_str(&raw).unwrap()))
+                },
+            )?;
+            let recomputed = hex::encode(Sha256::digest(ua_core::canonical::to_string(&body).as_bytes()));
+            Ok((stored, recomputed, rof, ruid, wrr, rg))
+        })
+        .unwrap();
+    assert_eq!(rof_default, 0);
+    assert!(rev_uid.is_none());
+    assert!(wrr.is_none());
+    assert_eq!(rev_gen, 0);
+    assert_eq!(stored_after, pre_hash);
+    assert_eq!(
+        recomputed_after, pre_hash,
+        "pre-v8 dispatch_receipts row must verify identically after upgrade"
+    );
+
+    // Upgraded Hub reads the pre-v8 run cleanly via run_get.
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    let post_hub = Hub::new(cfg, post_db);
+    let reg = builtin_registry();
+    let got = reg.call(&post_hub, &owner_token(), "run_get", json!({ "run_id": pre_run_id })).await.unwrap();
+    assert_eq!(got["run"]["review_on_finish"], false);
+    assert_eq!(got["run"]["task_run_index"], 1);
+    assert_eq!(got["run"]["task_run_count"], 1);
 }

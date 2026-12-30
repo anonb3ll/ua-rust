@@ -310,11 +310,11 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
                 ? ` · reviewer: ${task.pending_review_run.reviewer_label}`
                 : ""}
             </p>
-            {(task.pending_review_run?.evidence_ref ?? task.evidence_ref) && (
+            {task.pending_review_run?.evidence_ref && (
               <p className="mt-2 text-xs">
                 <span className="text-muted">Evidence: </span>
                 <code className="wrap-anywhere">
-                  {task.pending_review_run?.evidence_ref ?? task.evidence_ref}
+                  {task.pending_review_run.evidence_ref}
                 </code>
               </p>
             )}

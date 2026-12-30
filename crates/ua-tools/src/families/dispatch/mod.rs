@@ -623,6 +623,12 @@ fn settle_task(tx: &WriteTx<'_>, run: &Run, state: &str, evidence: Option<&str>)
                     run.run_id, run.task_id
                 ))
             })?;
+            let note = format!(
+                "[dispatch] run {} finished (fence {}, awaiting review): {}",
+                run.run_id,
+                run.fence,
+                evidence.unwrap_or("no evidence")
+            );
             ua_store::task_review::enter_waiting_review(
                 tx,
                 org,
@@ -630,6 +636,7 @@ fn settle_task(tx: &WriteTx<'_>, run: &Run, state: &str, evidence: Option<&str>)
                 &run.run_id,
                 reviewer_label,
                 evidence,
+                &note,
                 &revision,
             )?;
             return Ok(());

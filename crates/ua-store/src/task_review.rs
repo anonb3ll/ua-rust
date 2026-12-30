@@ -179,17 +179,71 @@ pub fn clear_waiting_review_on_dispatch(tx: &WriteTx<'_>, org_id: &str, task_id:
     Ok(())
 }
 
-/// Atomically transition a task into `waiting_review` when a `review_on_finish`
-/// run finishes.
-///
-/// Leaves `completed_at = NULL`, binds `waiting_review_run_id = run_id`,
-/// increments `review_generation`, sets `next_owner` to `reviewer_label`
-/// (never the worker from A2), updates `evidence_ref` when `evidence` is
-/// present (so rework run R2's evidence replaces R1's), and appends the
+/// Whether a task currently holds an active `review_on_finish` gate that bars
+/// non-person callers from closing, deleting, changing review status/ownership,
+/// or claiming a pending review (`#3468` R1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewHold {
+    /// A finished `review_on_finish = 1` run is awaiting owner review
+    /// (`tasks.status = 'waiting_review' AND tasks.waiting_review_run_id IS NOT NULL`).
+    /// Manual `waiting_review` rows with no bound run are NOT `Pending`.
+    Pending { run_id: String },
+    /// A live `review_on_finish = 1` run is executing (`tasks.current_run_id`
+    /// points at a `dispatch_runs` row with `review_on_finish = 1`).
+    InFlight { run_id: String },
+}
+
+/// Check whether `task_id` in `org_id` currently has a pending finished-run
+/// review (`Pending`) or a live `review_on_finish = 1` run (`InFlight`).
+pub fn owner_review_state(conn: &Connection, org_id: &str, task_id: i64) -> UaResult<Option<ReviewHold>> {
+    type HoldRow = (String, Option<String>, Option<String>, Option<i64>);
+    let row: Option<HoldRow> = conn
+        .query_row(
+            "SELECT t.status, t.waiting_review_run_id, t.current_run_id, r.review_on_finish \
+             FROM tasks t \
+             LEFT JOIN dispatch_runs r ON r.org_id = t.org_id AND r.run_id = t.current_run_id \
+             WHERE t.id = ?1 AND t.org_id = ?2",
+            params![task_id, org_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((status, waiting_run_id, current_run_id, current_review_on_finish)) = row else {
+        return Ok(None);
+    };
+    if status == "waiting_review"
+        && let Some(run_id) = waiting_run_id
+    {
+        return Ok(Some(ReviewHold::Pending { run_id }));
+    }
+    if current_review_on_finish == Some(1)
+        && let Some(run_id) = current_run_id
+    {
+        return Ok(Some(ReviewHold::InFlight { run_id }));
+    }
+    Ok(None)
+}
+
+/// Return the first `(task_id, ReviewHold)` among `task_ids` in `org_id`,
+/// used to guard subtree operations such as `task_delete` (`#3468` R1).
+pub fn owner_review_state_in_tasks(
+    conn: &Connection,
+    org_id: &str,
+    task_ids: &[i64],
+) -> UaResult<Option<(i64, ReviewHold)>> {
+    for &task_id in task_ids {
+        if let Some(hold) = owner_review_state(conn, org_id, task_id)? {
+            return Ok(Some((task_id, hold)));
+        }
+    }
+    Ok(None)
+}
+
 /// Transition a non-terminal task to `waiting_review` when a `review_on_finish`
-/// run finishes cleanly: leaves `completed_at` and `tasks.notes` untouched,
-/// records `waiting_review_run_id`, bumps `review_generation` and
-/// `ownership_generation`, sets `next_owner` to `reviewer_label`, and sets
+/// run finishes cleanly: leaves `completed_at` untouched, records
+/// `waiting_review_run_id`, bumps `review_generation` and `ownership_generation`,
+/// sets `next_owner` to `reviewer_label` (never the worker from A2), updates
+/// `evidence_ref` when `evidence` is present, appends the awaiting-review note
+/// to `tasks.notes` (matching the non-review finish path), and sets
 /// `waiting_on`. Returns the new `review_generation` if the task row was updated.
 #[allow(clippy::too_many_arguments)]
 pub fn enter_waiting_review(
@@ -199,6 +253,7 @@ pub fn enter_waiting_review(
     run_id: &str,
     reviewer_label: &str,
     evidence: Option<&str>,
+    note: &str,
     updated_at: &str,
 ) -> UaResult<Option<i64>> {
     let waiting_on = format!("review of finished run {run_id}");
@@ -211,9 +266,10 @@ pub fn enter_waiting_review(
             next_owner = ?5, \
             ownership_generation = ownership_generation + 1, \
             waiting_on = ?6, \
-            evidence_ref = COALESCE(?7, evidence_ref) \
+            evidence_ref = COALESCE(?7, evidence_ref), \
+            notes = CASE WHEN notes IS NULL OR notes = '' THEN ?8 ELSE notes || char(10) || ?8 END \
          WHERE id = ?1 AND org_id = ?2 AND status NOT IN ('done', 'cancelled')",
-        params![task_id, org_id, updated_at, run_id, reviewer_label, waiting_on, evidence],
+        params![task_id, org_id, updated_at, run_id, reviewer_label, waiting_on, evidence, note],
     )?;
     if changed == 0 {
         return Ok(None);
@@ -228,7 +284,7 @@ pub fn enter_waiting_review(
 
 /// Compute `(task_run_index, task_run_count)` (1-based position of each
 /// `dispatch_runs` row among all runs for its `task_id` in `org_id`, ordered
-/// by `created_at ASC, run_id ASC`) for the requested `run_ids`.
+/// by `created_at ASC, rowid ASC`) for the requested `run_ids`.
 pub fn task_run_counts(
     conn: &Connection,
     org_id: &str,

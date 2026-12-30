@@ -201,8 +201,11 @@ fn task_rows(c: &Connection, caller: &Caller, limit: i64) -> UaResult<Source> {
             } else {
                 (None, None)
             };
+            // For a pending run review, expose strictly the pending run's own
+            // `evidence_ref` (null when none) so a prior run's `tasks.evidence_ref`
+            // never shadows a rework run that reported no evidence.
             let effective_evidence = if is_pending_review {
-                t.pending_run_evidence_ref.as_deref().or(t.evidence_ref.as_deref())
+                t.pending_run_evidence_ref.as_deref()
             } else {
                 t.evidence_ref.as_deref()
             };

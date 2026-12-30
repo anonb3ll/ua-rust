@@ -191,7 +191,7 @@ fn review_binding(
         )
         .optional()?
         .ok_or_else(|| UaError::denied("review_required", "the task workflow must be in review"))?;
-    check_release_completion(tx, org, task_id, task)?;
+    check_release_completion(tx, org, task_id, task, ua_org::authz::person(&ctx.caller))?;
     let generation = int_field(task, "ownership_generation")
         .ok_or_else(|| UaError::internal("task ownership generation is missing"))?;
     Ok((workflow_revision, generation))
@@ -406,7 +406,13 @@ async fn release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult<Value> {
                     vec![("stage", rusqlite::types::Value::Text("done".into()))],
                     Some(r.workflow_revision),
                 )?;
-                complete_after_release(tx, org, task_id, &ctx.caller.label)?;
+                complete_after_release(
+                    tx,
+                    org,
+                    task_id,
+                    &ctx.caller.label,
+                    ua_org::authz::person(&ctx.caller),
+                )?;
             }
             if !published {
                 let bytes = r

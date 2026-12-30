@@ -771,3 +771,42 @@ it("shows the pending review banner in TaskDrawer with R2 evidence and bound Acc
   );
   expect(await within(dialog).findByText(/Accepted\. Task marked done\./i)).toBeTruthy();
 });
+
+it("does not display prior run task.evidence_ref inside TaskDrawer pending review banner when pending_review_run has no evidence", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            evidence_ref: "pr#1@old-r1",
+            waiting_review_run_id: "run-1-r2",
+            review_generation: 3,
+            pending_review_run: {
+              run_id: "run-1-r2",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T10:00:00Z",
+              evidence_ref: null,
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 2,
+              task_run_count: 2,
+            },
+          }),
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+
+  open({ task: 1 });
+  expect(await screen.findByText(/run 2 of 2/i)).toBeTruthy();
+  const banner = screen.getByRole("region", { name: "Pending run review" });
+  expect(within(banner).queryByText("pr#1@old-r1")).toBeNull();
+});

@@ -241,6 +241,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_store::org::APPROVER_PROFILE_PART.name,
             ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name,
             ua_tools::families::code::V7_SCHEMA.name,
+            ua_store::task_review::TASK_REVIEW_PART.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");
