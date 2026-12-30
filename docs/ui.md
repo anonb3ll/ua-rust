@@ -151,13 +151,14 @@ UI prints JSON.
   tasks, `"doing"` text/age, and activity), claimed `doing` tasks, open
   questions (`coordination_manage` `question_list`) and pending approvals
   (`approval_pending`) linked to `/ui/app/approvals`, newest finished run or
-  completed task (`run_list`, compact `task_list`), and direct live-node
-  startability (`node_list`: `ua can start this agent` only when the agent owns
-  a live node advertising runnable backends, otherwise `started by hand /
-  unknown`), with active or waiting agents first, offline agents without work
-  folded under one disclosure line, explicit partial-failure alerts that never
-  mark an agent free when a read fails, SSE live refresh over
-  `/api/events/stream`, and a reserved placeholder per agent for A2 actions
+  7-day completed task (`run_list`, compact `task_list` in its own longer-lived
+  query), and direct live-node startability (`node_list`: `ua can start this
+  agent` only when the agent owns a live node advertising runnable backends,
+  otherwise `started by hand / unknown`), with active or waiting agents first,
+  `free` shown only for online or startable agents (`not running` otherwise),
+  offline agents without work folded under one disclosure line, explicit
+  partial-failure and truncation alerts that never mark an agent free or show a
+  truncated task page as newest, and SSE live refresh over `/api/events/stream`
   (classic `/ui/agents` remains available as fallback).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,

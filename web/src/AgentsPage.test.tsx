@@ -70,10 +70,19 @@ function defaultAnswer(tool: string, args: Record<string, unknown>): [number, un
           },
           {
             label: "builder-2",
-            status: "idle",
+            status: "online",
             kind: "executor",
             host: "worker-a",
-            last_seen: "2026-12-30T01:30:00Z",
+            last_seen: "2026-12-30T01:39:30Z",
+            open_sessions: 0,
+            active_tasks: 0,
+          },
+          {
+            label: "builder-stale",
+            status: "stale",
+            kind: "executor",
+            host: "worker-a",
+            last_seen: "2026-12-29T18:00:00Z",
             open_sessions: 0,
             active_tasks: 0,
           },
@@ -340,12 +349,14 @@ it("joins roster, sessions, waits, last results, startability, and A2 placeholde
   expect(within(card1).getByRole("link", { name: "#41" }).getAttribute("href")).toBe(
     "/ui/app/work?task=41",
   );
-  // Dedicated A2 placeholder exists with zero action buttons inside the card.
-  expect(card1.querySelector('[data-slot="agent-actions"]')).not.toBeNull();
+  // Dedicated empty actions slot exists with zero action buttons and no roadmap/plan wording.
+  const actionsSlot = card1.querySelector('[data-slot="agent-actions"]');
+  expect(actionsSlot).not.toBeNull();
+  expect(actionsSlot?.textContent?.trim()).toBe("");
   expect(within(card1).queryAllByRole("button")).toHaveLength(0);
+  expect(document.body.textContent).not.toMatch(/\bA2\b/);
 
-  // builder-2 owns a live node with no runnable backends -> honest "started by hand / unknown",
-  // and last result falls back to its newest completed task (#99).
+  // builder-2 is online with no work -> "free"; owns a live node with no runnable backends -> "started by hand / unknown".
   const card2 = screen.getByRole("article", { name: "builder-2" });
   expect(within(card2).getByText("free")).toBeTruthy();
   expect(within(card2).getByText("started by hand / unknown")).toBeTruthy();
@@ -354,6 +365,11 @@ it("joins roster, sessions, waits, last results, startability, and A2 placeholde
     "/ui/app/work?task=99",
   );
   expect(within(card2).getByText("Shipped metric rollup")).toBeTruthy();
+
+  // builder-stale has no open session and cannot be started by ua -> "not running", never green "free".
+  const staleCard = screen.getByRole("article", { name: "builder-stale" });
+  expect(within(staleCard).getByText("not running")).toBeTruthy();
+  expect(within(staleCard).queryByText("free")).toBeNull();
 
   // Classic view link remains until classic Agents retires after A2.
   expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/agents");
@@ -364,9 +380,11 @@ it("joins roster, sessions, waits, last results, startability, and A2 placeholde
   expect(FakeEventSource.instances[0]!.url).toContain("agent.question.asked");
   expect(FakeEventSource.instances[0]!.url).toContain("agent.approval.requested");
 
-  // Existing read tools only (8 parallel calls on mount, all carrying CSRF).
+  // Existing read tools only (7 board reads + 1 separate done-tasks query with compact limit 1000).
   expect(calls).toHaveLength(8);
   expect(calls.every((c) => c.csrf === "csrf-agents-1")).toBe(true);
+  const doneCall = calls.find((c) => c.tool === "task_list" && c.args.status === "done");
+  expect(doneCall?.args.limit).toBe(1000);
 });
 
 it("joins an agent with two open sessions into one card showing both sessions", async () => {
@@ -479,12 +497,12 @@ it("folds offline agents without active work under one collapsed line and expand
   const details = summary.closest("details")!;
   expect(details.open).toBe(false);
 
-  // Active section has builder-1 (waiting) before builder-2 (free); sleepers are not cards there.
+  // Active section has builder-1 (waiting), builder-2 (free), builder-stale (not running); sleepers are folded.
   const activeSection = screen.getByRole("region", { name: "Active and holding work" });
   const activeHeadings = within(activeSection)
     .getAllByRole("heading", { level: 3 })
     .map((h) => h.textContent);
-  expect(activeHeadings).toEqual(["builder-1", "builder-2"]);
+  expect(activeHeadings).toEqual(["builder-1", "builder-2", "builder-stale"]);
   expect(within(activeSection).queryByText("sleeper-1")).toBeNull();
 
   // Opening the folded line reveals sleeper-1 (with its last result link) and sleeper-2.
@@ -591,4 +609,131 @@ it("never guesses cross-agent node ownership and clears cache on 401 out of Prom
     expect(client.getQueryData(["memory", "note", "secret"])).toBeUndefined();
     expect(client.getQueryData(["session"])).toBeNull();
   });
+});
+
+it("handles truncated completed/active task pages honestly and keeps non-blocking questions below working", async () => {
+  // 1. Truncated doneTasks page must not display a stale task as newest.
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "done") {
+      return [
+        200,
+        {
+          truncated: true,
+          tasks: [
+            {
+              id: 2308,
+              title: "Old high-priority task",
+              status: "done",
+              claimed_by: "builder-2",
+              completed_at: "2026-12-23T00:00:00Z",
+              updated_at: "2026-12-23T00:00:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "task_list" && args.status === "doing") {
+      return [200, { truncated: true, tasks: [] }];
+    }
+    if (tool === "coordination_manage" && args.action === "question_list") {
+      return [
+        200,
+        {
+          questions: [
+            {
+              question_id: "q-nonblock",
+              asked_by: "builder-1",
+              task_id: 42,
+              question: "FYI preference for later?",
+              blocks: "nothing",
+              created_at: "2026-12-30T01:38:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "approval_pending") {
+      return [200, { pending: [] }];
+    }
+    if (tool === "session_list") {
+      return [
+        200,
+        {
+          sessions: [
+            {
+              id: "sess-working",
+              agent: "builder-1",
+              kind: "interactive",
+              status: "open",
+              live: true,
+              task_id: 42,
+              task_title: "Working steadily",
+              activity: "working",
+              doing: "Running tests",
+              doing_at: "2026-12-30T01:39:00Z",
+              last_heartbeat_at: "2026-12-30T01:40:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+
+  const alert = await screen.findByRole("alert", { name: "Incomplete agent data" });
+  expect(alert.textContent).toContain("completed tasks for the last 7 days were truncated");
+  expect(alert.textContent).toContain("active tasks list was truncated");
+
+  // builder-2 must NOT display the truncated old task #2308 as newest and must NOT be marked "free".
+  const card2 = screen.getByRole("article", { name: "builder-2" });
+  expect(within(card2).queryByText("Old high-priority task")).toBeNull();
+  expect(within(card2).getByText(/Last result may be incomplete/)).toBeTruthy();
+  expect(within(card2).queryByText("free")).toBeNull();
+  expect(within(card2).getByText("status unknown")).toBeTruthy();
+
+  // builder-1 has a `blocks: "nothing"` question and a `working` session:
+  // question stays listed under Waiting on you, but card keeps `working` (not `waits for a person`).
+  const card1 = screen.getByRole("article", { name: "builder-1" });
+  expect(within(card1).getByText("FYI preference for later?")).toBeTruthy();
+  expect(within(card1).getByRole("link", { name: "Answer question" })).toBeTruthy();
+  expect(within(card1).queryByText("waits for a person")).toBeNull();
+  expect(within(card1).getAllByText("working").length).toBeGreaterThanOrEqual(1);
+});
+
+it("refreshes live board without re-fetching completed tasks on session events", async () => {
+  vi.useFakeTimers();
+  try {
+    openAgents();
+    await vi.waitFor(() => expect(calls).toHaveLength(8));
+    const initialDoneCalls = calls.filter(
+      (c) => c.tool === "task_list" && c.args.status === "done",
+    ).length;
+    expect(initialDoneCalls).toBe(1);
+
+    const source = FakeEventSource.instances[0]!;
+    source.emitOpen();
+    source.emitChannel("agent.session.started");
+
+    // Advance past the 2s settle debounce: board refetches (7 calls), done tasks does NOT refetch.
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.waitFor(() => expect(calls).toHaveLength(15));
+    const afterSessionDoneCalls = calls.filter(
+      (c) => c.tool === "task_list" && c.args.status === "done",
+    ).length;
+    expect(afterSessionDoneCalls).toBe(1);
+
+    // Completing a task invalidates the done-tasks query after the 15s task settle window.
+    source.emitChannel("agent.task.completed");
+    await vi.advanceTimersByTimeAsync(15_100);
+    await vi.waitFor(() => {
+      const doneCount = calls.filter(
+        (c) => c.tool === "task_list" && c.args.status === "done",
+      ).length;
+      expect(doneCount).toBe(2);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
 });

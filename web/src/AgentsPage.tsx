@@ -5,6 +5,7 @@ import {
   type AgentStartability,
   type AgentSummaryState,
   agentsBoardQuery,
+  agentsDoneTasksQuery,
   buildAgentsBoard,
   type JoinedAgent,
 } from "./agents";
@@ -27,7 +28,7 @@ const SUMMARY_BADGE: Record<AgentSummaryState, { label: string; chip: string }> 
   holding_work: { label: "holding work", chip: "chip" },
   incomplete: { label: "status unknown", chip: "chip chip-warn" },
   free: { label: "free", chip: "chip chip-ok" },
-  offline: { label: "offline", chip: "chip" },
+  not_running: { label: "not running", chip: "chip" },
 };
 
 const LIVE_LABEL: Record<LiveState, string> = {
@@ -67,11 +68,18 @@ export function AgentsPage() {
   const client = useQueryClient();
   const live = useAgentsLive(client);
   const query = useQuery(agentsBoardQuery());
-  const board = query.data ? buildAgentsBoard(query.data) : null;
+  const doneTasksQuery = useQuery(agentsDoneTasksQuery());
+  const board = query.data ? buildAgentsBoard(query.data, doneTasksQuery.data) : null;
+  const isFetching = query.isFetching || doneTasksQuery.isFetching;
   const totalAgents = board ? board.active.length + board.offline.length : 0;
   const waitingCount = board
     ? board.active.filter((a) => a.summaryState === "waiting_on_person").length
     : 0;
+
+  function handleRefresh() {
+    void query.refetch();
+    void doneTasksQuery.refetch();
+  }
 
   return (
     <>
@@ -93,13 +101,8 @@ export function AgentsPage() {
           <a href="/ui/agents" className="text-sm">
             Classic view
           </a>
-          <button
-            type="button"
-            className="btn"
-            disabled={query.isFetching}
-            onClick={() => void query.refetch()}
-          >
-            {query.isFetching ? "Refreshing…" : "Refresh"}
+          <button type="button" className="btn" disabled={isFetching} onClick={handleRefresh}>
+            {isFetching ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
@@ -110,7 +113,7 @@ export function AgentsPage() {
         </p>
       ) : board ? (
         <div className="grid gap-6">
-          {board.failedPanels.length > 0 && (
+          {(board.failedPanels.length > 0 || board.truncatedPanels.length > 0) && (
             <section
               role="alert"
               aria-label="Incomplete agent data"
@@ -119,20 +122,25 @@ export function AgentsPage() {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <p className="font-semibold text-warn">
-                    Some agent reads failed
+                    {board.failedPanels.length > 0
+                      ? "Some agent reads failed"
+                      : "Some agent reads were truncated"}
                     {board.workStatusIncomplete
                       ? " — agents below may be active or waiting, so none are marked free."
                       : "."}
                   </p>
                   <ul className="mt-2 list-disc pl-5 text-muted">
                     {board.failedPanels.map((p) => (
-                      <li key={p.key}>
+                      <li key={`err-${p.key}`}>
                         Could not load {p.label}: {p.message}
                       </li>
                     ))}
+                    {board.truncatedPanels.map((p) => (
+                      <li key={`trunc-${p.key}`}>{p.message}</li>
+                    ))}
                   </ul>
                 </div>
-                <button type="button" className="btn" onClick={() => void query.refetch()}>
+                <button type="button" className="btn" onClick={handleRefresh}>
                   Try again
                 </button>
               </div>
@@ -169,7 +177,7 @@ export function AgentsPage() {
                 {board.active.length === 0 ? (
                   <p className="my-3 text-sm text-muted">
                     {board.workStatusIncomplete
-                      ? "No active agents could be confirmed because one or more reads failed."
+                      ? "No active agents could be confirmed because one or more reads were incomplete."
                       : "No agents are currently active or holding work."}
                   </p>
                 ) : (
@@ -182,6 +190,7 @@ export function AgentsPage() {
                         doingTasksFailed={board.doingTasksFailed}
                         waitStatusIncomplete={board.waitStatusIncomplete}
                         lastResultIncomplete={board.lastResultIncomplete}
+                        doneTasksTruncated={board.doneTasksTruncated}
                       />
                     ))}
                   </div>
@@ -242,6 +251,7 @@ export function AgentsPage() {
                                   <LastResultSummary
                                     result={agent.lastResult}
                                     incomplete={board.lastResultIncomplete}
+                                    truncated={board.doneTasksTruncated}
                                   />
                                 </td>
                                 <td className="px-2 py-2 text-xs text-muted">
@@ -253,9 +263,7 @@ export function AgentsPage() {
                                     "never"
                                   )}
                                 </td>
-                                <td className="px-2 py-2 text-xs text-muted" data-slot="agent-actions">
-                                  Assign &amp; message (A2)
-                                </td>
+                                <td className="px-2 py-2" data-slot="agent-actions" />
                               </tr>
                             );
                           })}
@@ -279,12 +287,14 @@ function AgentCard({
   doingTasksFailed,
   waitStatusIncomplete,
   lastResultIncomplete,
+  doneTasksTruncated,
 }: {
   agent: JoinedAgent;
   sessionsFailed: boolean;
   doingTasksFailed: boolean;
   waitStatusIncomplete: boolean;
   lastResultIncomplete: boolean;
+  doneTasksTruncated: boolean;
 }) {
   const summary = SUMMARY_BADGE[agent.summaryState];
   const metaParts = [agent.kind, agent.host].filter(Boolean);
@@ -466,7 +476,11 @@ function AgentCard({
             <h4 className="mb-1.5 text-xs font-semibold tracking-wide text-muted uppercase">
               Last result
             </h4>
-            <LastResultSummary result={agent.lastResult} incomplete={lastResultIncomplete} />
+            <LastResultSummary
+              result={agent.lastResult}
+              incomplete={lastResultIncomplete}
+              truncated={doneTasksTruncated}
+            />
           </div>
         </div>
       </div>
@@ -474,10 +488,8 @@ function AgentCard({
       <div
         data-slot="agent-actions"
         aria-label={`Actions for ${agent.label}`}
-        className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5 text-xs text-muted"
-      >
-        <span>Actions: assign task and message arrive in A2.</span>
-      </div>
+        className="mt-3 flex flex-wrap items-center gap-2 empty:mt-0"
+      />
     </article>
   );
 }
@@ -558,10 +570,19 @@ function SessionItem({ session }: { session: SessionRow }) {
 function LastResultSummary({
   result,
   incomplete,
+  truncated,
 }: {
   result: AgentLastResult | null;
   incomplete: boolean;
+  truncated: boolean;
 }) {
+  if (truncated) {
+    return (
+      <p className="text-sm text-warn">
+        Last result may be incomplete (completed tasks truncated).
+      </p>
+    );
+  }
   if (!result) {
     return (
       <p className={`text-sm ${incomplete ? "text-warn" : "text-muted"}`}>
@@ -570,8 +591,10 @@ function LastResultSummary({
     );
   }
   if (result.kind === "run") {
-    const ok = result.outcome === "finished" || result.outcome === "done" || result.outcome === "completed";
-    const bad = result.outcome === "failed" || result.outcome === "denied" || result.outcome === "expired";
+    const ok =
+      result.outcome === "finished" || result.outcome === "done" || result.outcome === "completed";
+    const bad =
+      result.outcome === "failed" || result.outcome === "denied" || result.outcome === "expired";
     return (
       <div className="text-sm">
         <div className="flex flex-wrap items-center gap-1.5">

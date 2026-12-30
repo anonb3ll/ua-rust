@@ -4,9 +4,11 @@
  *
  * Uses existing read tools only (`agent_list`, `session_list`, `node_list`,
  * `coordination_manage` `question_list`, `approval_pending`, `run_list`, and
- * compact `task_list`). Every panel settles independently via
- * `Promise.allSettled` so a single refusal surfaces an explicit warning and
- * never marks an agent as free when a read failed.
+ * compact `task_list`). Finished tasks live in their own longer-lived query so
+ * session/question refreshes do not re-read them on every live event. Every
+ * panel settles independently via `Promise.allSettled` and checks truncation
+ * flags so a failed or truncated read never marks an agent as free or displays
+ * a stale task as newest.
  */
 import { queryOptions } from "@tanstack/react-query";
 import { ApiError, callTool } from "./api";
@@ -25,8 +27,10 @@ import { asText, isTruthy, parseTaskId, type RunListResponse, type RunRow } from
 /** Non-agent node backends excluded from dispatch_task routing (`dispatch/tools.rs`). */
 const NON_RUNNABLE_BACKENDS = new Set(["acceptance", "command"]);
 
-/** Look back 30 days for recent completed tasks when finding an agent's last result. */
-const RECENT_DONE_WINDOW_DAYS = 30;
+/** Look back 7 days for recent completed tasks with a compact limit large enough to avoid truncation. */
+export const RECENT_DONE_WINDOW_DAYS = 7;
+export const DONE_TASKS_LIMIT = 1000;
+export const DONE_TASKS_STALE_MS = 5 * 60_000;
 
 export interface NodeRow {
   node: string;
@@ -72,17 +76,21 @@ export interface CompactTaskRow {
 
 export interface CompactTaskListResponse {
   tasks?: CompactTaskRow[];
+  truncated?: boolean | number;
+}
+
+export interface SessionsPanelResponse extends SessionListResponse {
+  truncated?: boolean | number;
 }
 
 export interface AgentsBoardData {
   agents: PanelResult<AgentListResponse>;
-  sessions: PanelResult<SessionListResponse>;
+  sessions: PanelResult<SessionsPanelResponse>;
   nodes: PanelResult<NodeListResponse>;
   questions: PanelResult<QuestionListResponse>;
   approvals: PanelResult<ApprovalPendingResponse>;
   runs: PanelResult<RunListResponse>;
   doingTasks: PanelResult<CompactTaskListResponse>;
-  doneTasks: PanelResult<CompactTaskListResponse>;
 }
 
 export type AgentStartability =
@@ -113,7 +121,7 @@ export type AgentSummaryState =
   | "holding_work"
   | "incomplete"
   | "free"
-  | "offline";
+  | "not_running";
 
 export interface JoinedAgent {
   label: string;
@@ -134,7 +142,7 @@ export interface JoinedAgent {
   summaryState: AgentSummaryState;
 }
 
-export interface FailedPanelNotice {
+export interface PanelWarning {
   key: string;
   label: string;
   message: string;
@@ -143,13 +151,16 @@ export interface FailedPanelNotice {
 export interface JoinedAgentsBoard {
   active: JoinedAgent[];
   offline: JoinedAgent[];
-  failedPanels: FailedPanelNotice[];
-  /** True when sessions, doing tasks, questions, or approvals could not be read. */
+  failedPanels: PanelWarning[];
+  truncatedPanels: PanelWarning[];
+  /** True when sessions, doing tasks, questions, or approvals failed or were truncated. */
   workStatusIncomplete: boolean;
   /** True when questions or approvals could not be read. */
   waitStatusIncomplete: boolean;
-  /** True when both runs and completed tasks failed, or either failed with no result found. */
+  /** True when runs failed, completed tasks failed, or completed tasks were truncated. */
   lastResultIncomplete: boolean;
+  /** True specifically when completed tasks came back truncated (newest done task may be missing). */
+  doneTasksTruncated: boolean;
   /** True when `agent_list` itself failed. */
   rosterFailed: boolean;
   /** True when `session_list` failed. */
@@ -161,6 +172,7 @@ export interface JoinedAgentsBoard {
 export const agentsKeys = {
   all: ["agents"] as const,
   board: () => ["agents", "board"] as const,
+  doneTasks: () => ["agents", "done-tasks"] as const,
 };
 
 function toPanelResult<T>(settled: PromiseSettledResult<T>): PanelResult<T> {
@@ -182,53 +194,39 @@ function rethrowIfUnauthorized(...results: PromiseSettledResult<unknown>[]): voi
   }
 }
 
-/** Format the UTC date `daysAgo` days before `nowMs` as `YYYY-MM-DD`. */
+/** Format the UTC date `RECENT_DONE_WINDOW_DAYS` days before `nowMs` as `YYYY-MM-DD`. */
 export function recentDoneCutoffDate(nowMs = Date.now()): string {
   const cutoff = new Date(nowMs - RECENT_DONE_WINDOW_DAYS * 86_400_000);
   return cutoff.toISOString().slice(0, 10);
 }
 
-/** Fetch all existing read tools powering the unified Agents screen in parallel. */
+/** Fetch live agent-state reads in parallel (excluding completed tasks, which have their own query). */
 export function agentsBoardQuery() {
   return queryOptions({
     queryKey: agentsKeys.board(),
     queryFn: async ({ signal }): Promise<AgentsBoardData> => {
-      const doneCutoff = recentDoneCutoffDate();
-      const [
-        agentsRes,
-        sessionsRes,
-        nodesRes,
-        questionsRes,
-        approvalsRes,
-        runsRes,
-        doingTasksRes,
-        doneTasksRes,
-      ] = await Promise.allSettled([
-        callTool<AgentListResponse>("agent_list", {}, signal),
-        callTool<SessionListResponse>(
-          "session_list",
-          { status: "open", limit: COORD_PAGE_SIZE },
-          signal,
-        ),
-        callTool<NodeListResponse>("node_list", {}, signal),
-        callTool<QuestionListResponse>(
-          "coordination_manage",
-          { action: "question_list", params: { state: "open", limit: COORD_PAGE_SIZE } },
-          signal,
-        ),
-        callTool<ApprovalPendingResponse>("approval_pending", {}, signal),
-        callTool<RunListResponse>("run_list", { limit: COORD_PAGE_SIZE }, signal),
-        callTool<CompactTaskListResponse>(
-          "task_list",
-          { status: "doing", fields: "compact", limit: COORD_PAGE_SIZE },
-          signal,
-        ),
-        callTool<CompactTaskListResponse>(
-          "task_list",
-          { status: "done", fields: "compact", completed_after: doneCutoff, limit: COORD_PAGE_SIZE },
-          signal,
-        ),
-      ]);
+      const [agentsRes, sessionsRes, nodesRes, questionsRes, approvalsRes, runsRes, doingTasksRes] =
+        await Promise.allSettled([
+          callTool<AgentListResponse>("agent_list", {}, signal),
+          callTool<SessionsPanelResponse>(
+            "session_list",
+            { status: "open", limit: COORD_PAGE_SIZE },
+            signal,
+          ),
+          callTool<NodeListResponse>("node_list", {}, signal),
+          callTool<QuestionListResponse>(
+            "coordination_manage",
+            { action: "question_list", params: { state: "open", limit: COORD_PAGE_SIZE } },
+            signal,
+          ),
+          callTool<ApprovalPendingResponse>("approval_pending", {}, signal),
+          callTool<RunListResponse>("run_list", { limit: COORD_PAGE_SIZE }, signal),
+          callTool<CompactTaskListResponse>(
+            "task_list",
+            { status: "doing", fields: "compact", limit: COORD_PAGE_SIZE },
+            signal,
+          ),
+        ]);
 
       rethrowIfUnauthorized(
         agentsRes,
@@ -238,7 +236,6 @@ export function agentsBoardQuery() {
         approvalsRes,
         runsRes,
         doingTasksRes,
-        doneTasksRes,
       );
 
       return {
@@ -249,8 +246,34 @@ export function agentsBoardQuery() {
         approvals: toPanelResult(approvalsRes),
         runs: toPanelResult(runsRes),
         doingTasks: toPanelResult(doingTasksRes),
-        doneTasks: toPanelResult(doneTasksRes),
       };
+    },
+  });
+}
+
+/**
+ * Separate query for recently completed tasks (7-day window, compact limit 1000,
+ * 5-minute stale time) so session and question events do not re-read done tasks.
+ */
+export function agentsDoneTasksQuery() {
+  return queryOptions({
+    queryKey: agentsKeys.doneTasks(),
+    staleTime: DONE_TASKS_STALE_MS,
+    queryFn: async ({ signal }): Promise<PanelResult<CompactTaskListResponse>> => {
+      const [res] = await Promise.allSettled([
+        callTool<CompactTaskListResponse>(
+          "task_list",
+          {
+            status: "done",
+            fields: "compact",
+            completed_after: recentDoneCutoffDate(),
+            limit: DONE_TASKS_LIMIT,
+          },
+          signal,
+        ),
+      ]);
+      rethrowIfUnauthorized(res);
+      return toPanelResult(res);
     },
   });
 }
@@ -334,9 +357,19 @@ function sessionRank(s: SessionRow): number {
   return 4;
 }
 
+function isOnlineLiveness(liveness: string): boolean {
+  const lower = liveness.toLowerCase();
+  return lower === "online" || lower === "live" || lower === "active";
+}
+
 function isOfflineLiveness(liveness: string): boolean {
   const lower = liveness.toLowerCase();
   return lower === "" || lower === "offline" || lower === "unknown" || lower === "dead";
+}
+
+function isBlockingQuestion(q: OpenQuestionRow): boolean {
+  const blocks = asText(q.blocks).trim().toLowerCase();
+  return blocks === "part" || blocks === "all";
 }
 
 function summarySortRank(state: AgentSummaryState): number {
@@ -351,14 +384,18 @@ function summarySortRank(state: AgentSummaryState): number {
       return 3;
     case "free":
       return 4;
-    case "offline":
+    case "not_running":
       return 5;
   }
 }
 
 /** Join all read-tool panels into active and folded-offline agent entries. */
-export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
-  const failedPanels: FailedPanelNotice[] = [];
+export function buildAgentsBoard(
+  data: AgentsBoardData,
+  doneTasksPanel?: PanelResult<CompactTaskListResponse>,
+): JoinedAgentsBoard {
+  const failedPanels: PanelWarning[] = [];
+  const truncatedPanels: PanelWarning[] = [];
   const checkPanel = <T,>(key: string, label: string, panel: PanelResult<T>) => {
     if (!panel.ok) {
       failedPanels.push({ key, label, message: panel.error.message });
@@ -371,12 +408,46 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
   checkPanel("approvals", "pending approvals", data.approvals);
   checkPanel("runs", "recent runs", data.runs);
   checkPanel("doingTasks", "active tasks", data.doingTasks);
-  checkPanel("doneTasks", "completed tasks", data.doneTasks);
+  if (doneTasksPanel) {
+    checkPanel("doneTasks", "completed tasks", doneTasksPanel);
+  }
+
+  const sessionsTruncated = data.sessions.ok && isTruthy(data.sessions.data.truncated);
+  if (sessionsTruncated) {
+    truncatedPanels.push({
+      key: "sessions",
+      label: "open sessions",
+      message: "open sessions list was truncated; some agents may have additional active sessions",
+    });
+  }
+  const doingTasksTruncated = data.doingTasks.ok && isTruthy(data.doingTasks.data.truncated);
+  if (doingTasksTruncated) {
+    truncatedPanels.push({
+      key: "doingTasks",
+      label: "active tasks",
+      message: "active tasks list was truncated; some agents may hold additional claimed tasks",
+    });
+  }
+  const doneTasksTruncated = Boolean(
+    doneTasksPanel?.ok && isTruthy(doneTasksPanel.data.truncated),
+  );
+  if (doneTasksTruncated) {
+    truncatedPanels.push({
+      key: "doneTasks",
+      label: "completed tasks",
+      message: `completed tasks for the last ${RECENT_DONE_WINDOW_DAYS} days were truncated; last results may be incomplete`,
+    });
+  }
 
   const waitStatusIncomplete = !data.questions.ok || !data.approvals.ok;
   const workStatusIncomplete =
-    !data.sessions.ok || !data.doingTasks.ok || waitStatusIncomplete;
-  const lastResultIncomplete = !data.runs.ok || !data.doneTasks.ok;
+    !data.sessions.ok ||
+    sessionsTruncated ||
+    !data.doingTasks.ok ||
+    doingTasksTruncated ||
+    waitStatusIncomplete;
+  const doneTasksFailed = doneTasksPanel ? !doneTasksPanel.ok : false;
+  const lastResultIncomplete = !data.runs.ok || doneTasksFailed || doneTasksTruncated;
 
   const rosterByLabel = new Map<string, AgentRow>();
   if (data.agents.ok) {
@@ -460,8 +531,8 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
   }
 
   const latestDoneTaskByAgent = new Map<string, AgentLastResult>();
-  if (data.doneTasks.ok) {
-    for (const t of data.doneTasks.data.tasks ?? []) {
+  if (doneTasksPanel?.ok && !doneTasksTruncated) {
+    for (const t of doneTasksPanel.data.tasks ?? []) {
       const agent = asText(t.claimed_by).trim();
       const taskId = parseTaskId(t.id);
       if (!agent || taskId === null) continue;
@@ -510,20 +581,25 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
     const questions = questionsByAgent.get(label) ?? [];
     const approvals = approvalsByAgent.get(label) ?? [];
 
-    const runRes = latestRunByAgent.get(label);
-    const taskRes = latestDoneTaskByAgent.get(label);
     let lastResult: AgentLastResult | null = null;
-    if (runRes && taskRes) {
-      lastResult = compareDescTimestamp(runRes.at, taskRes.at) <= 0 ? runRes : taskRes;
-    } else {
-      lastResult = runRes ?? taskRes ?? null;
+    if (!doneTasksTruncated) {
+      const runRes = latestRunByAgent.get(label);
+      const taskRes = latestDoneTaskByAgent.get(label);
+      if (runRes && taskRes) {
+        lastResult = compareDescTimestamp(runRes.at, taskRes.at) <= 0 ? runRes : taskRes;
+      } else {
+        lastResult = runRes ?? taskRes ?? null;
+      }
     }
 
     const startability = computeStartability(label, data.nodes);
 
+    // Only blocking questions (`part` / `all`), pending approvals, or a session explicitly
+    // reporting `waiting_on_person` escalate the card out of `working`. Non-blocking questions
+    // (`blocks: "nothing"`) remain listed under "Waiting on you" without outranking `working`.
     const waitingOnPerson =
-      questions.length > 0 ||
       approvals.length > 0 ||
+      questions.some(isBlockingQuestion) ||
       sessions.some((s) => asText(s.activity) === "waiting_on_person");
     const hasWorkingSession = sessions.some(
       (s) => asText(s.activity) === "working" || (isTruthy(s.live) && asText(s.activity) === ""),
@@ -534,6 +610,7 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
       rosterOpenSessions > 0 ||
       rosterActiveTasks > 0;
     const isOffline = isOfflineLiveness(liveness);
+    const canBeFree = isOnlineLiveness(liveness) || startability.state === "startable";
 
     let summaryState: AgentSummaryState;
     if (waitingOnPerson) {
@@ -544,10 +621,10 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
       summaryState = "holding_work";
     } else if (workStatusIncomplete) {
       summaryState = "incomplete";
-    } else if (isOffline) {
-      summaryState = "offline";
-    } else {
+    } else if (canBeFree) {
       summaryState = "free";
+    } else {
+      summaryState = "not_running";
     }
 
     const joined: JoinedAgent = {
@@ -568,7 +645,8 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
       summaryState,
     };
 
-    if (isOffline && !holdsWork && !waitingOnPerson) {
+    const hasAnyWait = questions.length > 0 || approvals.length > 0;
+    if (isOffline && !holdsWork && !hasAnyWait && startability.state !== "startable") {
       offline.push(joined);
     } else {
       active.push(joined);
@@ -591,9 +669,11 @@ export function buildAgentsBoard(data: AgentsBoardData): JoinedAgentsBoard {
     active,
     offline,
     failedPanels,
+    truncatedPanels,
     workStatusIncomplete,
     waitStatusIncomplete,
     lastResultIncomplete,
+    doneTasksTruncated,
     rosterFailed: !data.agents.ok,
     sessionsFailed: !data.sessions.ok,
     doingTasksFailed: !data.doingTasks.ok,

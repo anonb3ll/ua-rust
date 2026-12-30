@@ -150,11 +150,16 @@ export function connectAgentsLive(client: QueryClient, onState: (s: LiveState) =
         ...APPROVAL_CHANNELS,
         ...QUESTION_CHANNELS,
       ],
-      queryKey: agentsKeys.all,
+      queryKey: agentsKeys.board(),
     },
-    { channels: QUEUE_TASK_CHANNELS, queryKey: agentsKeys.all, settleMs: QUEUE_TASK_SETTLE_MS },
+    { channels: QUEUE_TASK_CHANNELS, queryKey: agentsKeys.board(), settleMs: QUEUE_TASK_SETTLE_MS },
+    {
+      channels: ["agent.task.completed"],
+      queryKey: agentsKeys.doneTasks(),
+      settleMs: QUEUE_TASK_SETTLE_MS,
+    },
   ];
-  const channels = refreshes.flatMap((r) => r.channels).join(",");
+  const channels = Array.from(new Set(refreshes.flatMap((r) => r.channels))).join(",");
   return connectStream(`/api/events/stream?channels=${channels}`, refreshes, client, onState);
 }
 
