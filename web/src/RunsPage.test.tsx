@@ -326,6 +326,91 @@ it("renders an inline alert preserving exact message on 403 profile refusal", as
   expect(screen.queryByText("No runs.")).toBeNull();
 });
 
+const cancelledDispatch = (id: string, over: Partial<RunRow> = {}) =>
+  sampleRun(id, {
+    kind: "dispatch",
+    status: "cancelled",
+    outcome: "cancelled",
+    ended_at: "2026-06-01T10:30:00Z",
+    ...over,
+  });
+
+it("keeps cancelled dispatches filterable and requires an explicit stop confirmation", async () => {
+  const runs = [
+    cancelledDispatch("run-node", { termination_outcome: "unknown" }),
+    cancelledDispatch("run-legacy"),
+    cancelledDispatch("run-null", { termination_outcome: null }),
+    cancelledDispatch("run-unrecognized", { termination_outcome: "other" }),
+    cancelledDispatch("run-confirmed", { termination_outcome: "confirmed" }),
+    cancelledDispatch("node-item", { kind: "node" }),
+    sampleRun("run-live", { kind: "dispatch", termination_outcome: "requested" }),
+  ];
+  answer = () => [200, { runs }];
+  openApp("/ui/app/runs?status=cancelled");
+
+  const row = (name: string) => within(screen.getByRole("row", { name: new RegExp(name) }));
+  await screen.findByRole("link", { name: "run-node" });
+  for (const id of ["run-node", "run-legacy", "run-null", "run-unrecognized"]) {
+    expect(row(id).getByText("Stop unconfirmed")).toBeTruthy();
+    expect(row(id).getByText("Hub record")).toBeTruthy();
+  }
+  expect(row("run-confirmed").getByText("Stop confirmed")).toBeTruthy();
+  expect(row("node-item").queryByText(/Stop/)).toBeNull();
+  expect(screen.queryByText("run-live")).toBeNull();
+  expect(calls.map((c) => c.tool)).toEqual(["run_list"]);
+});
+
+it("distinguishes a stop request and an unresolved lease from ordinary failures", async () => {
+  const runs = [
+    sampleRun("run-live", { kind: "dispatch", termination_outcome: "requested" }),
+    sampleRun("run-lost", {
+      kind: "dispatch", status: "failed", failure_reason: "lease_expired_outcome_unknown",
+    }),
+    sampleRun("run-reconciled", {
+      kind: "dispatch", status: "failed", failure_reason: "lease_expired_outcome_unknown",
+      termination_outcome: "confirmed",
+    }),
+    sampleRun("run-crash", { kind: "dispatch", status: "failed", failure_reason: "exit_1" }),
+    sampleRun("session-1", { kind: "session", termination_outcome: "requested" }),
+  ];
+  answer = () => [200, { runs }];
+  openApp("/ui/app/runs");
+
+  expect(await screen.findByText("Stop requested")).toBeTruthy();
+  expect(screen.getByRole("row", { name: /run-lost.*Stop unconfirmed/ })).toBeTruthy();
+  expect(screen.getByRole("row", { name: /run-reconciled.*Stop confirmed/ })).toBeTruthy();
+  expect(screen.getByRole("row", { name: /run-crash/ }).textContent).not.toContain("Stop");
+});
+
+it("refreshes the stop confirmation without treating the hub timestamp as a worker exit", async () => {
+  let termination = "unknown";
+  answer = () => [200, { run: cancelledDispatch("run-1", { termination_outcome: termination }) }];
+  openApp("/ui/app/runs/run-1");
+
+  expect(await screen.findByText("Stop unconfirmed")).toBeTruthy();
+  expect(screen.getByText(/work may still be running/i)).toBeTruthy();
+  expect(screen.getByText(/hub recorded cancellation/i)).toBeTruthy();
+  expect(screen.queryByText(/· ended/)).toBeNull();
+  termination = "confirmed";
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Stop confirmed")).toBeTruthy();
+  expect(screen.queryByText(/work may still be running/i)).toBeNull();
+  expect(screen.getByText(/hub recorded cancellation/i)).toBeTruthy();
+  expect(calls.map((c) => c.tool)).toEqual(["run_get", "run_get"]);
+});
+
+it("hides a prior stop confirmation when the refresh is denied", async () => {
+  answer = () => [200, { run: cancelledDispatch("run-1", { termination_outcome: "confirmed" }) }];
+  openApp("/ui/app/runs/run-1");
+  expect(await screen.findByText("Stop confirmed")).toBeTruthy();
+
+  answer = () => [403, { message: "Run access denied" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Run access denied")).toBeTruthy();
+  expect(screen.queryByText("Stop confirmed")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Details" })).toBeNull();
+});
+
 it("renders RunDetailPage with summary, evidence count, cross-links, redacted alphabetical details, and zero localStorage caching", async () => {
   const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
   openApp("/ui/app/runs/node-item-7");
