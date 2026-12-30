@@ -361,6 +361,94 @@ async fn top_level_action_approval_allows_owner_dispatch_self_approve_over_cooki
     );
 }
 
+/// A policy file makes the registry run every call in its own task. The hub
+/// owner's direct browser approval must still count there (#3485), and a
+/// separation-of-duties rule must still refuse it.
+#[tokio::test]
+async fn owner_dispatch_self_approve_works_with_a_policy_file_and_respects_separation_of_duties() {
+    let limits = "version: 2\nrules:\n  - name: dispatch_rate\n    type: rate_limit\n    tool: dispatch_task\n    \
+                  max_calls: 20\n    window_seconds: 600\n";
+    let sod = "version: 1\nsod_tools:\n  - dispatch_task\nrules:\n  - name: allow_all\n    type: tool\n    \
+               tool: \"*\"\n    action: allow\n";
+    for (policy, allowed) in [(limits, true), (sod, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, policy).unwrap();
+
+        let mut cfg = config();
+        cfg.home = dir.path().join("home");
+        cfg.policy_file = Some(policy_path);
+        cfg.profiles.insert("operator".into(), "coordinator".into());
+        cfg.approval_owner_dispatch_self_approve_enabled = true;
+        cfg.harnesses.insert(
+            "echo".into(),
+            ua_core::config::HarnessConfig {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                timeout_s: 20,
+                ..ua_core::config::HarnessConfig::default()
+            },
+        );
+        let hub = TestHub::new(cfg);
+        let cookie = hub.sign_in("operator").await;
+        let csrf = hub.csrf(&cookie).await;
+        let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+        let created =
+            hub.send(post_json("/api/tools/task_add", &json!({ "title": "Owner start" }), &headers)).await;
+        assert_eq!(created.status(), 200);
+        let tid = json_body(created).await["id"].as_i64().unwrap();
+        hub.state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                    rusqlite::params![wt.display().to_string(), tid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let dispatch = json!({ "task_id": tid, "agent": "builder-1", "harness": "echo" });
+        let parked = hub.send(post_json("/api/tools/dispatch_task", &dispatch, &headers)).await;
+        assert_eq!(parked.status(), 202);
+        let aid = json_body(parked).await["approval_id"].as_i64().unwrap();
+
+        let needs_you = hub
+            .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers))
+            .await;
+        assert_eq!(needs_you.status(), 200);
+        let needs_you = json_body(needs_you).await;
+        let listed = needs_you["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid));
+        assert_eq!(listed, allowed, "{needs_you}");
+
+        let resolved = hub
+            .send(post_json(
+                "/api/action/approval",
+                &json!({ "id": aid, "decision": "approve", "reason": "owner start" }),
+                &headers,
+            ))
+            .await;
+        let status = resolved.status();
+        let body = json_body(resolved).await;
+        if !allowed {
+            assert!(status.is_client_error(), "{status} {body}");
+            assert!(body.to_string().contains("must differ from the requester"), "{body}");
+            continue;
+        }
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "approved", "{body}");
+
+        // The approved request starts the run.
+        let started = hub.send(post_json("/api/tools/dispatch_task", &dispatch, &headers)).await;
+        assert_eq!(started.status(), 200, "{}", text_body(started).await);
+    }
+}
+
 #[tokio::test]
 async fn logout_ends_the_session() {
     let hub = TestHub::new(config());
