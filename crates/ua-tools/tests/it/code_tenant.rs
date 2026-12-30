@@ -209,7 +209,7 @@ async fn an_upgrade_drops_the_old_index_and_says_so() {
     let mut cfg = Config::for_home(dir.path().join("home"));
     cfg.workspace = Some(ws.clone());
     use ua_tools::families::code::{
-        V4_SCHEMA, V4_TENANT_PART, V5_SCHEMA, V5_TENANT_PART, V6_SCHEMA, V6_TENANT_PART,
+        V4_SCHEMA, V4_TENANT_PART, V5_SCHEMA, V5_TENANT_PART, V6_SCHEMA, V6_TENANT_PART, V7_SCHEMA,
     };
     let new = [
         V4_SCHEMA.name,
@@ -218,6 +218,7 @@ async fn an_upgrade_drops_the_old_index_and_says_so() {
         V5_TENANT_PART.name,
         V6_SCHEMA.name,
         V6_TENANT_PART.name,
+        V7_SCHEMA.name,
     ];
     let old: Vec<Part> = ua_tools::schema_parts().into_iter().filter(|p| !new.contains(&p.name)).collect();
     assert_eq!(old.len() + new.len(), ua_tools::schema_parts().len());

@@ -21,8 +21,8 @@ use ua_store::code_symbols::{
 };
 use ua_store::code_views::{
     BlobKey, FileStat, ParsedBlob, REASON_VIEW_MOVED, REFUSED, ReferenceRow, Refresh, RefreshOutcome,
-    SymbolRow, View, ViewFile, blob_keys, mark_refused, refresh, unparsed_files, view_containing, view_files,
-    view_roots, views,
+    SymbolRow, View, ViewFile, blob_keys, file_stats, mark_refused, refresh, unparsed_files, view_containing,
+    view_files, view_roots, views,
 };
 use ua_store::sync_guard::REASON_FAILSAFE_REFUSED;
 
@@ -347,6 +347,7 @@ pub(super) fn parse_blob(lang: Lang, key: &BlobKey, text: &str) -> Result<Parsed
         calls_truncated: calls.truncated,
         contracts: contracts.rows,
         contracts_truncated: contracts.truncated,
+        partial: parsed.partial,
     })
 }
 
@@ -460,6 +461,7 @@ fn scan(
             ctime_ns: file.ctime_ns,
             content_sha256: file.blob.content_sha256.clone(),
             extractor_version: EXTRACTOR_VERSION,
+            partial: false,
         };
         if let Some(old) = known.filter(|f| f.content_sha256 == file.blob.content_sha256) {
             still_unparsed.insert(file.path.clone());
@@ -515,6 +517,10 @@ fn scan(
     scan.gone_views = before.others.iter().filter(|v| !v.root.is_empty() && gone(v)).cloned().collect();
     Ok(scan)
 }
+
+/// What an answer parsed from a file with a small syntax error says.
+const PARTIAL_NOTE: &str = "the file has a syntax error; the code in it was left out. \
+     Treat a missing symbol there as unknown, not absent.";
 
 fn degraded_detail(failures: &BTreeMap<&'static str, usize>, sample: &[String]) -> Value {
     let affected: usize = failures.values().sum();
@@ -676,6 +682,11 @@ async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<Value> {
     let Some(Indexed { prefix, scan, outcome }) = run(&job).await? else {
         return Err(UaError::internal("an index call ended without a refresh"));
     };
+    let (org, view) = (ctx.caller.org_id.clone(), outcome.view.id);
+    let scope = prefix.clone();
+    let stats = ctx.hub.db().read_async(move |c| file_stats(c, &org, view, &scope)).await?;
+    let mut partial: Vec<String> = stats.into_iter().filter(|(_, f)| f.partial).map(|(p, _)| p).collect();
+    partial.sort();
     let shown_path = if prefix.is_empty() { ".".to_string() } else { prefix };
 
     let of_type = |t: &str| outcome.symbol_types.get(t).copied().unwrap_or(0);
@@ -698,15 +709,24 @@ async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<Value> {
         "skipped_large_files": scan.skipped_large,
         "truncated": scan.truncated,
         "grammars": "statically linked: go, javascript (jsx), python, rust, typescript, tsx",
-        "degraded": !scan.failures.is_empty(),
+        "degraded": !scan.failures.is_empty() || !partial.is_empty(),
     });
+    if !partial.is_empty() {
+        out["files_partial"] = json!(partial.len());
+        out["partial_files"] = json!(partial.iter().take(20).collect::<Vec<_>>());
+        out["warning"] = json!(format!("{} file(s): {PARTIAL_NOTE}", partial.len()));
+    }
     if let Some(ulid) = outcome.decision.override_event_ulid() {
         out["failsafe_overridden"] = json!(true);
         out["override_event_ulid"] = json!(ulid);
     }
     if !scan.failures.is_empty() {
         let detail = degraded_detail(&scan.failures, &scan.failed_files);
-        out["warning"] = detail["warning"].clone();
+        let failed = detail["warning"].as_str().unwrap_or_default();
+        out["warning"] = json!(match out["warning"].as_str() {
+            Some(partial) => format!("{failed} {partial}"),
+            None => failed.to_string(),
+        });
         out["degraded_detail"] = detail;
     }
     Ok(out)
@@ -974,7 +994,11 @@ fn file_symbols(
                     })
                 })
                 .collect();
-            json!({ "symbols": symbols, "degraded": false, "source": "parse" })
+            let mut body = json!({ "symbols": symbols, "degraded": parsed.partial, "source": "parse" });
+            if parsed.partial {
+                body["warning"] = json!(PARTIAL_NOTE);
+            }
+            body
         }
         Err(f) => {
             let mut failures = BTreeMap::new();

@@ -31,9 +31,10 @@ use askama::Template;
 use askama_web::WebTemplate;
 use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query};
+use axum::http::header::{HeaderMap, HeaderName};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
@@ -49,8 +50,8 @@ use crate::limits;
 pub fn routes(state: AppState) -> Router<AppState> {
     let assets = memory_serve::load!().index_file(None).into_router();
     Router::new()
-        .route("/ui", get(|| async { Redirect::to("/ui/app/approvals") }))
-        .route("/ui/", get(|| async { Redirect::to("/ui/app/approvals") }))
+        .route("/ui", get(redirect_root))
+        .route("/ui/", get(redirect_root))
         .route("/ui/app", get(spa::page))
         .route("/ui/app/", get(spa::page))
         .route("/ui/app/{*path}", get(spa::page))
@@ -58,9 +59,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/approvals/{id}", get(redirect_approval_detail))
         .route("/ui/work", get(redirect_work))
         .route("/ui/tasks/{id}", get(redirect_task_detail))
-        .route("/ui/plans", get(coord::plans))
-        .route("/ui/plans/{id}", get(coord::plan))
-        .route("/ui/delegations/{id}", get(coord::delegation))
+        .route("/ui/plans", get(redirect_plans))
+        .route("/ui/plans/{id}", get(redirect_plan_detail))
+        .route("/ui/delegations/{id}", get(redirect_delegation_detail))
         .route("/ui/agents", get(coord::agents))
         .route("/ui/messages", get(coord::messages))
         .route("/ui/runs", get(runs::runs))
@@ -85,27 +86,65 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
 }
 
-async fn redirect_inbox() -> Response {
-    (StatusCode::FOUND, [(header::LOCATION, "/ui/app/approvals")]).into_response()
+/// Redirect a retired classic `/ui` route to its React `/ui/app` view.
+///
+/// Classic templates enable `hx-boost="true"` on `<body>`, so clicking an
+/// internal link to a retired route sends `HX-Request: true` over XHR. A
+/// plain `302`/`303` redirect would cause htmx to follow the redirect inside
+/// XHR and swap only `<body>` of the React `index.html`, skipping its `<head>`
+/// module script and leaving a blank page. Answering `200 OK` with an empty
+/// body and `HX-Redirect` makes htmx perform a full page load instead.
+fn redirect_to_app_with_status(
+    headers: &HeaderMap,
+    status: StatusCode,
+    location: impl Into<String>,
+) -> Response {
+    let loc = location.into();
+    let is_htmx = headers
+        .get("hx-request")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if is_htmx {
+        (
+            StatusCode::OK,
+            [(HeaderName::from_static("hx-redirect"), loc), (header::VARY, "HX-Request".to_string())],
+            "",
+        )
+            .into_response()
+    } else {
+        (status, [(header::LOCATION, loc), (header::VARY, "HX-Request".to_string())]).into_response()
+    }
 }
 
-async fn redirect_approval_detail(Path(id): Path<i64>, uri: Uri) -> Response {
+fn redirect_to_app(headers: &HeaderMap, location: impl Into<String>) -> Response {
+    redirect_to_app_with_status(headers, StatusCode::FOUND, location)
+}
+
+async fn redirect_root(headers: HeaderMap) -> Response {
+    redirect_to_app_with_status(&headers, StatusCode::SEE_OTHER, "/ui/app/approvals")
+}
+
+async fn redirect_inbox(headers: HeaderMap) -> Response {
+    redirect_to_app(&headers, "/ui/app/approvals")
+}
+
+async fn redirect_approval_detail(headers: HeaderMap, Path(id): Path<i64>, uri: Uri) -> Response {
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/approvals/{id}?{q}"),
         _ => format!("/ui/app/approvals/{id}"),
     };
-    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+    redirect_to_app(&headers, loc)
 }
 
-async fn redirect_work(uri: Uri) -> Response {
+async fn redirect_work(headers: HeaderMap, uri: Uri) -> Response {
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/work?{q}"),
         _ => "/ui/app/work".to_string(),
     };
-    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+    redirect_to_app(&headers, loc)
 }
 
-async fn redirect_task_detail(Path(id): Path<i64>, uri: Uri) -> Response {
+async fn redirect_task_detail(headers: HeaderMap, Path(id): Path<i64>, uri: Uri) -> Response {
     let extra: Vec<&str> = uri
         .query()
         .unwrap_or_default()
@@ -117,7 +156,44 @@ async fn redirect_task_detail(Path(id): Path<i64>, uri: Uri) -> Response {
     } else {
         format!("/ui/app/work?task={id}&{}", extra.join("&"))
     };
-    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+    redirect_to_app(&headers, loc)
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn redirect_plans(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/plans?{q}"),
+        _ => "/ui/app/plans".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_plan_detail(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/plans/{seg}?{q}"),
+        _ => format!("/ui/app/plans/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_delegation_detail(headers: HeaderMap, Path(id): Path<i64>, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/delegations/{id}?{q}"),
+        _ => format!("/ui/app/delegations/{id}"),
+    };
+    redirect_to_app(&headers, loc)
 }
 
 #[derive(Template, WebTemplate)]
@@ -199,13 +275,11 @@ impl FromRequestParts<AppState> for Ui {
 
 /// What the strongest call of a page needs. Every action writes, and so do
 /// a memory search (it records what it served) and the session list (it first
-/// closes the sessions that went stale). `delegation_manage` is charged as a
-/// write whatever the action, because its actions are not on the read list.
+/// closes the sessions that went stale).
 fn page_work(parts: &Parts, q: &HashMap<String, String>) -> Work {
     let writes = match parts.uri.path() {
         "/ui/memory" => q.get("q").is_some_and(|q| !q.trim().is_empty()),
         "/ui/agents" => true,
-        path if path.starts_with("/ui/delegations/") => true,
         _ => parts.method == Method::POST,
     };
     if writes { Work::Write } else { Work::Read }
