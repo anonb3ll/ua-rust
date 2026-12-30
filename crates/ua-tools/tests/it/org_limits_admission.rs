@@ -566,6 +566,22 @@ async fn a_routed_action_costs_one_request_and_one_slot() {
 }
 
 #[tokio::test]
+async fn a_nested_compare_with_full_output_uses_only_a_read_slot() {
+    let h = setup(&limits(2, 1));
+    let me = caller("lead-1", ActorKind::Agent, Profile::Coordinator, DEFAULT_ORG);
+    h.advance(4);
+    let export = h.ok(&me, "export_migration_manifest", json!({})).await;
+    let manifest = &export["manifest"];
+    let _write = h.take(&me, Work::Write).await;
+    let args = json!({
+        "action": "compare",
+        "params": { "left": manifest, "right": manifest, "full_output": true }
+    });
+    assert_eq!(h.ok(&me, "export_data", args).await["same"], true);
+    assert_eq!(h.drain(&me).await, 1, "the nested comparison costs one request");
+}
+
+#[tokio::test]
 async fn a_profile_or_policy_refusal_has_spent_one_request() {
     let policy = "rules:\n  - {name: no_status, type: tool, tool: profile_status, action: deny}\n";
     let h = setup_with(Some(&limits(1, 1)), |dir, cfg| use_policy(dir, cfg, policy));
