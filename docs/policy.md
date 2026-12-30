@@ -168,7 +168,12 @@ It answers `409` for a tool step 4 would not gate: only approval-gated tools
 can be requested. It also answers `409` for a tool whose handler asks the
 gate itself on values it resolves (marked `gates_in_handler`,
 `handler_gates_with` or `handler_may_gate`; a test walks every
-`approvals::gate` call site and fails for an unmarked tool). A tool with a
+`approvals::gate` call site and fails for an unmarked tool). When a policy
+`require_approval` rule matches a `gates_in_handler` tool such as
+`dispatch_task` or `dispatch_resume`, the registry skips its own raw-argument
+approval bind and passes the matched rule name and admission policy digest into
+the handler's gate so the single expanded-payload approval still carries full
+policy attribution and separation-of-duties enforcement. A tool with a
 secret argument is marked `secret_args` and must bind a `gate_payload`
 projection; without one, gating it is refused (`secret_args_unprojected`)
 rather than store the secret. The full status table is in
