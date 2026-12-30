@@ -1407,7 +1407,7 @@ token issuance off until these proofs pass.
   without, CI lookups and `queue_close_merged` use the task's or caller's
   organization's token and bindings, and the hub's token never serves
   another organization. They act as the hub identity in that organization
-  (`github_caller_for`, the one `Caller::system_for` site `org_guard`
+  (`github_caller_for`, one of the two `Caller::system_job` sites `org_guard`
   admits). The poller's state is per organization in `github_poll_repos`
   (`github.v2.poll_repos` copies every row of `github_poll_state` to the
   default organization; no row is dropped, and the old table stays unread);

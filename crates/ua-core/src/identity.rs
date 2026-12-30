@@ -194,6 +194,12 @@ impl CallerProvenance {
 }
 
 /// The verified caller of one tool invocation.
+///
+/// Its fields decide what the hub lets it do, so where one is built or
+/// changed is a closed list: a credential becomes a caller in `ua-server`'s
+/// `caller_for`, and everything else goes through a named constructor below.
+/// `tests/it/caller_guard.rs` holds both the struct literals and every call to
+/// a constructor to exact counts outside test code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Caller {
     /// Identity label, e.g. `builder-1`. For anonymous callers this is the
@@ -284,6 +290,55 @@ impl Caller {
         }
     }
 
+    /// A built-in job of the hub acting for organization `org_id` under its
+    /// own label (the GitHub identity, the steering reactor): otherwise
+    /// [`Self::system_for`]. What such a label may do is its own narrow grant,
+    /// enforced by the registry.
+    pub fn system_job(label: impl Into<String>, org_id: impl Into<String>) -> Self {
+        Self { label: label.into(), ..Self::system_for(org_id) }
+    }
+
+    /// A run nobody attends, as an agent under `label` in the default
+    /// organization (an unattended routine, a memory benchmark). It carries
+    /// no human authority even when `label` is a human's, always enforces
+    /// `profile`, and names no verified principal, since no credential signed
+    /// it in.
+    pub fn unattended_run(label: impl Into<String>, profile: Profile) -> Self {
+        Self {
+            label: label.into(),
+            kind: ActorKind::Agent,
+            profile,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Internal,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+            oauth: None,
+        }
+    }
+
+    /// The same run fired by its human owner in person: it carries hub
+    /// authority. Only for a caller that has just checked that a verified
+    /// human owner is the one firing it.
+    pub fn attended_run(label: impl Into<String>, profile: Profile) -> Self {
+        Self { kind: ActorKind::Human, ..Self::unattended_run(label, profile) }
+    }
+
+    /// The hub owner at the hub host's own terminal: a local CLI caller that
+    /// carries hub authority. Only after the label was given explicitly,
+    /// found to be a hub owner's, and typed back.
+    pub fn confirmed_hub_owner(label: impl Into<String>) -> Self {
+        Self { kind: ActorKind::Human, ..Self::local(label, Transport::Cli) }
+    }
+
+    /// This caller with another tool surface. A profile grants no authority,
+    /// but it can show more tools, so the one site that changes a signed-in
+    /// caller's profile (the policy overlay) only ever narrows it.
+    pub fn with_profile(self, profile: Profile) -> Self {
+        Self { profile, ..self }
+    }
+
     /// True when this caller was authenticated via an OAuth access token.
     pub fn is_oauth(&self) -> bool {
         self.oauth.is_some()
@@ -353,6 +408,52 @@ mod tests {
         assert_eq!(
             (job.org_id.as_str(), job.label.as_str(), job.kind),
             ("org-b", "system", ActorKind::System)
+        );
+    }
+
+    /// Each named constructor's authority: its kind, whether its profile is
+    /// enforced, its transport and organization, and no verified principal.
+    #[test]
+    fn the_named_constructors_carry_only_what_they_name() {
+        let facts = |c: &Caller| {
+            assert_eq!((c.principal(), c.is_oauth(), c.session_key.is_none()), (None, false, true), "{c:?}");
+            (c.label.clone(), c.kind, c.profile.clone(), c.enforce_profile, c.transport, c.org_id.clone())
+        };
+        let org = || DEFAULT_ORG.to_string();
+        assert_eq!(
+            facts(&Caller::system_job("reactor", "org-b")),
+            (
+                "reactor".into(),
+                ActorKind::System,
+                Profile::Coordinator,
+                false,
+                Transport::Internal,
+                "org-b".into()
+            )
+        );
+        assert_eq!(
+            facts(&Caller::unattended_run("ana", Profile::Operator)),
+            ("ana".into(), ActorKind::Agent, Profile::Operator, true, Transport::Internal, org())
+        );
+        assert_eq!(
+            facts(&Caller::attended_run("ana", Profile::Operator)),
+            ("ana".into(), ActorKind::Human, Profile::Operator, true, Transport::Internal, org())
+        );
+        assert_eq!(
+            facts(&Caller::confirmed_hub_owner("ana")),
+            ("ana".into(), ActorKind::Human, Profile::Developer, false, Transport::Cli, org())
+        );
+        // A changed profile changes nothing else, the principal included.
+        let mut c = Caller::local("builder-1", Transport::Http);
+        c.kind = ActorKind::Agent;
+        c.enforce_profile = true;
+        c.principal_kind = Some(PrincipalKind::Agent);
+        c.principal_id = Some("id-1".into());
+        let n = c.clone().with_profile(Profile::Reviewer);
+        assert_eq!(n.profile, Profile::Reviewer);
+        assert_eq!(
+            (n.label.as_str(), n.kind, n.enforce_profile, n.principal()),
+            ("builder-1", ActorKind::Agent, true, Some((PrincipalKind::Agent, "id-1")))
         );
     }
 

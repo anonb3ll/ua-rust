@@ -11,6 +11,7 @@
 mod support;
 
 mod authz_guard;
+mod caller_guard;
 mod config_example;
 mod event_log_reader_guard;
 mod org_guard;

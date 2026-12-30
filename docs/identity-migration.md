@@ -1338,6 +1338,16 @@ the schema is unchanged and dual-write continues.
     an `agents` row, and recording a person's act against it is what the
     writer-passed pairs exist to prevent. `user` arrives with M1. The CLI,
     MCP stdio and anonymous callers get none.
+  - **The other fields** (added after I9). `kind`, `label`, `profile`,
+    `enforce_profile` and `transport` decide what a caller may do, so
+    `ua-core/tests/it/caller_guard.rs` pins where they are set outside test
+    code. A `Caller` literal is `caller_for`'s alone and copies the
+    credential's label and kind; every other caller comes from a named
+    constructor (`local`, `system_job`, `unattended_run`, `attended_run`,
+    `confirmed_hub_owner`, `with_profile`) whose call sites are counted by
+    file; nothing assigns a field; and an `AuthIdentity` is built outside the
+    resolver at four counted sites, each with its exact kind. Making the
+    fields private is left until test code uses the constructors too.
   - **Reads by id.** A credential row whose id is set resolves through it
     (`ua_store::principal_ids::agent_by_id`): to the agent row holding the
     id, which must be in the credential's organization, **under the label
