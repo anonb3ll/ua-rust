@@ -545,10 +545,14 @@ fn derive_run_id(tx: &rusqlite::Connection, org: &str, task_id: i64, agent: &str
     Ok(format!("run-{task_id}-{}", &h[..8]))
 }
 
+/// Maximum characters of task notes (or contract block) included in a
+/// generated dispatch prompt before truncation.
+pub(crate) const NODE_PROMPT_MAX_NOTES_CHARS: usize = 8000;
+
 /// The default prompt for a run routed to a node: the node's receipt
 /// reports the outcome, so the session is not asked to report it.
 fn node_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &str, node: &str) -> String {
-    let notes: String = notes.chars().take(8000).collect();
+    let notes: String = notes.chars().take(NODE_PROMPT_MAX_NOTES_CHARS).collect();
     format!(
         "Task #{task_id}: {}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
          outcome from this session's end; do the work and leave a clear final summary.",
@@ -560,7 +564,7 @@ fn node_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &st
 /// `notes` is the task's work order: its notes, or for a task an approved
 /// work proposal spawned, the contract block alone.
 fn default_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &str) -> String {
-    let notes: String = notes.chars().take(8000).collect();
+    let notes: String = notes.chars().take(NODE_PROMPT_MAX_NOTES_CHARS).collect();
     format!(
         "Task #{task_id}: {}\n\n{notes}\n\nYou are dispatch run {run_id}. When done, call \
          dispatch_report_self(state, run_id=\"{run_id}\", evidence=...).",
@@ -663,7 +667,7 @@ fn normalize_posix_path(raw: &str) -> String {
 
 /// Validate a safe absolute POSIX path (no leading/trailing whitespace, no NUL
 /// or control bytes, no `.` or `..` segments, at most 4096 chars).
-fn validate_safe_posix_path(field: &str, raw: &str) -> UaResult<String> {
+pub(crate) fn validate_safe_posix_path(field: &str, raw: &str) -> UaResult<String> {
     if raw.is_empty() || raw != raw.trim() {
         return Err(UaError::invalid(format!("{field} must not be blank or have surrounding whitespace")));
     }

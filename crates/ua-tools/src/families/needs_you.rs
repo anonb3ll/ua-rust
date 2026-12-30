@@ -1,9 +1,10 @@
-//! What waits on one person (`docs/attention.md`, slice 3, task #3407):
-//! `coordination_manage(action="needs_you")`.
+//! What waits on one person (`docs/attention.md`, slice 3, task #3407;
+//! proposed plans added in task #3490): `coordination_manage(action="needs_you")`.
 //!
-//! A read-only view over pending approvals, open questions and tasks. It
-//! stores nothing and decides nothing: an approval is still resolved by
-//! `approval_resolve` alone, and a question by `question_answer`.
+//! A read-only view over pending approvals, open questions, tasks and pending
+//! work proposals ("plans"). It stores nothing and decides nothing: an
+//! approval is still resolved by `approval_resolve` alone, a question by
+//! `question_answer`, and a plan by `work_proposal_decide`.
 
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -12,6 +13,7 @@ use serde_json::{Map, Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::questions::{self as store, Filter};
 
+use super::governance;
 use super::injection::mark_untrusted;
 use super::questions;
 use crate::approvals;
@@ -40,6 +42,7 @@ pub(crate) async fn needs_you(ctx: ToolCtx, a: NeedsYouArgs) -> UaResult<Value> 
         return Err(UaError::invalid(format!("limit must be 1 to {LIMIT_MAX}")));
     }
     let resolves = ctx.allows_tool("approval_resolve");
+    let decides_plans = governance::can_decide_work_proposals(&ctx);
     let (caller, cfg) = (ctx.caller.clone(), ctx.hub.cfg().clone());
     let ui_fence = crate::people::current_ui_session();
     ctx.hub
@@ -56,6 +59,10 @@ pub(crate) async fn needs_you(ctx: ToolCtx, a: NeedsYouArgs) -> UaResult<Value> 
                 ),
                 ("questions", question_rows(c, &caller.org_id, limit)),
                 ("tasks", task_rows(c, &caller, limit)),
+                (
+                    "plans",
+                    if decides_plans { plan_rows(c, &caller.org_id, limit) } else { Ok((Vec::new(), 0)) },
+                ),
             ];
             Ok(combine(read))
         })
@@ -64,7 +71,7 @@ pub(crate) async fn needs_you(ctx: ToolCtx, a: NeedsYouArgs) -> UaResult<Value> 
 
 /// The sources as one list. A source that could not be read is named and
 /// leaves the total unknown, so a short list never looks like the whole one.
-fn combine(read: [(&str, UaResult<Source>); 3]) -> Value {
+fn combine(read: [(&str, UaResult<Source>); 4]) -> Value {
     let (mut rows, mut sources) = (Vec::new(), Map::new());
     let mut total = Some(0);
     for (name, source) in read {
@@ -231,6 +238,32 @@ fn task_rows(c: &Connection, caller: &Caller, limit: i64) -> UaResult<Source> {
                 "task_run_count": task_run_count,
             });
             mark_untrusted(&mut v, "task", None);
+            v
+        })
+        .collect();
+    Ok((rows, total))
+}
+
+fn plan_rows(c: &Connection, org: &str, limit: i64) -> UaResult<Source> {
+    let (plans, total) = ua_store::task_reads::pending_work_proposals(c, org, limit)?;
+    let rows = plans
+        .into_iter()
+        .map(|p| {
+            let mut v = json!({
+                "kind": "plan",
+                "id": p.id,
+                "title": p.title,
+                "from": p.proposer,
+                "why": p.goal,
+                "recommendation": null,
+                "blocks": null,
+                "minutes": null,
+                "created_at": p.created_at,
+                "link": format!("/ui/app/plans/{}", p.id),
+                "pending_items": p.pending_items,
+                "total_items": p.total_items,
+            });
+            mark_untrusted(&mut v, "plan", Some(&p.proposer));
             v
         })
         .collect();

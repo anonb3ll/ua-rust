@@ -133,7 +133,7 @@ withdraw.
 ## Slice 3: the Needs-you queue
 
 `question_list` answers for questions only. A read tool action, `needs_you`,
-combines three sources for a verified person:
+combines four sources for a verified person:
 
 1. pending approvals the caller may approve, by the checks `approval_resolve`
    makes (it decides again when the person acts). A person whose profile has no
@@ -142,7 +142,11 @@ combines three sources for a verified person:
    row;
 2. open questions;
 3. tasks whose `next_owner` is that person, or whose lane is `operator-only`,
-   and that are not finished, parked or archived.
+   and that are not finished, parked or archived;
+4. pending work proposals (`plans`) in the caller's organization, for a caller
+   who may decide them (`work_proposal_decide`: verified human authority and a
+   profile that allows the action). Callers who cannot decide work proposals
+   get a total of 0.
 
 Order: what blocks all of an agent's work, then part of it, then the rest;
 inside each group, oldest first. Each row has a kind, a title, why it matters,
