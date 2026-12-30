@@ -389,8 +389,12 @@ it("joins roster, sessions, waits, last results, startability, and lazy action b
   expect(within(staleCard).getByText("not running")).toBeTruthy();
   expect(within(staleCard).queryByText("free")).toBeNull();
 
-  // Classic view link remains until classic Agents retires.
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/agents");
+  // Session item displays session.kind alongside session id.
+  const sessItem = within(card1).getByText("sess-1").closest("li")!;
+  expect(sessItem.textContent).toContain("interactive");
+
+  // Retired Classic view link is absent.
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   // Single SSE stream opened for live refresh (no polling loop).
   expect(FakeEventSource.instances).toHaveLength(1);
@@ -2584,4 +2588,186 @@ it("handles Step 2 HTTP 202 (expired pass re-park), policy_changed without spuri
   const authAlert = await within(panel3).findByRole("alert");
   expect(authAlert.textContent).toContain("Run status unknown");
   expect(authAlert.textContent).toContain("session expired");
+});
+
+it("keeps unconfirmed cancelled stops and lost-lease dispatches listed as Stop unconfirmed without a Stop button across reloads until confirmed", async () => {
+  sessionReply = ownerStartSession();
+  let confirmed = false;
+
+  answer = (tool, args) => {
+    if (tool === "agent_list") {
+      return [
+        200,
+        {
+          agents: [
+            {
+              label: "builder-1",
+              status: "offline",
+              kind: "executor",
+              host: "worker-a",
+              last_seen: "2026-12-30T01:40:00Z",
+              open_sessions: 0,
+              active_tasks: 0,
+            },
+            {
+              label: "builder-lost",
+              status: "offline",
+              kind: "executor",
+              host: "worker-b",
+              last_seen: "2026-12-30T01:39:00Z",
+              open_sessions: 0,
+              active_tasks: 0,
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "session_list") {
+      return [200, { sessions: [], open: 0, live: 0, total: 0 }];
+    }
+    if (tool === "run_list") {
+      return [
+        200,
+        {
+          runs: [
+            {
+              run_id: "run-unconfirmed-cancel",
+              kind: "dispatch",
+              agent: "builder-1",
+              task_id: 42,
+              status: "cancelled",
+              outcome: "cancelled",
+              termination_outcome: confirmed ? "confirmed" : "requested",
+              started_at: "2026-12-30T01:35:00Z",
+              ended_at: "2026-12-30T01:38:00Z",
+            },
+            {
+              run_id: "run-lost-lease",
+              kind: "dispatch",
+              agent: "builder-lost",
+              task_id: 43,
+              status: "failed",
+              outcome: "failed",
+              failure_reason: "lease_expired_outcome_unknown",
+              termination_outcome: confirmed ? "confirmed" : "",
+              started_at: "2026-12-30T01:30:00Z",
+              ended_at: "2026-12-30T01:37:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  // Fresh mount (simulating page reload): both runs remain on active agent cards as "Stop unconfirmed"
+  // with no Stop button, and neither is shown as a settled lastResult.
+  openAgents();
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+  const dispatchSlot1 = card1.querySelector('[data-slot="hub-dispatch-runs"]')!;
+  expect(dispatchSlot1).not.toBeNull();
+  expect(dispatchSlot1.textContent).toContain("run-unconfirmed-cancel");
+  expect(within(dispatchSlot1 as HTMLElement).getByText("Stop unconfirmed")).toBeTruthy();
+  expect(dispatchSlot1.textContent).toContain("hub recorded cancellation");
+  expect(within(card1).queryByRole("button", { name: /Stop/i })).toBeNull();
+  expect(within(card1).getByText("No recent finished run or task.")).toBeTruthy();
+
+  const cardLost = await screen.findByRole("article", { name: "builder-lost" });
+  const dispatchSlotLost = cardLost.querySelector('[data-slot="hub-dispatch-runs"]')!;
+  expect(dispatchSlotLost).not.toBeNull();
+  expect(dispatchSlotLost.textContent).toContain("run-lost-lease");
+  expect(within(dispatchSlotLost as HTMLElement).getByText("Stop unconfirmed")).toBeTruthy();
+  expect(dispatchSlotLost.textContent).toContain("hub recorded failure");
+  expect(within(cardLost).queryByRole("button", { name: /Stop/i })).toBeNull();
+  expect(within(cardLost).getByText("No recent finished run or task.")).toBeTruthy();
+
+  // Once the node confirms termination, both leave Hub-dispatched runs and settle into Last result.
+  cleanup();
+  confirmed = true;
+  openAgents();
+  const settledCard1 = await screen.findByRole("article", { name: "builder-1" });
+  expect(settledCard1.querySelector('[data-slot="hub-dispatch-runs"]')).toBeNull();
+  expect(within(settledCard1).getByText("run-unconfirmed-cancel")).toBeTruthy();
+  expect(within(settledCard1).getByText("cancelled")).toBeTruthy();
+});
+
+it("disables card Start, Assign task, and Message buttons while Start is in flight so the Start panel cannot be unmounted", async () => {
+  sessionReply = ownerStartSession();
+  let releaseApproval!: () => void;
+  let dispatchCalls = 0;
+
+  answer = (tool, args) => {
+    if (tool === "dispatch_task") {
+      dispatchCalls += 1;
+      if (dispatchCalls === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 141, status: "pending" }];
+      }
+      return [
+        200,
+        {
+          ok: true,
+          run_id: "run-42-141",
+          state: "launched",
+          node: "worker-node",
+          backend: "agy",
+          cwd: "/srv/work/repo/.worktrees/task-42",
+          task_id: 42,
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url) => {
+    if (url === "/api/approvals/141") {
+      return Promise.resolve(Response.json(makeParkedDispatchApproval(141)));
+    }
+    if (url === "/api/action/approval") {
+      return new Promise<Response>((resolve) => {
+        releaseApproval = () => resolve(Response.json({ ok: true, id: 141 }));
+      });
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  const actionsSlot = card.querySelector('[data-slot="agent-actions"]') as HTMLElement;
+  const assignBtn = within(actionsSlot).getByRole("button", { name: "Assign task" }) as HTMLButtonElement;
+  const messageBtn = within(actionsSlot).getByRole("button", { name: "Message" }) as HTMLButtonElement;
+  const startBtn = within(actionsSlot).getByRole("button", { name: "Start" }) as HTMLButtonElement;
+
+  fireEvent.click(startBtn);
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+  fireEvent.change(within(panel).getByLabelText("Or task #"), { target: { value: "42" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+  await within(panel).findByRole("region", { name: "Node dispatch" });
+
+  // Before confirming, the card action buttons remain enabled.
+  expect(assignBtn.disabled).toBe(false);
+  expect(messageBtn.disabled).toBe(false);
+  expect(startBtn.disabled).toBe(false);
+
+  // While Confirm & start is in flight, all three card buttons are disabled and clicking them keeps the Start panel mounted.
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+  await waitFor(() => {
+    expect(assignBtn.disabled).toBe(true);
+    expect(messageBtn.disabled).toBe(true);
+    expect(startBtn.disabled).toBe(true);
+  });
+
+  fireEvent.click(assignBtn);
+  fireEvent.click(messageBtn);
+  fireEvent.click(startBtn);
+  expect(within(card).getByRole("region", { name: "Start builder-1" })).toBeTruthy();
+
+  // Once the start finishes, the buttons re-enable cleanly.
+  releaseApproval();
+  await within(panel).findByRole("status", { name: "Started builder-1" });
+  await waitFor(() => {
+    expect(assignBtn.disabled).toBe(false);
+    expect(messageBtn.disabled).toBe(false);
+    expect(startBtn.disabled).toBe(false);
+  });
 });

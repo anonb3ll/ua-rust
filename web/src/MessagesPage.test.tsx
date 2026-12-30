@@ -131,7 +131,7 @@ it("preserves the verbatim read-only banner, reverses rows newest-first, escapes
   openMessages("/ui/app/messages");
 
   expect(await screen.findByText(MESSAGES_READONLY_BANNER)).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/messages");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   const items = await screen.findAllByRole("listitem");
   expect(items).toHaveLength(2);

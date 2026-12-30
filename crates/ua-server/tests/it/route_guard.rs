@@ -46,7 +46,6 @@ const OAUTH: &str = "OAuth endpoint: its own client authentication, no governed 
 const STATIC: &str = "embedded file or redirect; reads no data";
 const CONTROL_CALL: &str = "one call the admission table exempts, so people can always decide";
 const ONE_CALL: &str = "one governed call";
-const PAGE: &str = "the page extractor takes one permit for every call of the page";
 const MOVED: &str = "redirects to the application page that replaced it; reads no data";
 const GONE: &str = "answers that the feature is gone or not built";
 const SIGNED: &str = "the sender's signature is checked here; what it starts goes through the registry";
@@ -168,8 +167,8 @@ const ROUTES: &[Row] = &[
     ("ui/mod.rs", "GET /ui/plans", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/plans/{id}", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/delegations/{id}", Retired, MOVED),
-    ("ui/mod.rs", "GET /ui/agents", RequestPermit, PAGE),
-    ("ui/mod.rs", "GET /ui/messages", RequestPermit, PAGE),
+    ("ui/mod.rs", "GET /ui/agents", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/messages", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/runs", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/runs/{id}", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/routines", Retired, MOVED),

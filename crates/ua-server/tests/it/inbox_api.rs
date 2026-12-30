@@ -1320,13 +1320,32 @@ async fn inbox_summary_and_ui_messages_expose_sender_kind() {
     assert_eq!(find("hub-questions")["sender_kind"], "hub");
     assert_eq!(find("legacy-sender")["sender_kind"], Value::Null);
 
-    // Check classic `/ui/messages` renders chips for known kinds and omits chip on legacy null.
+    // Legacy `/ui/messages` redirects 302 to React `/ui/app/messages` preserving query strings,
+    // and the React page's `message_list` tool endpoint surfaces the exact verified `sender_kind` values.
     let cookie = hub.sign_in("operator").await;
     let resp = hub.send(get("/ui/messages?agent=builder-1", Some(&cookie), None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = common::text_body(resp).await;
-    assert!(html.contains("<strong>builder-2</strong> <span class=\"chip\">agent</span>"), "{html}");
-    assert!(html.contains("<strong>operator</strong> <span class=\"chip\">person</span>"), "{html}");
-    assert!(html.contains("<strong>hub-questions</strong> <span class=\"chip\">hub</span>"), "{html}");
-    assert!(html.contains("<strong>legacy-sender</strong> →"), "legacy null must omit chip: {html}");
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/messages?agent=builder-1");
+
+    let csrf = hub.csrf(&cookie).await;
+    let list_resp = hub
+        .send(common::post_json(
+            "/api/tools/message_list",
+            &json!({ "to_agent": "builder-1", "limit": 200 }),
+            &[("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())],
+        ))
+        .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed = common::json_body(list_resp).await;
+    let listed_msgs = listed["messages"].as_array().unwrap();
+    let find_listed = |from: &str| {
+        listed_msgs
+            .iter()
+            .find(|m| m["from_agent"] == from)
+            .unwrap_or_else(|| panic!("missing {from} in message_list: {listed_msgs:?}"))
+    };
+    assert_eq!(find_listed("builder-2")["sender_kind"], "agent");
+    assert_eq!(find_listed("operator")["sender_kind"], "person");
+    assert_eq!(find_listed("hub-questions")["sender_kind"], "hub");
+    assert_eq!(find_listed("legacy-sender")["sender_kind"], Value::Null);
 }

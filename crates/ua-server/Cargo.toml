@@ -80,8 +80,6 @@ rustls.workspace = true
 # TLS feature of its own: it runs over the stream `ua_ingress::socket`
 # dials (TCP, then rustls with the platform verifier).
 tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake"] }
-askama = "0.16.1"
-askama_web = { version = "0.16.0", features = ["axum-0.8"] }
 memory-serve = "2.4.0"
 serde_urlencoded = "0.7"
 # Hub listeners: both loopback families of the port (IPV6_V6ONLY), and

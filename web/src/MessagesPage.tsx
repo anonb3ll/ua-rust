@@ -36,7 +36,7 @@ export function MessagesPage({
   }
 
   const unreadCount = asText(list.data?.unread);
-  // Reverse newest-first matching `crates/ua-server/src/ui/coord.rs:384`.
+  // Reverse newest-first so the latest messages appear at the top.
   const rows = list.data?.messages ? [...list.data.messages].reverse() : [];
 
   return (
@@ -47,9 +47,6 @@ export function MessagesPage({
           <p className="mt-1 text-sm text-muted">{MESSAGES_READONLY_BANNER}</p>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/messages" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

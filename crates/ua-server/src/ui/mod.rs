@@ -1,43 +1,29 @@
-//! Server-rendered Control Center at `/ui`.
+//! Control Center web UI at `/ui`.
 //!
-//! Remaining classic pages are read-only askama templates (`templates/ui/`),
-//! retired routes redirect to the React app at `/ui/app`, and static files are
-//! embedded with memory-serve. Every read goes through
-//! [`ua_tools::Registry::call`] with the request's caller (transport `ui`), so
-//! profiles, policy, the approval gate and the ledger apply exactly as they do
-//! for MCP.
+//! All screens are served by the React Control Center at `/ui/app` ([`spa`]),
+//! whose static bundle under `static/app/` is embedded in release builds with
+//! `memory-serve`. Legacy classic `/ui/*` routes redirect to their `/ui/app/*`
+//! equivalents so existing bookmarks, notifications, and open tabs keep
+//! working.
 //!
-//! The `/ui` router stays behind [`csrf::protect`] until the last classic page
-//! is retired so security headers and CSRF protections remain active on `/ui`.
+//! The `/ui` router stays behind [`csrf::protect`] so security headers (CSP,
+//! `nosniff`, `DENY`, `Referrer-Policy`) and CSRF checks remain active on `/ui`.
 
 pub mod csrf;
 
-mod coord;
 mod spa;
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use askama::Template;
-use askama_web::WebTemplate;
 use axum::Router;
-use axum::extract::{FromRequestParts, Path, Query};
+use axum::extract::Path;
 use axum::http::header::{HeaderMap, HeaderName};
-use axum::http::request::Parts;
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Map, Value, json};
-use ua_core::identity::Transport;
-use ua_core::{ActorKind, Caller, UaError, UaResult};
-use ua_tools::Spend;
-use ua_tools::org_limits::{Permit, Work};
 
 use crate::AppState;
-use crate::auth::{AuthIdentity, caller_for, session_key};
-use crate::limits;
 
-/// Every `/ui` route, with the CSRF middleware and the embedded assets.
+/// Every `/ui` route, with the CSRF/security-headers middleware and embedded assets.
 pub fn routes(state: AppState) -> Router<AppState> {
     let assets = memory_serve::load!().index_file(None).into_router();
     Router::new()
@@ -53,8 +39,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/plans", get(redirect_plans))
         .route("/ui/plans/{id}", get(redirect_plan_detail))
         .route("/ui/delegations/{id}", get(redirect_delegation_detail))
-        .route("/ui/agents", get(coord::agents))
-        .route("/ui/messages", get(coord::messages))
+        .route("/ui/agents", get(redirect_agents))
+        .route("/ui/messages", get(redirect_messages))
         .route("/ui/runs", get(redirect_runs))
         .route("/ui/runs/{id}", get(redirect_run_detail))
         .route("/ui/routines", get(redirect_routines))
@@ -74,12 +60,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 /// Redirect a retired classic `/ui` route to its React `/ui/app` view.
 ///
-/// Classic templates enable `hx-boost="true"` on `<body>`, so clicking an
-/// internal link to a retired route sends `HX-Request: true` over XHR. A
-/// plain `302`/`303` redirect would cause htmx to follow the redirect inside
-/// XHR and swap only `<body>` of the React `index.html`, skipping its `<head>`
-/// module script and leaving a blank page. Answering `200 OK` with an empty
-/// body and `HX-Redirect` makes htmx perform a full page load instead.
+/// Kept for one release after classic pages retire so any classic tab still
+/// open across a hub update (which enabled `hx-boost="true"` on `<body>` and
+/// sends `HX-Request: true` over XHR) gets `200 OK` with an empty body and
+/// `HX-Redirect` to perform a full page load of the React app instead of
+/// swapping only `<body>` of `index.html`.
 fn redirect_to_app_with_status(
     headers: &HeaderMap,
     status: StatusCode,
@@ -178,6 +163,22 @@ async fn redirect_delegation_detail(headers: HeaderMap, Path(id): Path<i64>, uri
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/delegations/{id}?{q}"),
         _ => format!("/ui/app/delegations/{id}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_agents(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/agents?{q}"),
+        _ => "/ui/app/agents".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_messages(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/messages?{q}"),
+        _ => "/ui/app/messages".to_string(),
     };
     redirect_to_app(&headers, loc)
 }
@@ -297,231 +298,6 @@ async fn redirect_activity(headers: HeaderMap, uri: Uri) -> Response {
     redirect_to_app(&headers, loc)
 }
 
-#[derive(Template, WebTemplate)]
-#[template(path = "ui/missing.html")]
-pub struct MissingPage {
-    pub page: PageCtx,
-    pub what: String,
-    pub back: &'static str,
-}
-
-/// What the shared layout needs on every page.
-#[derive(Debug, Clone)]
-pub struct PageCtx {
-    pub nav: &'static str,
-    pub title: String,
-    pub who: String,
-    pub verified: bool,
-    pub kind: String,
-    pub profile: String,
-    pub csrf: String,
-    /// The browser session's own CSRF token, for the sign-out form; `None`
-    /// without a cookie session (a bearer token has nothing to sign out).
-    pub session_csrf: Option<String>,
-    pub flash: Option<String>,
-    pub error: Option<String>,
-}
-
-/// The per-request UI context: the governed caller plus layout data.
-pub struct Ui {
-    pub state: AppState,
-    pub caller: Caller,
-    pub verified: bool,
-    pub csrf: String,
-    pub session_csrf: Option<String>,
-    pub flash: Option<String>,
-    /// The organization's budget for this one page or action: every call it
-    /// makes rides on it.
-    permit: Option<Arc<Permit>>,
-}
-
-impl FromRequestParts<AppState> for Ui {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        // Fail closed: the auth layer always sets the identity. If a router
-        // change ever drops that layer, refuse rather than run as anonymous.
-        let Some(id) = parts.extensions.get::<AuthIdentity>().cloned() else {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "identity layer missing").into_response());
-        };
-        let csrf = parts
-            .extensions
-            .get::<csrf::CsrfToken>()
-            .map(|t| t.0.clone())
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "csrf layer missing").into_response())?;
-        let caller = caller_for(state, &id, session_key(&parts.headers), Transport::Ui);
-        let q: HashMap<String, String> =
-            Query::try_from_uri(&parts.uri).map(|Query(q)| q).unwrap_or_default();
-        let approval = q.get("approval").and_then(|a| a.parse::<i64>().ok());
-        let flash = q.get("flash").and_then(|f| flash_text(f, approval));
-        let session_csrf = crate::login::csrf_token(&parts.extensions).map(str::to_string);
-        let work = page_work(parts);
-        let mut ui = Self {
-            state: state.clone(),
-            caller,
-            verified: id.verified,
-            csrf,
-            session_csrf,
-            flash,
-            permit: None,
-        };
-        let spend = Spend::Work { operation: parts.uri.path(), work };
-        match limits::request(state, &ui.caller, spend).await {
-            Ok(permit) => ui.permit = permit,
-            Err(e) => return Err(ui.refused(&e)),
-        }
-        Ok(ui)
-    }
-}
-
-/// What the strongest call of a page needs. Every action (a POST) writes, and
-/// so does the agents page, whose session list first closes the sessions that
-/// went stale. Every other page only reads.
-fn page_work(parts: &Parts) -> Work {
-    let writes = parts.method == Method::POST || parts.uri.path() == "/ui/agents";
-    if writes { Work::Write } else { Work::Read }
-}
-
-impl Ui {
-    /// The answer when the organization's budget refuses the page: a page
-    /// that says so.
-    fn refused(&self, e: &UaError) -> Response {
-        let Some(flat) = limits::refused(e) else { return limits::status(e).into_response() };
-        let page = MissingPage {
-            page: self.page("", "Try again later", Some(e.to_string())),
-            what: "page".into(),
-            back: "/ui",
-        };
-        let mut resp = render(flat.status(), page);
-        if let Some(wait) = flat.headers().get(header::RETRY_AFTER) {
-            resp.headers_mut().insert(header::RETRY_AFTER, wait.clone());
-        }
-        resp
-    }
-
-    /// Run part of this page's work on the page's own budget.
-    fn held<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> {
-        limits::holding(self.permit.clone(), fut)
-    }
-
-    /// Call a tool as this request's caller.
-    pub async fn call(&self, tool: &str, args: Value) -> UaResult<Value> {
-        let provenance = ua_core::CallerProvenance::new(
-            ua_core::ProvenanceSource::Ui,
-            "control-center",
-            Some(env!("CARGO_PKG_VERSION")),
-            None,
-        );
-        ua_tools::approvals::with_caller_provenance(
-            provenance,
-            self.held(self.state.registry.call(&self.state.hub, &self.caller, tool, args)),
-        )
-        .await
-    }
-
-    /// Whether this request is a verified human's browser session, the only
-    /// caller whose page reads may leave no `tool_calls` rows.
-    fn human_session(&self) -> bool {
-        self.session_csrf.is_some() && self.verified && self.caller.kind == ActorKind::Human
-    }
-
-    /// A read that composes a page. For a verified human's browser session it
-    /// runs inside [`ua_tools::registry::page_reads`], so a successful
-    /// skip-eligible read leaves no `tool_calls` row. Any other caller (an
-    /// agent token on `/ui`, local anonymous use) records every call as
-    /// [`Ui::call`] does.
-    pub async fn call_read(&self, tool: &str, args: Value) -> UaResult<Value> {
-        if self.human_session() {
-            ua_tools::registry::page_reads(self.call(tool, args)).await
-        } else {
-            self.call(tool, args).await
-        }
-    }
-
-    /// Like [`Ui::call_read`], with the error flattened to display text.
-    pub async fn read(&self, tool: &str, args: Value) -> Result<Value, String> {
-        self.call_read(tool, args).await.map_err(|e| describe(tool, &e))
-    }
-
-    pub fn page(&self, nav: &'static str, title: impl Into<String>, error: Option<String>) -> PageCtx {
-        PageCtx {
-            nav,
-            title: title.into(),
-            who: self.caller.label.clone(),
-            verified: self.verified,
-            kind: serde_json::to_value(self.caller.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default(),
-            profile: self.caller.profile.as_str().to_string(),
-            csrf: self.csrf.clone(),
-            session_csrf: self.session_csrf.clone(),
-            flash: self.flash.clone(),
-            error,
-        }
-    }
-}
-
-/// Fixed flash messages. Only these codes render, so a crafted link cannot
-/// put arbitrary text on the page.
-fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
-    match code {
-        "parked" => Some(match approval {
-            Some(id) => {
-                format!("This change needs a human approval: approval #{id} is pending in the Inbox.")
-            }
-            None => "This change needs a human approval; it is pending in the Inbox.".into(),
-        }),
-        _ => None,
-    }
-}
-
-/// One line describing a refused call.
-pub fn describe(tool: &str, e: &UaError) -> String {
-    match e {
-        UaError::Denied { reason_code, reason, .. } if reason_code == "profile_denied" => {
-            format!("{tool} is not available to your profile ({reason})")
-        }
-        other => crate::compat_api::public_error_message(other),
-    }
-}
-
-/// Render a template with a status code.
-pub fn render(status: StatusCode, tpl: impl IntoResponse) -> Response {
-    (status, tpl).into_response()
-}
-
-// ---------------------------------------------------------------------------
-// JSON helpers for view models.
-
-/// A field as display text: strings as-is, numbers and booleans printed,
-/// null and missing as empty.
-pub fn text(v: &Value, key: &str) -> String {
-    match v.get(key) {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    }
-}
-
-pub fn int(v: &Value, key: &str) -> i64 {
-    v.get(key).and_then(Value::as_i64).unwrap_or_default()
-}
-
-pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
-}
-
-/// Shorten long text for a list cell.
-pub fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
-}
-
 const SECRET_HINTS: [&str; 8] =
     ["token", "secret", "password", "passwd", "api_key", "apikey", "authorization", "cookie"];
 
@@ -545,11 +321,6 @@ pub fn redact(v: &Value) -> Value {
     }
 }
 
-/// Treat an empty form field as absent.
-pub fn non_empty(s: &Option<String>) -> Option<String> {
-    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,12 +332,6 @@ mod tests {
         assert_eq!(r["nested"]["api_key"], "[redacted]");
         assert_eq!(r["nested"]["list"][0]["Token"], "[redacted]");
         assert_eq!(r["a"], 1);
-    }
-
-    #[test]
-    fn unknown_flash_codes_render_nothing() {
-        assert!(flash_text("<script>", None).is_none());
-        assert!(flash_text("parked", Some(4)).unwrap().contains("#4"));
     }
 
     #[test]
