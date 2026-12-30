@@ -84,7 +84,9 @@ A **claim operation** (`claim_op = {id, mode, issued_at}`) makes a claim
 durable. If the node loses the answer, it asks again under the same id and
 gets the same item while that item is still runnable, without a second
 attempt. `mode = "reconcile"` never selects work. It settles a pending
-operation and reports what the operation became.
+operation and reports what the operation became. `node_register` advertises
+`node_claim_op_v1` in `hub_features` so nodes know the hub serves durable claim
+operations and reconciliation.
 
 ### Receipts
 
