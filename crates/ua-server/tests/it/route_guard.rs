@@ -47,7 +47,6 @@ const STATIC: &str = "embedded file or redirect; reads no data";
 const CONTROL_CALL: &str = "one call the admission table exempts, so people can always decide";
 const ONE_CALL: &str = "one governed call";
 const PAGE: &str = "the page extractor takes one permit for every call of the page";
-const ACTION: &str = "the page extractor takes one write permit for the action";
 const MOVED: &str = "redirects to the application page that replaced it; reads no data";
 const GONE: &str = "answers that the feature is gone or not built";
 const SIGNED: &str = "the sender's signature is checked here; what it starts goes through the registry";
@@ -177,13 +176,10 @@ const ROUTES: &[Row] = &[
     ("ui/mod.rs", "GET /ui/costs", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/memory", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/memory/{id}", Retired, MOVED),
-    ("ui/mod.rs", "GET /ui/kg", RequestPermit, PAGE),
-    ("ui/mod.rs", "GET /ui/kg/entities/{id}", RequestPermit, PAGE),
-    ("ui/mod.rs", "GET /ui/kg/review", RequestPermit, PAGE),
-    ("ui/mod.rs", "POST /ui/kg/review/facts/{id}", RequestPermit, ACTION),
-    ("ui/mod.rs", "POST /ui/kg/review/merges", RequestPermit, ACTION),
-    ("ui/mod.rs", "POST /ui/kg/review/ontology/publish", RequestPermit, ACTION),
-    ("ui/mod.rs", "GET /ui/kg/graph", RequestPermit, PAGE),
+    ("ui/mod.rs", "GET /ui/kg", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/kg/entities/{id}", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/kg/review", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/kg/graph", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/computations", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/computations/{id}", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/activity", Retired, MOVED),

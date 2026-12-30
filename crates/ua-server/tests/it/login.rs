@@ -395,7 +395,7 @@ async fn sign_out_works_from_every_page_over_plain_http() {
     cfg.public_url = Some("http://hub.example.com:8765".into());
     cfg.ui_cookie_secure = false;
     let hub = TestHub::new(cfg);
-    for path in ["/login/passkeys", "/ui/kg"] {
+    for path in ["/login/passkeys", "/ui/messages"] {
         let cookie = hub.sign_in("operator").await;
         let page = hub.send(get(path, Some(&cookie), None)).await;
         assert_eq!(page.status(), 200, "{path}");
@@ -1028,7 +1028,7 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
     // Tenant access: reads of its own organization still work.
     let (status, v) = cookie_call(&hub, &removed, "task_list", json!({})).await;
     assert_eq!(status, 200, "{v}");
-    let page = hub.send(get("/ui/kg", Some(&removed), None)).await;
+    let page = hub.send(get("/ui/agents", Some(&removed), None)).await;
     assert_eq!(page.status(), 200);
 
     // Control: the hub owner still listed keeps its hub authority.
@@ -1101,19 +1101,27 @@ async fn an_auditor_session_writes_through_no_adapter() {
         assert!(text.contains("role_read_only") || text.contains("auditor reads only"), "{path}: {text}");
     }
 
-    // The Control Center form (must be a live form route with the `/ui`
-    // `_csrf` field so refusal proves the auditor's `role_read_only` gate,
-    // not a 404 or CSRF failure).
-    let resp = hub
+    // Classic KG form writes are retired (404 even with a valid `/ui` CSRF
+    // token), and the React replacement's tool endpoint refuses the auditor
+    // with `role_read_only`.
+    let retired = hub
         .send(form(
             "/ui/kg/review/ontology/publish",
             &[("kind", "class"), ("name", "AuditorClass"), ("_csrf", &csrf)],
             Some(&auditor),
         ))
         .await;
-    assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN, "{}", resp.status());
-    let body = text_body(resp).await;
-    assert!(body.contains("role_read_only") || body.contains("auditor reads only"), "{body}");
+    assert_eq!(retired.status(), axum::http::StatusCode::NOT_FOUND, "{}", retired.status());
+
+    let (status, v) = cookie_call(
+        &hub,
+        &auditor,
+        "kg_ontology_publish",
+        json!({ "kind": "class", "name": "AuditorClass" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["reason_code"], "role_read_only", "{v}");
 
     assert_eq!(counts(&hub), before, "nothing was written");
 }

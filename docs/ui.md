@@ -51,7 +51,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Routines | `/ui/app/routines` | React routine list (`routine_list`) with each routine's trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. Legacy `/ui/routines` answers `302 Found` to it preserving query strings. |
 | Costs | `/ui/app/costs` | React read-only cost ledger rollup (`cost_rollup`) grouped by org, agent, task, session, run, provider, model or billing, with time-range filters and incomplete/unknown-cost indicators. Legacy `/ui/costs` answers `302 Found` to it preserving query strings. |
 | Memory | `/ui/app/memory`, `/ui/app/memory/{id}` | React memory note search and detail view. Legacy `/ui/memory` and `/ui/memory/{id}` answer `302 Found` to them preserving query strings. |
-| Knowledge Graph | `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph` | Local and global search (`kg_search`), entity detail and world-time timeline, governed review queue for proposed facts, `same_as` merges, contradictions and draft ontology publication (`kg_fact_review`, `kg_entity_merge`, `kg_ontology_publish`), and bounded inline-SVG `kg_path` / `graph_traverse` graph views. |
+| Knowledge Graph | `/ui/app/kg`, `/ui/app/kg/entities/{id}`, `/ui/app/kg/review`, `/ui/app/kg/graph` | React local and global search (`kg_search`), entity detail and world-time timeline, governed review queue for proposed facts, `same_as` merges, contradictions and draft ontology publication (`kg_fact_review`, `kg_entity_merge`, `kg_ontology_publish`), and bounded inline-SVG `kg_path` / `graph_traverse` graph views. Legacy `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, and `/ui/kg/graph` answer `302 Found` to them preserving query strings; classic `/ui/kg/review/*` POST form routes are retired. |
 | Computations | `/ui/app/computations`, `/ui/app/computations/{id}` | React attested computation list and detail views (`computation_list`, `computation_get`) with explicit attestation gates (`Attested`, `Stale definition`, `Unattested`, and failure refusal banners that hide unverified headline figures), plus click-only `computation_verify` (`POST /api/tools/computation_verify`). Legacy `/ui/computations` and `/ui/computations/{id}` answer `302 Found` to them preserving query strings; classic `POST /ui/computations/{id}/verify` is retired. |
 | Activity | `/ui/app/activity` | React live event ledger over `/api/events/stream`, filtered by channel prefix, prefixing foreign-organization originators as `org/name`, with on-demand `event_log_verify`. Legacy `/ui/activity` answers `302 Found` to `/ui/app/activity` (preserving `channel_prefix` and stripping `verify`); `/ui/activity/stream` is retired. |
 
@@ -230,19 +230,20 @@ UI prints JSON.
   `/ui/app/approvals/{id}`), bounded pure-React inline-SVG `kg_path` and
   `k_hop` (`graph_traverse`) views capped at 36 nodes / 72 edges, verbatim
   untrusted-data framing across all four screens, and 401 cache clearing out of
-  `Promise.allSettled` (classic `/ui/kg`, `/ui/kg/entities/{id}`,
-  `/ui/kg/review`, and `/ui/kg/graph` remain available as fallback).
+  `Promise.allSettled` (legacy `/ui/kg`, `/ui/kg/entities/{id}`,
+  `/ui/kg/review`, and `/ui/kg/graph` answer `302 Found` to them preserving
+  query strings; classic `/ui/kg/review/*` POST routes are retired).
 
 Every Control Center navigation screen now has a React view under `/ui/app`;
 classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
 `/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/runs`,
 `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
+`/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph`,
 `/ui/computations`, `/ui/computations/{id}`, and `/ui/activity` answer
 `302 Found` to their `/ui/app` views (or `200 OK` with `HX-Redirect` and
 `Vary: HX-Request` when requested with `HX-Request: true`, so htmx-boosted
 links from remaining classic pages perform a full page load of the React app);
-classic `/ui/agents`, `/ui/messages`, `/ui/kg`, `/ui/kg/entities/{id}`,
-`/ui/kg/review`, and `/ui/kg/graph` remain available as fallbacks until
+classic `/ui/agents` and `/ui/messages` remain available as fallbacks until
 retired.
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,

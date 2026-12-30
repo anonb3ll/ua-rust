@@ -550,6 +550,7 @@ it("renders /kg overview with independent panel refusals and verbatim untrusted 
   // 1. Happy overview: review counts + ontology classes/predicates.
   renderKg("/kg");
   expect(await screen.findByText(KG_SEARCH_UNTRUSTED_BANNER)).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(await screen.findByText("1 proposed facts")).toBeTruthy();
   expect(screen.getByText("1 proposed merges")).toBeTruthy();
   expect(screen.getByText("1 contradictions")).toBeTruthy();
@@ -628,6 +629,7 @@ it("renders /kg/entities/$id with resolved_from, grouped facts, timeline, React 
   renderKg("/kg/entities/ent-api-old");
 
   expect(await screen.findByRole("heading", { name: /Billing API/ })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByText(KG_ENTITY_UNTRUSTED_BANNER)).toBeTruthy();
   expect(screen.getByText(/Merged entity/)).toBeTruthy();
   expect(screen.getByText("ent-api-old")).toBeTruthy();
@@ -655,6 +657,7 @@ it("renders /kg/review with zero mutations on mount, caps lookups, redacts secre
   renderKg("/kg/review");
 
   expect(await screen.findByText(KG_REVIEW_UNTRUSTED_BANNER)).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(await screen.findByText("fact-1")).toBeTruthy();
   // Secret keys inside span and details must be redacted.
   expect(document.body.textContent).toContain("[redacted]");
@@ -737,6 +740,7 @@ it("renders /kg/graph path and k_hop modes with pure-React SVG, truncation, and 
   // 1. Path mode with SVG and hop table.
   renderKg("/kg/graph?mode=path&from=ent-api&to=ent-db");
   expect(await screen.findByText(KG_GRAPH_PATH_UNTRUSTED_BANNER)).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(await screen.findByRole("img", { name: "Bounded path graph" })).toBeTruthy();
   expect(screen.getByText("1 hops")).toBeTruthy();
   expect(screen.getByRole("link", { name: "memory:note-42" }).getAttribute("href")).toBe(

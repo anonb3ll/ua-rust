@@ -1,19 +1,18 @@
 //! Server-rendered Control Center at `/ui`.
 //!
-//! Pages are askama templates (`templates/ui/`), interactivity is htmx, and
-//! the static files are embedded with memory-serve. Every read and write goes
-//! through [`ua_tools::Registry::call`] with the request's caller (transport
-//! `ui`), so profiles, policy, the approval gate and the ledger apply exactly
-//! as they do for MCP.
+//! Remaining classic pages are read-only askama templates (`templates/ui/`),
+//! retired routes redirect to the React app at `/ui/app`, and static files are
+//! embedded with memory-serve. Every read goes through
+//! [`ua_tools::Registry::call`] with the request's caller (transport `ui`), so
+//! profiles, policy, the approval gate and the ledger apply exactly as they do
+//! for MCP.
 //!
-//! State-changing requests need the CSRF token ([`csrf`]). Actions answer
-//! with `303 See Other` back to the page plus a fixed flash code; a refused
-//! action re-renders the page with the error and the refusal's status.
+//! The `/ui` router stays behind [`csrf::protect`] until the last classic page
+//! is retired so security headers and CSRF protections remain active on `/ui`.
 
 pub mod csrf;
 
 mod coord;
-mod kg;
 mod spa;
 
 use std::collections::HashMap;
@@ -27,7 +26,7 @@ use axum::http::header::{HeaderMap, HeaderName};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, UaError, UaResult};
@@ -62,13 +61,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/costs", get(redirect_costs))
         .route("/ui/memory", get(redirect_memory))
         .route("/ui/memory/{id}", get(redirect_memory_note))
-        .route("/ui/kg", get(kg::index))
-        .route("/ui/kg/entities/{id}", get(kg::entity))
-        .route("/ui/kg/review", get(kg::review))
-        .route("/ui/kg/review/facts/{id}", post(kg::review_fact))
-        .route("/ui/kg/review/merges", post(kg::review_merge))
-        .route("/ui/kg/review/ontology/publish", post(kg::publish_ontology))
-        .route("/ui/kg/graph", get(kg::graph))
+        .route("/ui/kg", get(redirect_kg))
+        .route("/ui/kg/entities/{id}", get(redirect_kg_entity))
+        .route("/ui/kg/review", get(redirect_kg_review))
+        .route("/ui/kg/graph", get(redirect_kg_graph))
         .route("/ui/computations", get(redirect_computations))
         .route("/ui/computations/{id}", get(redirect_computation_detail))
         .route("/ui/activity", get(redirect_activity))
@@ -199,6 +195,39 @@ async fn redirect_memory_note(headers: HeaderMap, Path(id): Path<String>, uri: U
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/memory/{seg}?{q}"),
         _ => format!("/ui/app/memory/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg?{q}"),
+        _ => "/ui/app/kg".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg_entity(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg/entities/{seg}?{q}"),
+        _ => format!("/ui/app/kg/entities/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg_review(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg/review?{q}"),
+        _ => "/ui/app/kg/review".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg_graph(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg/graph?{q}"),
+        _ => "/ui/app/kg/graph".to_string(),
     };
     redirect_to_app(&headers, loc)
 }
@@ -436,22 +465,15 @@ impl Ui {
 /// Fixed flash messages. Only these codes render, so a crafted link cannot
 /// put arbitrary text on the page.
 fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
-    let text = match code {
-        "kg_fact_accepted" => "Proposed fact accepted.",
-        "kg_fact_rejected" => "Proposed fact rejected.",
-        "kg_entity_merged" => "Entities merged.",
-        "kg_ontology_published" => "Draft ontology definition published.",
-        "parked" => {
-            return Some(match approval {
-                Some(id) => {
-                    format!("This change needs a human approval: approval #{id} is pending in the Inbox.")
-                }
-                None => "This change needs a human approval; it is pending in the Inbox.".into(),
-            });
-        }
-        _ => return None,
-    };
-    Some(text.to_string())
+    match code {
+        "parked" => Some(match approval {
+            Some(id) => {
+                format!("This change needs a human approval: approval #{id} is pending in the Inbox.")
+            }
+            None => "This change needs a human approval; it is pending in the Inbox.".into(),
+        }),
+        _ => None,
+    }
 }
 
 /// One line describing a refused call.
@@ -462,31 +484,6 @@ pub fn describe(tool: &str, e: &UaError) -> String {
         }
         other => crate::compat_api::public_error_message(other),
     }
-}
-
-/// The result of a write through the registry.
-pub enum Outcome {
-    Done(Value),
-    Parked(i64),
-    Failed(StatusCode, String),
-}
-
-pub fn outcome(tool: &str, r: UaResult<Value>) -> Outcome {
-    match r {
-        Ok(v) => Outcome::Done(v),
-        Err(UaError::ApprovalRequired { approval_id, .. }) => Outcome::Parked(approval_id),
-        Err(e) => Outcome::Failed(limits::status(&e), describe(tool, &e)),
-    }
-}
-
-/// `303 See Other` to `path` with a flash code.
-pub fn redirect(path: &str, flash: &str, approval: Option<i64>) -> Response {
-    let sep = if path.contains('?') { '&' } else { '?' };
-    let mut loc = format!("{path}{sep}flash={flash}");
-    if let Some(a) = approval {
-        loc.push_str(&format!("&approval={a}"));
-    }
-    (StatusCode::SEE_OTHER, [(header::LOCATION, loc)]).into_response()
 }
 
 /// Render a template with a status code.
@@ -546,11 +543,6 @@ pub fn redact(v: &Value) -> Value {
         Value::Array(a) => Value::Array(a.iter().map(redact).collect()),
         other => other.clone(),
     }
-}
-
-/// Pretty, redacted JSON for display.
-pub fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(&redact(v)).unwrap_or_default()
 }
 
 /// Treat an empty form field as absent.
