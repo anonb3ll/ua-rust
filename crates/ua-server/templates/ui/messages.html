@@ -18,7 +18,7 @@
   <details>
     <summary>
       {% if !m.read %}<span class="chip warn">unread</span> {% endif %}<span class="chip">{{ m.act }}</span>
-      <strong>{{ m.from_agent }}</strong> → {{ m.to }}: {{ m.preview }}
+      <strong>{{ m.from_agent }}</strong>{% if !m.sender_kind.is_empty() %} <span class="chip">{{ m.sender_kind }}</span>{% endif %} → {{ m.to }}: {{ m.preview }}
       <span class="muted">· <time>{{ m.created_at }}</time> · seq {{ m.seq }}{% if !m.task_id.is_empty() %} · task #{{ m.task_id }}{% endif %}</span>
     </summary>
     <pre>{{ m.body }}</pre>
