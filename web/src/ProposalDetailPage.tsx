@@ -85,6 +85,15 @@ export function ProposalDetailPage({ id }: { id: string }) {
       void client.invalidateQueries({ queryKey: needsYouKey });
       void client.invalidateQueries({ queryKey: taskKeys.all });
     },
+    onError: () => {
+      // Refresh after a conflict (e.g. decided elsewhere or withdrawn) so the
+      // page never keeps showing settled items as pending with live buttons.
+      setEditingIndex(null);
+      setConfirmRejectAll(false);
+      void client.invalidateQueries({ queryKey: proposalKeys.detail(trimmed) });
+      void client.invalidateQueries({ queryKey: proposalKeys.all });
+      void client.invalidateQueries({ queryKey: needsYouKey });
+    },
   });
 
   const proposal = detail.data?.proposal ?? null;

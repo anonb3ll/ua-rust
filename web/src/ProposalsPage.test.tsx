@@ -551,12 +551,32 @@ it("shows a clear refusal banner (not dead buttons) when the caller cannot decid
     ...sessionBody,
     profile: "operator",
     enforce_profile: true,
-    owner_dispatch_self_approve_enabled: false,
+    owner_dispatch_self_approve_enabled: true,
+    ui_capabilities: { dispatch_task: false },
   };
   openApp(`/ui/app/plans/${PID}`);
   const startBtn = await screen.findByRole("button", { name: "Start this task" });
   expect((startBtn as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByText(/one-click owner self-approval is turned off/i)).toBeTruthy();
+  expect(screen.getByText(/current profile \(operator\) does not include dispatch_task/i)).toBeTruthy();
+  expect(screen.getByText(/coordinator/i)).toBeTruthy();
+});
+
+it("refreshes the proposal detail after a decide conflict so settled items do not keep live buttons", async () => {
+  decideAnswer = () => {
+    // Simulate the plan already being withdrawn or decided elsewhere before our click.
+    currentProposal = {
+      ...currentProposal,
+      status: "withdrawn",
+      items: currentProposal.items.map((it) => ({ ...it, status: "withdrawn" })),
+    };
+    return [409, { message: `work proposal ${PID} is withdrawn` }];
+  };
+  openApp(`/ui/app/plans/${PID}`);
+  fireEvent.click(await screen.findByRole("button", { name: "Approve all pending (2)" }));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("is withdrawn");
+  expect((await screen.findAllByText("withdrawn")).length).toBeGreaterThanOrEqual(2);
+  expect(screen.queryByRole("button", { name: /Approve all pending/ })).toBeNull();
 });
 
 it("renders pending plans in NeedsYouQueue with Plan chip, pending count, plain-text goal, and Open plan link", async () => {

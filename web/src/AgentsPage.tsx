@@ -34,6 +34,7 @@ import {
   fetchTaskForAssignCheck,
   type FrozenDispatchRequest,
   getStartAccess,
+  getStopProfileHint,
   isPosixPathInside,
   isSafeAbsolutePosixPath,
   type JoinedAgent,
@@ -51,7 +52,13 @@ import {
   type StopResultNotice,
   validateParkedDispatch,
 } from "./agents";
-import { ApiError, ApprovalPending, fetchSession } from "./api";
+import {
+  ApiError,
+  ApprovalPending,
+  fetchSession,
+  profileCapabilityHint,
+  sessionHasCapability,
+} from "./api";
 import { approvalKeys, fetchApprovalDetail, resolveApproval } from "./approvals";
 import {
   asInt,
@@ -165,6 +172,55 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
   });
   const startAccess = getStartAccess(sessionQuery.data);
   const allowStop = canStopDispatch(sessionQuery.data);
+  const stopProfileHint = getStopProfileHint(sessionQuery.data);
+  const canAssignExisting = sessionHasCapability(sessionQuery.data, "task_update");
+  const canAssignNew = canAssignExisting && sessionHasCapability(sessionQuery.data, "task_add");
+  const canMessage = sessionHasCapability(sessionQuery.data, "message_send");
+  const assignHint = !canAssignExisting
+    ? profileCapabilityHint(sessionQuery.data, "Assign task", [
+        ...(sessionHasCapability(sessionQuery.data, "task_add") ? [] : ["task_add"]),
+        "task_update",
+      ])
+    : null;
+  const assignNewHint =
+    canAssignExisting && !canAssignNew
+      ? profileCapabilityHint(sessionQuery.data, "Create and assign a new task", ["task_add"])
+      : null;
+  const messageHint = !canMessage
+    ? profileCapabilityHint(sessionQuery.data, "Message", ["message_send"])
+    : null;
+  const missingAgentActions: string[] = [];
+  const missingAgentTools: string[] = [];
+  if (sessionQuery.data?.ui_capabilities) {
+    if (!sessionHasCapability(sessionQuery.data, "dispatch_task")) {
+      missingAgentActions.push("Start");
+      missingAgentTools.push("dispatch_task");
+    }
+    if (!sessionHasCapability(sessionQuery.data, "dispatch_cancel")) {
+      missingAgentActions.push("Stop");
+      missingAgentTools.push("dispatch_cancel");
+    }
+    if (!canAssignExisting) {
+      missingAgentActions.push("Assign task");
+      if (!sessionHasCapability(sessionQuery.data, "task_add")) missingAgentTools.push("task_add");
+      missingAgentTools.push("task_update");
+    } else if (!canAssignNew) {
+      missingAgentActions.push("Create and assign a new task");
+      missingAgentTools.push("task_add");
+    }
+    if (!canMessage) {
+      missingAgentActions.push("Message");
+      missingAgentTools.push("message_send");
+    }
+  }
+  const agentsProfileBanner =
+    missingAgentActions.length > 0
+      ? profileCapabilityHint(
+          sessionQuery.data,
+          missingAgentActions.join(", "),
+          missingAgentTools,
+        )
+      : null;
   const board = query.data ? buildAgentsBoard(query.data, doneTasksQuery.data) : null;
   const isFetching = query.isFetching || doneTasksQuery.isFetching;
   const totalAgents = board ? board.active.length + board.offline.length : 0;
@@ -208,6 +264,16 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
           </button>
         </div>
       </div>
+
+      {agentsProfileBanner && (
+        <section
+          role="status"
+          data-slot="agents-profile-note"
+          className="mb-4 rounded-lg border border-warn bg-surface p-3 text-sm text-warn"
+        >
+          {agentsProfileBanner}
+        </section>
+      )}
 
       {query.isPending ? (
         <p role="status" className="text-sm text-muted">
@@ -308,6 +374,12 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
                           startAccess={startAccess}
                           allowStop={allowStop}
                           startPrefill={agentPrefill}
+                          stopProfileHint={stopProfileHint}
+                          canAssignExisting={canAssignExisting}
+                          assignHint={assignHint}
+                          assignNewHint={assignNewHint}
+                          canMessage={canMessage}
+                          messageHint={messageHint}
                           sessionsFailed={board.sessionsFailed}
                           doingTasksFailed={board.doingTasksFailed}
                           waitStatusIncomplete={board.waitStatusIncomplete}
@@ -346,6 +418,11 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
                             <OfflineAgentRow
                               key={agent.label}
                               agent={agent}
+                              canAssignExisting={canAssignExisting}
+                              assignHint={assignHint}
+                              assignNewHint={assignNewHint}
+                              canMessage={canMessage}
+                              messageHint={messageHint}
                               lastResultIncomplete={board.lastResultIncomplete}
                               doneTasksTruncated={board.doneTasksTruncated}
                             />
@@ -366,10 +443,20 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
 
 function OfflineAgentRow({
   agent,
+  canAssignExisting,
+  assignHint,
+  assignNewHint,
+  canMessage,
+  messageHint,
   lastResultIncomplete,
   doneTasksTruncated,
 }: {
   agent: JoinedAgent;
+  canAssignExisting: boolean;
+  assignHint: string | null;
+  assignNewHint: string | null;
+  canMessage: boolean;
+  messageHint: string | null;
   lastResultIncomplete: boolean;
   doneTasksTruncated: boolean;
 }) {
@@ -424,6 +511,8 @@ function OfflineAgentRow({
               type="button"
               className="btn"
               aria-expanded={openPanel === "assign"}
+              disabled={!canAssignExisting}
+              title={assignHint ?? undefined}
               onClick={() => toggle("assign")}
             >
               Assign task
@@ -443,9 +532,18 @@ function OfflineAgentRow({
         <tr className="border-b border-line bg-raised/60">
           <td colSpan={6} className="p-3">
             {openPanel === "assign" ? (
-              <AgentAssignPanel agent={agent} onClose={() => setOpenPanel(null)} />
+              <AgentAssignPanel
+                agent={agent}
+                assignNewHint={assignNewHint}
+                onClose={() => setOpenPanel(null)}
+              />
             ) : (
-              <AgentMessagesPanel agent={agent} onClose={() => setOpenPanel(null)} />
+              <AgentMessagesPanel
+                agent={agent}
+                canMessage={canMessage}
+                messageHint={messageHint}
+                onClose={() => setOpenPanel(null)}
+              />
             )}
           </td>
         </tr>
@@ -459,6 +557,12 @@ function AgentCard({
   startAccess,
   allowStop,
   startPrefill,
+  stopProfileHint,
+  canAssignExisting,
+  assignHint,
+  assignNewHint,
+  canMessage,
+  messageHint,
   sessionsFailed,
   doingTasksFailed,
   waitStatusIncomplete,
@@ -469,6 +573,12 @@ function AgentCard({
   startAccess: StartAccess;
   allowStop: boolean;
   startPrefill?: StartPrefill | null;
+  stopProfileHint: string | null;
+  canAssignExisting: boolean;
+  assignHint: string | null;
+  assignNewHint: string | null;
+  canMessage: boolean;
+  messageHint: string | null;
   sessionsFailed: boolean;
   doingTasksFailed: boolean;
   waitStatusIncomplete: boolean;
@@ -622,6 +732,7 @@ function AgentCard({
               agentLabel={agent.label}
               runs={agent.liveDispatchRuns}
               allowStop={allowStop}
+              stopProfileHint={stopProfileHint}
               stopNotices={stopNotices}
               onStopResult={recordStopNotice}
               onDismissNotice={dismissStopNotice}
@@ -730,7 +841,8 @@ function AgentCard({
           type="button"
           className={openPanel === "assign" ? "btn btn-primary" : "btn"}
           aria-expanded={openPanel === "assign"}
-          disabled={startInFlight}
+          disabled={startInFlight || !canAssignExisting}
+          title={assignHint ?? undefined}
           onClick={() => toggle("assign")}
         >
           Assign task
@@ -765,14 +877,23 @@ function AgentCard({
         )}
       </div>
 
-      {openPanel === "assign" && (
+      {openPanel === "assign" && canAssignExisting && (
         <div className="mt-3">
-          <AgentAssignPanel agent={agent} onClose={() => setOpenPanel(null)} />
+          <AgentAssignPanel
+            agent={agent}
+            assignNewHint={assignNewHint}
+            onClose={() => setOpenPanel(null)}
+          />
         </div>
       )}
       {openPanel === "message" && (
         <div className="mt-3">
-          <AgentMessagesPanel agent={agent} onClose={() => setOpenPanel(null)} />
+          <AgentMessagesPanel
+            agent={agent}
+            canMessage={canMessage}
+            messageHint={messageHint}
+            onClose={() => setOpenPanel(null)}
+          />
         </div>
       )}
       {openPanel === "start" && startAccess.allowed && (
@@ -2012,6 +2133,7 @@ function HubDispatchRunsSection({
   agentLabel,
   runs,
   allowStop,
+  stopProfileHint,
   stopNotices,
   onStopResult,
   onDismissNotice,
@@ -2019,6 +2141,7 @@ function HubDispatchRunsSection({
   agentLabel: string;
   runs: LiveDispatchRun[];
   allowStop: boolean;
+  stopProfileHint: string | null;
   stopNotices: StopResultNotice[];
   onStopResult: (notice: StopResultNotice) => void;
   onDismissNotice: (runId: string) => void;
@@ -2041,6 +2164,11 @@ function HubDispatchRunsSection({
               />
             ))}
           </ul>
+          {stopProfileHint && (
+            <p data-slot="stop-profile-note" className="mt-1.5 text-xs text-muted">
+              {stopProfileHint}
+            </p>
+          )}
         </>
       )}
       {stopNotices.length > 0 && (
@@ -2276,7 +2404,15 @@ interface OverrideConfirmation {
   warnings: string[];
 }
 
-function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
+function AgentAssignPanel({
+  agent,
+  assignNewHint,
+  onClose,
+}: {
+  agent: JoinedAgent;
+  assignNewHint: string | null;
+  onClose: () => void;
+}) {
   const client = useQueryClient();
   const openTasksQuery = useQuery(agentOpenTasksQuery());
   const [mode, setMode] = useState<"existing" | "new">("existing");
@@ -2865,14 +3001,25 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
                 </div>
               </div>
             ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                <button type="submit" className="btn btn-primary" disabled={submitting}>
-                  {submitting
-                    ? "Working…"
-                    : mode === "existing"
-                      ? "Assign & message"
-                      : "Create, assign & message"}
-                </button>
+              <div className="grid gap-1.5">
+                {mode === "new" && assignNewHint && (
+                  <p data-slot="assign-new-profile-note" className="text-xs text-warn">
+                    {assignNewHint}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={submitting || (mode === "new" && assignNewHint !== null)}
+                  >
+                    {submitting
+                      ? "Working…"
+                      : mode === "existing"
+                        ? "Assign & message"
+                        : "Create, assign & message"}
+                  </button>
+                </div>
               </div>
             )}
           </form>
@@ -2902,7 +3049,17 @@ interface ReplyTarget {
   taskId: number | null;
 }
 
-function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
+function AgentMessagesPanel({
+  agent,
+  canMessage,
+  messageHint,
+  onClose,
+}: {
+  agent: JoinedAgent;
+  canMessage: boolean;
+  messageHint: string | null;
+  onClose: () => void;
+}) {
   const client = useQueryClient();
   const sessionQuery = useQuery({
     queryKey: ["session"],
@@ -2951,6 +3108,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
 
   async function handleSend(e: FormEvent) {
     e.preventDefault();
+    if (!canMessage) return;
     setValidationError(null);
     setSendError(null);
     setLastDelivery(null);
@@ -3156,8 +3314,19 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
           </div>
         </details>
 
+        {messageHint && (
+          <p data-slot="message-send-profile-note" className="text-xs text-warn">
+            {messageHint}
+          </p>
+        )}
+
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <button type="submit" className="btn btn-primary" disabled={sending}>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={sending || !canMessage}
+            title={messageHint ?? undefined}
+          >
             {sending ? "Sending…" : replyTarget ? "Send reply" : "Send"}
           </button>
         </div>
@@ -3240,7 +3409,8 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
                         const createdAt = asText(m.created_at);
                         const taskId = parseTaskId(m.task_id);
                         const stateBadge = messageStateBadge(m);
-                        const allowReply = canReplyToAgentMessage(m, agent.label, currentIdentity);
+                        const allowReply =
+                          canMessage && canReplyToAgentMessage(m, agent.label, currentIdentity);
                         return (
                           <li
                             key={mid || `${seq}-${idx}`}

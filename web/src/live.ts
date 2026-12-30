@@ -20,9 +20,16 @@ export const APPROVAL_CHANNELS = [
 
 export const QUESTION_CHANNELS = ["asked", "answered", "defaulted", "withdrawn"].map((c) => `agent.question.${c}`);
 
-export const PROPOSAL_CHANNELS = ["filed", "item_approved", "item_rejected", "withdrawn"].map(
-  (c) => `agent.work_proposal.${c}`,
-);
+export const PROPOSAL_CHANNELS = [
+  "filed",
+  "item_approved",
+  "item_rejected",
+  "withdrawn",
+  "start_approved",
+  "start_spent",
+  "start_ended",
+  "starts_stopped",
+].map((c) => `agent.work_proposal.${c}`);
 
 /** The task events that can move a task into or out of a person's queue. */
 export const QUEUE_TASK_CHANNELS = ["created", "updated", "claimed", "claim_released", "completed", "deleted"].map(

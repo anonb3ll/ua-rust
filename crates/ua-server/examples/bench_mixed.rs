@@ -46,6 +46,7 @@ use rand::RngCore;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -1042,6 +1043,8 @@ pub(crate) struct RunArgs {
     pub(crate) credentials_file: Option<PathBuf>,
     pub(crate) out: Option<PathBuf>,
     pub(crate) summary_md: Option<PathBuf>,
+    pub(crate) checkout: Option<PathBuf>,
+    pub(crate) org_limits: Option<PathBuf>,
     pub(crate) revision: Option<String>,
     pub(crate) label: Option<String>,
 }
@@ -1072,6 +1075,8 @@ impl Default for RunArgs {
             credentials_file: None,
             out: None,
             summary_md: None,
+            checkout: None,
+            org_limits: None,
             revision: None,
             label: None,
         }
@@ -1096,7 +1101,7 @@ const USAGE: &str = "usage:
                     [--sse N] [--sse-per-org N] [--duration S] [--warmup S] [--bucket-s S]
                     [--target-url URL --credentials-file FILE.json]
                     [--seed X] [--out FILE.json] [--summary-md FILE.md]
-                    [--revision SHA] [--label TEXT]
+                    [--org-limits off|FILE] [--checkout DIR] [--revision SHA] [--label TEXT]
   bench_mixed seed-db --db FILE.db --policy-out policy.yaml --credentials-out creds.json
                       [--orgs N] [--tasks-per-org N] [--notes-per-org N] [--seed X]
   bench_mixed summary RESULT.json...
@@ -1166,11 +1171,19 @@ pub(crate) fn parse_run(mut it: impl Iterator<Item = String>) -> Result<RunArgs,
             "--seed" => a.seed = parse_seed(&val()?)?,
             "--out" => a.out = Some(PathBuf::from(val()?)),
             "--summary-md" => a.summary_md = Some(PathBuf::from(val()?)),
+            "--checkout" => a.checkout = Some(PathBuf::from(val()?)),
+            "--org-limits" => {
+                let value = val()?;
+                a.org_limits = (value != "off").then(|| PathBuf::from(value));
+            }
             "--revision" => a.revision = Some(val()?),
             "--label" => a.label = Some(val()?),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown flag {other}\n{USAGE}")),
         }
+    }
+    if a.target_url.is_some() && a.org_limits.is_some() {
+        return Err("--org-limits FILE requires an in-process hub".into());
     }
     if a.target_url.is_some() && a.credentials_file.is_none() {
         return Err("--target-url requires --credentials-file".into());
@@ -1436,6 +1449,49 @@ pub(crate) fn bench_config(home: &Path, db: &Path, policy: &Path, ids: &[Identit
     cfg
 }
 
+/// Snapshot the exact bytes once. The hub reloads its file on changes, so
+/// serve a private copy rather than following edits during the measurement.
+pub(crate) struct BenchLimits {
+    path: PathBuf,
+    document: String,
+    intended: &'static str,
+}
+
+impl BenchLimits {
+    pub(crate) fn snapshot(home: &Path, source: Option<&Path>) -> anyhow::Result<Self> {
+        let (intended, document) = match source {
+            None => ("off", "enabled: false\n".to_owned()),
+            Some(file) => ("on", std::fs::read_to_string(file)?),
+        };
+        let path = home.join("measured-limits.yaml");
+        std::fs::write(&path, &document)?;
+        Ok(Self { path, document, intended })
+    }
+
+    /// Keep the lock alive through the phase, including stream teardown.
+    pub(crate) fn open(
+        &self,
+        mut cfg: Config,
+        caller: &Caller,
+    ) -> anyhow::Result<(Hub, ua_store::ServeLock, Value)> {
+        cfg.organization_limits_file = Some(self.path.clone());
+        let lock = ua_store::ServeLock::acquire(&cfg.db_path())?;
+        let hub = Hub::open_serving(cfg, &lock)?;
+        if let Some(fault) = hub.org_limits_fault() {
+            anyhow::bail!("cannot apply benchmark limits: {fault}");
+        }
+        let effective = if hub.org_limits_usage(caller).is_some() { "on" } else { "off" };
+        anyhow::ensure!(effective == self.intended, "expected limits {}, got {effective}", self.intended);
+        let evidence = json!({
+            "intended": self.intended,
+            "effective": effective,
+            "document": self.document,
+            "sha256": hex::encode(Sha256::digest(self.document.as_bytes())),
+        });
+        Ok((hub, lock, evidence))
+    }
+}
+
 /// Effective SSE subscriber count for an unpaced phase: `--sse` wins, then an
 /// explicit `--sse-per-org` multiplied by `org_count`, otherwise the legacy
 /// default of one stream per client.
@@ -1456,7 +1512,9 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
     }
 
     let started_at = ua_core::time::now();
+    let meta = meta(a, false)?;
     let dir = tempfile::tempdir()?;
+    let limits = BenchLimits::snapshot(dir.path(), a.org_limits.as_deref())?;
     let registry = Arc::new(builtin_registry());
     let paced_mode = a.rate_per_org_rpm.is_some();
 
@@ -1483,20 +1541,23 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
             let run_db = dir.path().join(format!("run-{clients}.db"));
             copy_db(&base_db, &run_db)?;
             let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
-            let hub = Hub::open(cfg)?;
+            let (hub, _lock, evidence) = limits.open(cfg, &ids[0].caller())?;
             let sse = unpaced_sse_count(a, 2, clients);
             eprintln!(
                 "bench_mixed: {clients} client(s), {sse} stream(s), {}s + {}s warmup",
                 a.duration_s, a.warmup_s
             );
-            phases.push(phase_unpaced(hub, registry.clone(), a, &orgs, &ids, clients, sse, &run_db).await?);
+            let mut phase =
+                phase_unpaced(hub, registry.clone(), a, &orgs, &ids, clients, sse, &run_db).await?;
+            phase["org_limits"] = evidence;
+            phases.push(phase);
             remove_db_files(&run_db);
         }
         return Ok(json!({
             "schema": SCHEMA,
             "label": a.label,
             "started_at": started_at,
-            "meta": meta(a, false),
+            "meta": meta,
             "workload": workload_json(
                 a,
                 a.seed,
@@ -1540,26 +1601,35 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
             let run_db = dir.path().join(format!("run-orgs-{org_count}.db"));
             copy_db(&base_db, &run_db)?;
             let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
-            let hub = Hub::open(cfg)?;
+            let (hub, _lock, evidence) = limits.open(cfg, &ids[0].caller())?;
             eprintln!(
                 "bench_mixed: {org_count} org(s), paced {rpm} calls/min/org, burst_orgs={}, {}s + {}s warmup",
                 a.burst_orgs, a.duration_s, a.warmup_s
             );
-            phases.push(phase_paced_local(hub, registry.clone(), a, &orgs, &ids, rpm, &run_db).await?);
+            // Budgets start empty. Let both arms idle before the first
+            // stream opens (eight tokens at four per second), outside warmup.
+            const IDLE_S: u64 = 2;
+            tokio::time::sleep(Duration::from_secs(IDLE_S)).await;
+            let mut phase = phase_paced_local(hub, registry.clone(), a, &orgs, &ids, rpm, &run_db).await?;
+            phase["pre_warmup_idle_s"] = json!(IDLE_S);
+            phase["org_limits"] = evidence;
+            phases.push(phase);
             remove_db_files(&run_db);
         } else {
             for &clients in &a.clients {
                 let run_db = dir.path().join(format!("run-orgs-{org_count}-c{clients}.db"));
                 copy_db(&base_db, &run_db)?;
                 let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
-                let hub = Hub::open(cfg)?;
+                let (hub, _lock, evidence) = limits.open(cfg, &ids[0].caller())?;
                 let sse = unpaced_sse_count(a, org_count, clients);
                 eprintln!(
                     "bench_mixed: {org_count} org(s), {clients} client(s), {sse} stream(s), {}s + {}s warmup",
                     a.duration_s, a.warmup_s
                 );
-                phases
-                    .push(phase_unpaced(hub, registry.clone(), a, &orgs, &ids, clients, sse, &run_db).await?);
+                let mut phase =
+                    phase_unpaced(hub, registry.clone(), a, &orgs, &ids, clients, sse, &run_db).await?;
+                phase["org_limits"] = evidence;
+                phases.push(phase);
                 remove_db_files(&run_db);
             }
         }
@@ -1574,7 +1644,7 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
         "schema": SCHEMA,
         "label": a.label,
         "started_at": started_at,
-        "meta": meta(a, false),
+        "meta": meta,
         "workload": workload_json(
             a,
             a.seed,
@@ -2468,6 +2538,7 @@ pub(crate) fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         (Some(b), Some(e)) => {
             let (user, sys) = (e.0 - b.0, e.1 - b.1);
             json!({
+                "scope": if inp.external { "generator" } else { "hub plus generator (in-process)" },
                 "user_s": round3(user),
                 "sys_s": round3(sys),
                 "cores_busy": round3((user + sys) / total_elapsed_s),
@@ -3093,7 +3164,7 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
         "schema": SCHEMA,
         "label": a.label,
         "started_at": started_at,
-        "meta": meta(a, true),
+        "meta": meta(a, true)?,
         "workload": workload_json(
             &effective_args,
             a.seed,
@@ -3156,8 +3227,8 @@ fn features() -> Value {
     })
 }
 
-fn git(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").args(args).output().ok()?;
+fn git(checkout: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").current_dir(checkout).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -3166,17 +3237,22 @@ fn first_line_value(path: &str, key: &str) -> Option<String> {
     s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split(':').nth(1)).map(|v| v.trim().to_string())
 }
 
-fn meta(a: &RunArgs, external: bool) -> Value {
-    let revision = a.revision.clone().or_else(|| git(&["rev-parse", "HEAD"]));
-    let revision_source = if a.revision.is_some() {
-        "cli"
-    } else if external {
-        "generator"
+pub(crate) fn meta(a: &RunArgs, external: bool) -> anyhow::Result<Value> {
+    let checkout = a.checkout.as_deref().unwrap_or(Path::new("."));
+    let head = git(checkout, &["rev-parse", "HEAD"]);
+    let dirty = git(checkout, &["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
+    let (revision, revision_source) = if a.checkout.is_some() {
+        anyhow::ensure!(head.is_some() && dirty.is_some(), "cannot identify benchmark checkout");
+        if let Some(expected) = &a.revision {
+            anyhow::ensure!(Some(expected) == head.as_ref(), "benchmark checkout revision mismatch");
+        }
+        (head, "checkout")
+    } else if a.revision.is_some() {
+        (a.revision.clone(), "cli")
     } else {
-        "local"
+        (head, if external { "generator" } else { "local" })
     };
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
-    json!({
+    Ok(json!({
         "revision": revision,
         "revision_source": revision_source,
         "worktree_dirty": dirty,
@@ -3184,6 +3260,12 @@ fn meta(a: &RunArgs, external: bool) -> Value {
         "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "features": features(),
         "sqlite_version": rusqlite::version(),
+        "runner": {
+            "class": std::env::var("BENCH_RUNNER_CLASS").ok(),
+            "instance": std::env::var("BENCH_RUNNER_INSTANCE").ok(),
+            "image": std::env::var("ImageOS").ok(),
+            "image_version": std::env::var("ImageVersion").ok(),
+        },
         "host": {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -3193,7 +3275,7 @@ fn meta(a: &RunArgs, external: bool) -> Value {
                 .and_then(|v| v.trim_end_matches("kB").trim().parse::<u64>().ok()),
             "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_string()),
         },
-    })
+    }))
 }
 
 fn workload_json(
@@ -3277,7 +3359,8 @@ fn not_captured(external: bool) -> Value {
     } else {
         base["socket_transport"] = json!(
             "Excluded in local in-process mode: HTTP and streams run through tower::ServiceExt::oneshot; \
-             generator CPU and RSS share the hub process. Use --target-url from a second machine for VM sizing."
+             CPU and RSS cover hub plus generator (in-process). Near CPU saturation or high steal makes \
+             attribution inconclusive. Use --target-url from a second machine for VM sizing."
         );
     }
     base
@@ -3317,6 +3400,14 @@ pub(crate) fn summary_markdown(r: &Value) -> String {
         num(&m["host"]["cpu_count"]),
         m["host"]["cpu_model"].as_str().unwrap_or("-"),
     );
+    // All measured copies in a report use the same limits snapshot.
+    let limits = &r["phases"][0]["org_limits"];
+    if let Some(mode) = limits["effective"].as_str() {
+        s.push_str(&format!(
+            "Organization limits `{mode}` (SHA-256 `{}`). CPU covers hub plus generator (in-process).\n\n",
+            limits["sha256"].as_str().unwrap_or("unknown")
+        ));
+    }
     if !r["seed"].is_null() {
         s.push_str(&format!(
             "Seed: {} registry calls in {} s + {} s, errors {}\n\n",

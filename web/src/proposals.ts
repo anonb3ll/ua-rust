@@ -206,18 +206,13 @@ export function decideWorkProposal(
   });
 }
 
-type SessionWithProfile = Session & {
-  profile?: string;
-  enforce_profile?: boolean;
-};
-
 /**
  * Whether the signed-in browser session is eligible to approve or reject
  * proposed plans (`work_proposal_decide`: verified hub owner in `default`,
  * with a profile that allows the action).
  */
 export function getProposalDecideAccess(
-  session: SessionWithProfile | null | undefined,
+  session: Session | null | undefined,
 ): ProposalDecideAccess {
   if (!session) {
     return { allowed: false, loading: true, message: null };

@@ -76,6 +76,20 @@ fn parse_run_and_seed_db_validate_flags() {
     let burst_default = parse_run(s(&["--orgs", "10", "--burst-orgs", "1"])).expect("burst default");
     assert_eq!(burst_default.rate_per_org_rpm, Some(120.0));
 
+    let on = parse_run(s(&["--org-limits", "limits.yaml"])).unwrap();
+    assert_eq!(on.org_limits.unwrap(), std::path::Path::new("limits.yaml"));
+    assert!(
+        parse_run(s(&[
+            "--target-url",
+            "http://127.0.0.1:8765",
+            "--credentials-file",
+            "creds.json",
+            "--org-limits",
+            "limits.yaml"
+        ]))
+        .is_err()
+    );
+
     // Reject mismatched external flags and invalid rates.
     assert!(parse_run(s(&["--target-url", "http://127.0.0.1:8765"])).is_err());
     assert!(parse_run(s(&["--credentials-file", "creds.json"])).is_err());
@@ -639,6 +653,11 @@ async fn paced_multi_org_and_s3_burst_run_end_to_end_in_process() {
     let phase = &res["phases"][0];
     assert_eq!(phase["orgs"], 3);
     assert_eq!(phase["mode"], "paced");
+    assert_eq!(phase["org_limits"]["effective"], "off");
+    assert_eq!(phase["pre_warmup_idle_s"], 2);
+    if !phase["cpu"].is_null() {
+        assert_eq!(phase["cpu"]["scope"], "hub plus generator (in-process)");
+    }
     assert_eq!(phase["burst_orgs"], 1);
     assert_eq!(phase["duration_s"], 1.0);
     assert!(phase["drain_s"].is_number());
@@ -661,6 +680,8 @@ async fn paced_multi_org_and_s3_burst_run_end_to_end_in_process() {
     assert_eq!(phase["sse"]["disconnects"], 0);
 
     let md = summary_markdown(&res);
+    assert!(md.contains("Organization limits `off`"), "{md}");
+    assert!(md.contains("hub plus generator (in-process)"), "{md}");
     assert!(md.contains("role breakdown (noisy-neighbor)"), "{md}");
     assert!(md.contains("| victim |"), "{md}");
     assert!(md.contains("| burster |"), "{md}");
@@ -767,6 +788,8 @@ async fn seed_db_is_self_contained_with_random_0600_tokens_and_external_driver_s
     let phase = &res["phases"][0];
     assert_eq!(phase["orgs"], 2);
     assert_eq!(phase["mode"], "paced");
+    assert!(phase.get("org_limits").is_none());
+    assert!(phase.get("pre_warmup_idle_s").is_none());
     assert_eq!(phase["duration_s"], 1.0);
     assert!(phase["drain_s"].is_number());
     assert_eq!(phase["totals"]["errors"], 0, "external errors: {}", phase["totals"]);
@@ -1014,4 +1037,99 @@ async fn capacity_on_board_and_stream_setup_is_counted_once_without_retry() {
     assert_eq!(group["sse"]["opened"], 0);
     assert_eq!(group["sse"]["failed"], 0);
     assert_eq!(group["calls"], 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn measured_copy_enforces_only_the_requested_limits() {
+    use sha2::{Digest, Sha256};
+    use ua_tools::Spend;
+    use ua_tools::org_limits::{ORGANIZATION_LIMITED, Work};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("input.yaml");
+    let document = include_str!("../../../../docs/evals/mixed-org-limits.yaml");
+    let caller = build_identities(1)[0].caller();
+    let reg = builtin_registry();
+    for mode in ["off", "on"] {
+        std::fs::write(&file, document).unwrap();
+        let limits =
+            bench_mixed::BenchLimits::snapshot(dir.path(), (mode == "on").then_some(file.as_path())).unwrap();
+        // A subsequent edit of the source cannot change the measured settings.
+        std::fs::write(&file, "enabled: false\n").unwrap();
+        let cfg = Config::for_home(dir.path().join(mode));
+        let (hub, lock, evidence) = limits.open(cfg, &caller).unwrap();
+        assert!(ua_store::lock::is_served(lock.database()).unwrap());
+        let expected = if mode == "on" { document } else { "enabled: false\n" };
+        assert_eq!(evidence["intended"], mode);
+        assert_eq!(evidence["effective"], mode);
+        assert_eq!(evidence["document"], expected);
+        assert_eq!(evidence["sha256"], hex::encode(Sha256::digest(expected.as_bytes())));
+
+        // Let the request budget fill, then hold every slot to make the
+        // refusal deterministic even on a slow test runner.
+        if mode == "on" {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let spend = Spend::Work { operation: "held", work: Work::Read };
+            held.push(reg.org_permit(&hub, &caller, spend).await.unwrap());
+        }
+        let result = reg.call(&hub, &caller, "profile_status", json!({})).await;
+        if mode == "on" {
+            assert_eq!(result.unwrap_err().reason_code(), Some(ORGANIZATION_LIMITED));
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_invalid_or_disabled_limits_cannot_make_an_enabled_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("input.yaml");
+    let snapshot = || bench_mixed::BenchLimits::snapshot(dir.path(), Some(&file));
+    assert!(snapshot().is_err());
+    let caller = build_identities(1)[0].caller();
+    for text in ["enabled: true\n", "enabled: false\n"] {
+        std::fs::write(&file, text).unwrap();
+        let cfg = Config::for_home(dir.path().join("home"));
+        assert!(snapshot().unwrap().open(cfg, &caller).is_err());
+    }
+}
+
+#[test]
+fn checkout_metadata_uses_the_built_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = parse_run(s(&["--checkout", dir.path().to_str().unwrap(), "--org-limits", "off"])).unwrap();
+    assert!(args.org_limits.is_none());
+    assert!(bench_mixed::meta(&args, false).is_err());
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(dir.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    let path = dir.path().join("tracked");
+    std::fs::write(&path, "one").unwrap();
+    git(&["add", "tracked"]);
+    git(&[
+        "-c",
+        "user.name=builder",
+        "-c",
+        "user.email=builder",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let clean = bench_mixed::meta(&args, false).unwrap();
+    assert_eq!(clean["revision"], git(&["rev-parse", "HEAD"]));
+    assert_eq!(clean["worktree_dirty"], false);
+    std::fs::write(path, "two").unwrap();
+    assert_eq!(bench_mixed::meta(&args, false).unwrap()["worktree_dirty"], true);
+    let wrong = RunArgs { revision: Some("wrong".into()), ..args };
+    assert!(bench_mixed::meta(&wrong, false).is_err());
 }
