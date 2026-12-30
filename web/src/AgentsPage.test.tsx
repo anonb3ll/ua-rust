@@ -2745,10 +2745,12 @@ it("disables card Start, Assign task, and Message buttons while Start is in flig
   fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
   await within(panel).findByRole("region", { name: "Node dispatch" });
 
-  // Before confirming, the card action buttons remain enabled.
-  expect(assignBtn.disabled).toBe(false);
-  expect(messageBtn.disabled).toBe(false);
-  expect(startBtn.disabled).toBe(false);
+  // Before confirming, the card action buttons remain enabled once preview finishes.
+  await waitFor(() => {
+    expect(assignBtn.disabled).toBe(false);
+    expect(messageBtn.disabled).toBe(false);
+    expect(startBtn.disabled).toBe(false);
+  });
 
   // While Confirm & start is in flight, all three card buttons are disabled and clicking them keeps the Start panel mounted.
   fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
@@ -2999,18 +3001,19 @@ it("explains before the click when the active profile lacks Start, Assign task, 
 
   openAgents();
   const card = await screen.findByRole("article", { name: "builder-1" });
-  const banner = document.querySelector('[data-slot="agents-profile-note"]');
-  expect(banner?.textContent).toContain("operator");
-  expect(banner?.textContent).toContain("dispatch_task");
-  expect(banner?.textContent).toContain('[profiles] operator = "coordinator"');
-
   const actionsSlot = card.querySelector('[data-slot="agent-actions"]') as HTMLElement;
   const assignBtn = within(actionsSlot).getByRole("button", { name: "Assign task" }) as HTMLButtonElement;
   const messageBtn = within(actionsSlot).getByRole("button", { name: "Message" }) as HTMLButtonElement;
-  expect(assignBtn.disabled).toBe(true);
-  // Message panel remains openable so profiles with message_list can still read mail; only Send is disabled.
-  expect(messageBtn.disabled).toBe(false);
-  expect(within(actionsSlot).queryByRole("button", { name: "Start" })).toBeNull();
+  await waitFor(() => {
+    const banner = document.querySelector('[data-slot="agents-profile-note"]');
+    expect(banner?.textContent).toContain("operator");
+    expect(banner?.textContent).toContain("dispatch_task");
+    expect(banner?.textContent).toContain('[profiles] operator = "coordinator"');
+    expect(assignBtn.disabled).toBe(true);
+    // Message panel remains openable so profiles with message_list can still read mail; only Send is disabled.
+    expect(messageBtn.disabled).toBe(false);
+    expect(within(actionsSlot).queryByRole("button", { name: "Start" })).toBeNull();
+  });
 
   const startNote = card.querySelector('[data-slot="start-policy-note"]');
   expect(startNote?.textContent).toContain("operator");
@@ -3069,9 +3072,11 @@ it("hides Stop and shows a pre-click profile hint when the profile lacks dispatc
   const card = await screen.findByRole("article", { name: "builder-1" });
   const dispatchSlot = card.querySelector('[data-slot="hub-dispatch-runs"]') as HTMLElement;
   expect(dispatchSlot).not.toBeNull();
-  expect(within(dispatchSlot).queryByRole("button", { name: /Stop/i })).toBeNull();
-  const stopNote = dispatchSlot.querySelector('[data-slot="stop-profile-note"]');
-  expect(stopNote?.textContent).toContain("custom-readonly");
-  expect(stopNote?.textContent).toContain("dispatch_cancel");
-  expect(stopNote?.textContent).toContain('[profiles] operator = "coordinator"');
+  await waitFor(() => {
+    expect(within(dispatchSlot).queryByRole("button", { name: /Stop/i })).toBeNull();
+    const stopNote = dispatchSlot.querySelector('[data-slot="stop-profile-note"]');
+    expect(stopNote?.textContent).toContain("custom-readonly");
+    expect(stopNote?.textContent).toContain("dispatch_cancel");
+    expect(stopNote?.textContent).toContain('[profiles] operator = "coordinator"');
+  });
 });
