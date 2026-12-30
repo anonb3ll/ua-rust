@@ -3,9 +3,9 @@
 //! A caller that must know when a piece of work has really ended (the
 //! per-organization slots of `docs/organization-limits.md`) scopes a hold
 //! over it with [`scope`]. Dropping an async future does not stop a blocking
-//! worker it started, so every blocking helper that a call uses carries the
-//! hold into its worker with [`spawn_blocking`]: the last holder, not the
-//! client, decides when it drops.
+//! worker it started, so every blocking helper that a call uses starts its
+//! worker with [`spawn_blocking`]: a worker whose caller went away keeps the
+//! hold until it has ended.
 //!
 //! The store knows nothing about what is held. With no hold in scope
 //! [`spawn_blocking`] is `tokio::task::spawn_blocking`. A task started with
@@ -14,7 +14,12 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 /// What a scope keeps alive. The scoping crate downcasts it.
 pub type Hold = Arc<dyn Any + Send + Sync>;
@@ -25,8 +30,8 @@ tokio::task_local! {
 
 /// Run `fut` with `hold` as the hold of everything it awaits. A nested scope
 /// replaces it for the inner future only.
-pub async fn scope<F: Future>(hold: Hold, fut: F) -> F::Output {
-    HOLD.scope(hold, fut).await
+pub fn scope<F: Future>(hold: Hold, fut: F) -> impl Future<Output = F::Output> {
+    HOLD.scope(hold, fut)
 }
 
 /// The hold scoped over the current task, if any.
@@ -38,17 +43,81 @@ pub fn current() -> Option<Hold> {
 /// returned or panicked, whether or not anyone still awaits it. The hold is
 /// released before the result is delivered, so a caller that awaited the
 /// result never sees it still held.
-pub fn spawn_blocking<T, F>(f: F) -> tokio::task::JoinHandle<T>
+///
+/// This is compiled once for every closure the workspace runs on a blocking
+/// worker, so the closure itself carries nothing: the hold waits beside the
+/// worker's handle ([`Blocking`]), and what keeps it for an abandoned worker
+/// is code that exists once.
+pub fn spawn_blocking<T, F>(f: F) -> Blocking<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let hold = current();
-    tokio::task::spawn_blocking(move || {
-        let _hold = hold;
-        f()
-    })
+    // Taken first: the worker may start before this function returns.
+    let hold = taken();
+    Blocking { worker: tokio::task::spawn_blocking(f), hold }
 }
+
+/// A blocking worker's result, as a `tokio::task::JoinHandle` gives it.
+/// Dropped before the worker has ended, it leaves the hold with the worker.
+pub struct Blocking<T> {
+    worker: JoinHandle<T>,
+    hold: Option<Hold>,
+}
+
+impl<T> Future for Blocking<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let out = std::task::ready!(Pin::new(&mut self.worker).poll(cx));
+        if let Some(hold) = self.hold.take() {
+            release(hold);
+        }
+        Poll::Ready(out)
+    }
+}
+
+impl<T> Drop for Blocking<T> {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            keep_until_ended(hold, self.worker.abort_handle());
+        }
+    }
+}
+
+#[inline(never)]
+fn taken() -> Option<Hold> {
+    current()
+}
+
+#[inline(never)]
+fn release(hold: Hold) {
+    drop(hold);
+}
+
+/// Keep `hold` until `worker` has ended. A worker's handle cannot be awaited
+/// without knowing its result type, so this looks again after a short sleep,
+/// at most [`LONGEST_LOOK`] apart: only a worker whose caller was dropped
+/// pays for it, and its hold outlives it by no more than that. Outside a
+/// runtime nothing can wait for the worker and the hold is released.
+#[inline(never)]
+fn keep_until_ended(hold: Hold, worker: AbortHandle) {
+    if worker.is_finished() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    runtime.spawn(async move {
+        let mut look = Duration::from_millis(1);
+        while !worker.is_finished() {
+            tokio::time::sleep(look).await;
+            look = (look * 2).min(LONGEST_LOOK);
+        }
+        drop(hold);
+    });
+}
+
+/// The longest an abandoned worker's hold is kept after the worker ended.
+const LONGEST_LOOK: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 mod tests {
@@ -108,6 +177,21 @@ mod tests {
         .await;
         drop(hold);
         assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_ended_unawaited_keeps_nothing() {
+        let token = Arc::new(());
+        let hold: Hold = token.clone();
+        let mut started = None;
+        scope(hold, async { started = Some(spawn_blocking(|| ())) }).await;
+        let unawaited = started.unwrap();
+        while !unawaited.worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&token), 2);
+        drop(unawaited);
+        assert_eq!(Arc::strong_count(&token), 1, "nothing was left to wait for");
     }
 
     #[tokio::test]
