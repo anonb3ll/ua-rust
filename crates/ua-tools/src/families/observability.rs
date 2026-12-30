@@ -1172,6 +1172,12 @@ pub struct DoctorArgs {
     pub refresh: bool,
 }
 
+/// Whether a `system_doctor` call asks for the report alone. `refresh: true`
+/// adds the deep checks, which read the whole ledger and database file.
+pub(crate) fn is_plain_doctor(args: &Value) -> bool {
+    serde_json::from_value::<DoctorArgs>(args.clone()).is_ok_and(|a| !a.refresh)
+}
+
 const LIVE: &str = "LIVE";
 const DORMANT: &str = "DORMANT";
 const DEGRADED: &str = "DEGRADED";
@@ -1524,6 +1530,33 @@ fn hub_resource_check(caller: &Caller, capability: &str, gate: &str, check: impl
         return check();
     }
     finding(capability, DORMANT, "not available to this organization", gate)
+}
+
+/// The database writer: whether it was restored after a panic in a write,
+/// and whether it gave up and refuses every write (`docs/operations.md`).
+fn writer_check(health: &ua_store::WriterHealth) -> Value {
+    const GATE: &str = "hub restart";
+    match (&health.unusable, health.recovered_panics) {
+        (Some(why), _) => finding(
+            "store_writer",
+            DEGRADED,
+            format!("every write is refused until the hub restarts: {why}"),
+            GATE,
+        ),
+        (None, 0) => {
+            finding("store_writer", LIVE, "no panic under the database writer since the hub started", GATE)
+        }
+        (None, n) => finding(
+            "store_writer",
+            LIVE,
+            format!(
+                "{n} panic(s) under the database writer since the hub started; any open transaction was \
+                 rolled back and the writer went on. A panic is a defect: the log line marked {} names it",
+                ua_store::db::WRITER_RECOVERED_MARKER
+            ),
+            GATE,
+        ),
+    }
 }
 
 /// Organization limits (`docs/organization-limits.md`), once a file turns them
@@ -2802,6 +2835,9 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
     } else {
         (hub_resource_check(&ctx.caller, "database", "UA_DB_PATH", || Value::Null), Value::Null)
     };
+    let writer_row = hub_resource_check(&ctx.caller, "store_writer", "hub restart", || {
+        writer_check(&ctx.hub.db().writer_health())
+    });
     let mut checks = vec![
         hub_resource_check(&ctx.caller, "hub_auth", "UA_ENFORCE_AUTH, UA_AGENT_TOKENS", || {
             hub_auth_check(cfg, &facts)
@@ -2830,6 +2866,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
             None => super::ledger_anchor::doctor_read_error(cfg, "ledger anchor facts unavailable"),
         }),
         db_row,
+        writer_row,
         match &facts.schema_compat {
             Some(compat) => schema_check(compat),
             None => hub_resource_check(&ctx.caller, "schema", "schema_parts", || Value::Null),
@@ -3297,6 +3334,27 @@ mod tests {
         cfg.policy_file = Some(disabled);
         let row = policy_check(&cfg);
         assert_eq!(row["status"], LIVE, "{row}");
+    }
+
+    #[test]
+    fn the_writer_row_says_when_writes_panicked_and_when_they_are_refused() {
+        let health = |recovered_panics, unusable: Option<&str>| ua_store::WriterHealth {
+            recovered_panics,
+            unusable: unusable.map(str::to_string),
+        };
+        let row = writer_check(&health(0, None));
+        assert_eq!((row["capability"].as_str(), row["status"].as_str()), (Some("store_writer"), Some(LIVE)));
+        let row = writer_check(&health(2, None));
+        assert_eq!(row["status"], LIVE);
+        let detail = row["detail"].as_str().unwrap();
+        assert!(detail.starts_with("2 panic(s) under the database writer"), "{detail}");
+        assert!(detail.contains(ua_store::db::WRITER_RECOVERED_MARKER), "{detail}");
+        // Refusing wins over having recovered before.
+        let row = writer_check(&health(2, Some("its open transaction did not roll back")));
+        assert_eq!(row["status"], DEGRADED);
+        let detail = row["detail"].as_str().unwrap();
+        assert!(detail.contains("every write is refused until the hub restarts"), "{detail}");
+        assert!(detail.contains("did not roll back"), "{detail}");
     }
 
     #[test]

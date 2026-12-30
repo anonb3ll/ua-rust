@@ -60,9 +60,14 @@ MCP and the JSON API, as the request's caller with transport `ui`. Profiles,
 policy, the approval gate and the ledger therefore apply to the UI unchanged.
 A write that the gate parks redirects back with a notice naming the pending
 approval. A tool the caller's profile does not allow shows as an error in
-that section rather than failing the page. Approve, deny and revoke run
-`approval_resolve`, which agent profiles do not expose and which refuses
-self-approval, so an agent token cannot clear its own gate through the UI.
+that section rather than failing the page. Approve, deny and revoke run `approval_resolve`, which agent profiles do not
+expose and which refuses self-approval, so an agent token cannot clear its
+own gate through the UI. When `approval_owner_dispatch_self_approve_enabled`
+is enabled (default `false`), a verified hub owner in `default` signed into
+a live browser session (`UiSessionFence`) may approve their own one-shot
+`dispatch_task` approval provided the live policy names no separation-of-duties
+rule for `dispatch_task` (recorded as `self_approved: true`; decision-side
+browser proof only; every other tool and credential keeps `self_approval`).
 
 Composed API views (`GET /api/board` and `GET /api/tasks`) combine several
 read-only tool calls (the Work board makes six `task_list` calls plus
@@ -167,8 +172,20 @@ UI prints JSON.
   a `Show all mail` toggle, replies restricted to messages the agent sent to the
   signed-in person, server-stamped `sender_kind` badges, and honest live-session
   vs mailbox-pull delivery notices, loaded lazily only when a panel is opened),
-  and SSE live refresh over `/api/events/stream` (legacy `/ui/agents` answers
-  `302 Found` to `/ui/app/agents` preserving query strings).
+  inline Start and Stop controls for agents that own a live node with runnable
+  backends (Start is shown only when the signed-in browser owner can
+  self-approve one `dispatch_task` run; otherwise the card states plainly that
+  another person must approve; Start parks first, displays the hub-stored
+  approval payload via `DispatchPreview`, checks the parked working directory
+  against the task's assigned `worktree_path`, confirms one-shot approval and
+  replays the identical `dispatch_task`, revokes superseded passes on
+  `approval_binding_changed` without auto-approving, offers Try again and
+  Withdraw when approved-not-started, and reconciles lost responses before
+  offering Start again; Stop appears only on live hub-dispatched runs via
+  `dispatch_cancel`, never on manually opened sessions, and reports what was
+  stopped and what was not confirmed), and SSE live refresh over
+  `/api/events/stream` (legacy `/ui/agents` answers `302 Found` to
+  `/ui/app/agents` preserving query strings).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
   expandable HTML-escaped bodies, trust levels, and task links (legacy

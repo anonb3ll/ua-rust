@@ -856,6 +856,39 @@ async fn a_broken_file_never_changes_whether_limits_are_on() {
     }
 }
 
+/// The doctor's report is a control. Its deep checks read the whole ledger
+/// and database file, so asking for them is charged as one read.
+#[tokio::test]
+async fn the_doctor_is_free_and_its_deep_checks_are_one_read() {
+    let h = setup(&limits(2, 1));
+    let me = unrestricted();
+    h.advance(3);
+    h.drain(&me).await;
+    h.ok(&me, "system_doctor", json!({})).await;
+    h.ok(&me, "system_doctor", json!({ "refresh": false })).await;
+    // As a door sends a call with no arguments, and one with the output flag.
+    h.ok(&me, "system_doctor", Value::Null).await;
+    h.ok(&me, "system_doctor", json!({ "full_output": true })).await;
+    let before = h.database();
+    let e = h.err(&me, "system_doctor", json!({ "refresh": true })).await;
+    assert_eq!(e.reason_code(), LIMITED, "{e:?}");
+    assert_eq!(h.database(), before, "a refused doctor wrote something");
+
+    h.advance(1);
+    h.ok(&me, "system_doctor", json!({ "refresh": true })).await;
+    assert_eq!(h.running(&me), (0, 0));
+    // It spent the one request there was; the report still needs none.
+    assert_eq!(h.err(&me, "task_list", json!({})).await.reason_code(), LIMITED);
+    h.ok(&me, "system_doctor", json!({})).await;
+
+    // Settings that never loaded refuse the deep checks and keep the report.
+    let faulted = setup_with(Some("enabled: maybe\n"), |_, _| {});
+    faulted.ok(&me, "system_doctor", json!({})).await;
+    faulted.ok(&me, "system_doctor", Value::Null).await;
+    let e = faulted.err(&me, "system_doctor", json!({ "refresh": true })).await;
+    assert_eq!(e.reason_code(), UNAVAILABLE, "{e:?}");
+}
+
 #[tokio::test]
 async fn settings_that_never_loaded_refuse_work_and_keep_controls() {
     for first in [

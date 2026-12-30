@@ -34,6 +34,7 @@ use crate::policy_trace::TraceResult;
 /// Closed list of mismatch reason codes [`evaluate_attempt_trace`] may emit.
 pub const ATTEMPT_TRACE_MISMATCH_REASONS: &[&str] = &[
     "artifact_attempt_binding_mismatch",
+    "artifact_attempt_contradiction",
     "artifact_mismatch",
     "attempt_fence_mismatch",
     "attempt_org_mismatch",
@@ -240,7 +241,12 @@ pub fn evaluate_attempt_trace(
     };
     let mut redacted_positions: Vec<usize> = Vec::new();
     let mut transitions: Vec<DispatchTransition> = Vec::new();
+    struct RevisedAttempt {
+        run_id: Option<String>,
+        attempt: Option<i64>,
+    }
     let mut revised_by_key: BTreeMap<(String, i64, String), Vec<RevisedEvent>> = BTreeMap::new();
+    let mut revised_by_id: BTreeMap<i64, Vec<RevisedAttempt>> = BTreeMap::new();
     let mut authz_recorded: BTreeMap<(String, i64), AuthzAttemptEvent> = BTreeMap::new();
     let mut authz_consumed: BTreeMap<(String, i64), AuthzAttemptEvent> = BTreeMap::new();
     let mut merges: Vec<MergeRecord> = Vec::new();
@@ -271,6 +277,25 @@ pub fn evaluate_attempt_trace(
                 }
             }
             "agent.deliverable.revised" => {
+                if ev.hash_verified()
+                    && let Some(rid) = i64_field(&p, "revision_id")
+                {
+                    let org_ok = match manifest.class {
+                        Class::Hub => true,
+                        Class::Org => manifest
+                            .org_id
+                            .as_deref()
+                            .is_some_and(|o| ev.org_id == o || (o != "default" && ev.org_id == "default")),
+                    };
+                    if org_ok {
+                        let run_id = str_field(&p, "run_id")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let attempt = i64_field(&p, "attempt");
+                        revised_by_id.entry(rid).or_default().push(RevisedAttempt { run_id, attempt });
+                    }
+                }
                 if let (Some(tid), Some(identity)) = (i64_field(&p, "task_id"), str_field(&p, "identity")) {
                     let (tuple, malformed) = match parse_tuple(&p) {
                         ParsedTuple::Absent => (None, false),
@@ -389,10 +414,32 @@ pub fn evaluate_attempt_trace(
         }
     };
 
-    // Cross-check every `artifacts/index.json` entry that carries `v5`
-    // `recorded_run_*` fields against clear merge rows in the same bundle.
-    // Never softened (the exporter populates these only from clear merge rows).
+    // Cross-check every `artifacts/index.json` entry against its hash-verified
+    // `agent.deliverable.revised` event (`#3475`) and (for v5 `recorded_run_*`
+    // fields) against clear merge rows in the same bundle.
     for art in artifacts {
+        if let Some(revs) = revised_by_id.get(&art.revision_id) {
+            let art_run = art.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mut contradicted = false;
+            for rev in revs {
+                let run_mismatch = matches!((art_run, rev.run_id.as_deref()), (Some(a), Some(e)) if a != e);
+                let att_mismatch = matches!((art.attempt, rev.attempt), (Some(a), Some(e)) if a != e);
+                if run_mismatch || att_mismatch {
+                    contradicted = true;
+                    break;
+                }
+            }
+            if contradicted {
+                record_report(AttemptTraceReport::new(
+                    TraceResult::Mismatch,
+                    "artifact_attempt_contradiction",
+                    art.run_id.clone(),
+                    art.attempt,
+                    art.recorded_fence,
+                    art.recorded_binding_origin.clone(),
+                ));
+            }
+        }
         if !art.has_v5_recorded_attempt_fields() {
             continue;
         }
@@ -845,6 +892,7 @@ mod tests {
     fn attempt_trace_mismatch_reason_list_is_pinned() {
         let mut expected = vec![
             "artifact_attempt_binding_mismatch",
+            "artifact_attempt_contradiction",
             "artifact_mismatch",
             "attempt_fence_mismatch",
             "attempt_org_mismatch",

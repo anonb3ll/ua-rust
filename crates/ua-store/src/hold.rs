@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
+use ua_core::{UaError, UaResult};
 
 /// What a scope keeps alive. The scoping crate downcasts it.
 pub type Hold = Arc<dyn Any + Send + Sync>;
@@ -56,6 +57,28 @@ where
     // Taken first: the worker may start before this function returns.
     let hold = taken();
     Blocking { worker: tokio::task::spawn_blocking(f), hold }
+}
+
+/// Run `f` on a blocking worker under the current hold and wait for it. A
+/// worker that panicked is an internal error.
+///
+/// What a caller's job returns is boxed and its type forgotten until it is
+/// back, so the task that runs it (`run_erased`) is compiled once for the
+/// workspace and not once for every job.
+pub async fn run<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
+    let done = run_erased(Box::new(move || Box::new(f()) as Erased)).await?;
+    match done.downcast::<UaResult<T>>() {
+        Ok(out) => *out,
+        // The box holds what `f` returned, and `f` returns a `UaResult<T>`.
+        Err(_) => Err(UaError::internal("blocking task returned another type")),
+    }
+}
+
+/// What a job returned, before [`run`] gives it its type back.
+type Erased = Box<dyn Any + Send>;
+
+async fn run_erased(job: Box<dyn FnOnce() -> Erased + Send>) -> UaResult<Erased> {
+    spawn_blocking(job).await.map_err(|e| UaError::internal(format!("blocking task failed: {e}")))
 }
 
 /// A blocking worker's result, as a `tokio::task::JoinHandle` gives it.
@@ -192,6 +215,33 @@ mod tests {
         assert_eq!(Arc::strong_count(&token), 2);
         drop(unawaited);
         assert_eq!(Arc::strong_count(&token), 1, "nothing was left to wait for");
+    }
+
+    /// A database call whose caller went away keeps the hold while its body
+    /// still runs, and gives it back once the call has ended.
+    #[tokio::test]
+    async fn a_database_call_keeps_the_hold_after_its_caller_is_dropped() {
+        let db = crate::Db::open_in_memory(&[crate::ledger::SCHEMA]).unwrap();
+        let token = Arc::new(());
+        let hold: Hold = token.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let client = tokio::spawn(scope(hold, async move {
+            db.write_async(move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        }));
+        started_rx.await.unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&token), 2, "only the call still holds it");
+        release_tx.send(()).unwrap();
+        while Arc::strong_count(&token) > 1 {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]

@@ -158,6 +158,14 @@ struct Inner {
     /// Optional nanosecond deadline (since process-local epoch; `0` = disabled)
     /// checked by the writer connection's SQLite progress handler.
     writer_deadline: Arc<AtomicU64>,
+    /// Why the writer may not be used again, once that is so
+    /// ([`Db::writer_health`]). Set once and never cleared.
+    writer_unusable: OnceLock<String>,
+    /// Panics under the writer lock after which the writer was restored.
+    writer_recoveries: AtomicU64,
+    /// Makes the next restore report a failure.
+    #[cfg(test)]
+    fail_restore: std::sync::atomic::AtomicBool,
     readers: Mutex<Pool>,
     reader_free: Condvar,
     checkpoint_drained: Condvar,
@@ -195,6 +203,52 @@ fn install_writer_progress_handler(conn: &mut Connection, slot: &Arc<AtomicU64>)
         }),
     )
 }
+
+/// Bring the writer back to the state every write starts from, after a panic
+/// under its lock: no deadline, no open transaction, the session settings a
+/// schema procedure may have changed set back, the progress handler
+/// installed, and a connection that reads its database. `Err` says what
+/// could not be shown, and the writer must then not be used again.
+fn restore_writer(conn: &mut Connection, slot: &Arc<AtomicU64>) -> Result<(), String> {
+    slot.store(0, Ordering::Relaxed);
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK").map_err(|e| format!("its open transaction did not roll back: {e}"))?;
+    }
+    if !conn.is_autocommit() {
+        return Err("a transaction is still open after the rollback".into());
+    }
+    // A rebuild turns these off for its own transaction and sets them back
+    // when it returns, which a panic skips.
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA legacy_alter_table = OFF;")
+        .map_err(|e| format!("its session settings could not be set back: {e}"))?;
+    let enforced: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .map_err(|e| format!("its session settings could not be read: {e}"))?;
+    if enforced != 1 {
+        return Err("foreign keys are not enforced".into());
+    }
+    install_writer_progress_handler(conn, slot)
+        .map_err(|e| format!("its progress handler could not be installed: {e}"))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .map(drop)
+        .map_err(|e| format!("it does not read its database: {e}"))
+}
+
+/// What [`Db::writer_health`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterHealth {
+    /// Panics under the writer lock after which the writer was restored and
+    /// went on serving.
+    pub recovered_panics: u64,
+    /// Why every write is refused, when the writer could not be shown to be
+    /// in order after a panic. It stays so until the process restarts.
+    pub unusable: Option<String>,
+}
+
+/// The log marker of a writer restored after a panic.
+pub const WRITER_RECOVERED_MARKER: &str = "store_writer_recovered";
+/// The log marker of a writer that refuses every write from now on.
+pub const WRITER_UNUSABLE_MARKER: &str = "store_writer_unusable";
 
 /// What [`Db::open_with`] does about parts recorded in the database that this
 /// build does not know: parts a newer build applied.
@@ -533,6 +587,10 @@ impl Db {
                 page_size,
                 writer: Mutex::new(writer),
                 writer_deadline,
+                writer_unusable: OnceLock::new(),
+                writer_recoveries: AtomicU64::new(0),
+                #[cfg(test)]
+                fail_restore: std::sync::atomic::AtomicBool::new(false),
                 readers: Mutex::new(Pool {
                     idle: readers,
                     overflow: 0,
@@ -587,6 +645,86 @@ impl Db {
         )
     }
 
+    /// The writer connection. Refused once the writer is unusable. A
+    /// poisoned lock means a panic under it that [`Db::guarded`] did not
+    /// see, so nothing about the connection is known: the writer becomes
+    /// unusable instead of being used as it was left.
+    fn writer(&self) -> UaResult<MutexGuard<'_, Connection>> {
+        if let Some(why) = self.inner.writer_unusable.get() {
+            return Err(writer_unusable(why));
+        }
+        match self.inner.writer.lock() {
+            Ok(conn) => match self.inner.writer_unusable.get() {
+                // Given up while this call waited for the lock: the flag is
+                // set under the lock, so it is seen here.
+                Some(why) => Err(writer_unusable(why)),
+                None => Ok(conn),
+            },
+            Err(_) => Err(self.give_up_writer(POISONED)),
+        }
+    }
+
+    /// Mark the writer unusable for `why`, once, and return the error every
+    /// write gets from now on.
+    fn give_up_writer(&self, why: &str) -> UaError {
+        let mut first = false;
+        let why = self.inner.writer_unusable.get_or_init(|| {
+            first = true;
+            why.to_string()
+        });
+        if first {
+            tracing::error!(
+                marker = WRITER_UNUSABLE_MARKER,
+                reason = %why,
+                "the database writer refuses every write until the process restarts"
+            );
+        }
+        writer_unusable(why)
+    }
+
+    /// Run `f` on the writer connection `conn`, and if it panics restore the
+    /// writer before the panic goes on to the caller. The lock is released
+    /// first, so the panic does not poison it.
+    fn guarded<T>(&self, mut conn: MutexGuard<'_, Connection>, f: impl FnOnce(&mut Connection) -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut conn))) {
+            Ok(out) => out,
+            Err(panic) => {
+                let restored = restore_writer(&mut conn, &self.inner.writer_deadline);
+                #[cfg(test)]
+                let restored = match self.inner.fail_restore.load(Ordering::Relaxed) {
+                    true => Err("a test made the restore fail".to_string()),
+                    false => restored,
+                };
+                match restored {
+                    Ok(()) => {
+                        let n = self.inner.writer_recoveries.fetch_add(1, Ordering::Relaxed) + 1;
+                        tracing::error!(
+                            marker = WRITER_RECOVERED_MARKER,
+                            recovered_panics = n,
+                            "a panic under the database writer: any open transaction was rolled back and \
+                             the writer goes on"
+                        );
+                    }
+                    Err(why) => {
+                        self.give_up_writer(&format!(
+                            "the writer could not be restored after a panic: {why}"
+                        ));
+                    }
+                }
+                drop(conn);
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// Whether the writer recovered from panics, and whether it gave up.
+    pub fn writer_health(&self) -> WriterHealth {
+        WriterHealth {
+            recovered_panics: self.inner.writer_recoveries.load(Ordering::Relaxed),
+            unusable: self.inner.writer_unusable.get().cloned(),
+        }
+    }
+
     /// [`Db::write`] with an explicit actor, optional client-asserted caller
     /// provenance, and optional authoritative OAuth grant context: the ones
     /// [`Db::write_async`] captured on the calling task before moving to a
@@ -598,21 +736,38 @@ impl Db {
         oauth: Option<crate::ledger::OAuthCallContext>,
         f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
     ) -> UaResult<T> {
-        let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-        let (out, pending) =
-            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, oauth, f);
-        // Broadcast committed events before any bounded WAL checkpoint runs so
-        // stream subscribers never wait on checkpoint maintenance.
-        for ev in pending {
-            let _ = self.inner.events.send(ev);
-        }
-        // Keep WAL maintenance under the same writer lock (a later try_lock
-        // would starve under heavy concurrent writers). A committed write never
-        // fails because of checkpoint maintenance.
-        if out.is_ok() {
-            self.maybe_bound_wal_locked(&conn);
-        }
-        out
+        let mut body = Body::new(f);
+        self.write_erased(actor, provenance, oauth, &mut |wtx: &mut WriteTx<'_>| body.run(|f| f(wtx)))?;
+        body.value()
+    }
+
+    /// [`Db::write_as`] for a body that returns nothing. Every [`Db::write`]
+    /// and [`Db::write_async`] runs through this one function: what is
+    /// compiled for each caller is only its own body.
+    fn write_erased(
+        &self,
+        actor: Option<crate::ledger::LedgerActor>,
+        provenance: Option<ua_core::CallerProvenance>,
+        oauth: Option<crate::ledger::OAuthCallContext>,
+        f: &mut dyn FnMut(&mut WriteTx<'_>) -> UaResult<()>,
+    ) -> UaResult<()> {
+        let conn = self.writer()?;
+        self.guarded(conn, |conn| {
+            let (out, pending) =
+                run_write(conn, Some(&self.inner.writer_deadline), actor, provenance, oauth, f);
+            // Broadcast committed events before any bounded WAL checkpoint runs so
+            // stream subscribers never wait on checkpoint maintenance.
+            for ev in pending {
+                let _ = self.inner.events.send(ev);
+            }
+            // Keep WAL maintenance under the same writer lock (a later try_lock
+            // would starve under heavy concurrent writers). A committed write never
+            // fails because of checkpoint maintenance.
+            if out.is_ok() {
+                self.maybe_bound_wal_locked(conn);
+            }
+            out
+        })
     }
 
     fn record_wal_bytes(&self, bytes: u64) -> u64 {
@@ -805,17 +960,24 @@ impl Db {
     /// running `identity.v1.backfill` after `ua import python-hub` copies
     /// legacy rows into a freshly opened database).
     pub fn apply_parts<P: Into<Part> + Copy>(&self, parts: &[P]) -> anyhow::Result<Vec<&'static str>> {
-        let mut conn = self.inner.writer.lock().map_err(|_| anyhow::anyhow!("writer lock poisoned"))?;
-        crate::schema::apply(&mut conn, parts)
+        let conn = self.writer().map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.guarded(conn, |conn| crate::schema::apply(conn, parts))
     }
 
     /// Run `f` on a read connection. Blocking: from async code use
     /// [`Db::read_async`].
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> UaResult<T>) -> UaResult<T> {
+        let mut body = Body::new(f);
+        self.read_erased(&mut |conn: &Connection| body.run(|f| f(conn)))?;
+        body.value()
+    }
+
+    /// [`Db::read`] for a body that returns nothing, compiled once.
+    fn read_erased(&self, f: &mut dyn FnMut(&Connection) -> UaResult<()>) -> UaResult<()> {
         // An in-memory database has one connection: read on the writer.
         if self.inner.path.is_none() {
-            let conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-            return f(&conn);
+            let conn = self.writer()?;
+            return self.guarded(conn, |conn| f(conn));
         }
         let guard = self.reader()?;
         f(&guard)
@@ -825,14 +987,21 @@ impl Db {
     /// (for example to install a temporary SQLite `progress_handler` deadline).
     /// Blocking: from async code use [`Db::read_mut_async`].
     pub fn read_mut<T>(&self, f: impl FnOnce(&mut Connection) -> UaResult<T>) -> UaResult<T> {
+        let mut body = Body::new(f);
+        self.read_mut_erased(&mut |conn: &mut Connection| body.run(|f| f(conn)))?;
+        body.value()
+    }
+
+    /// [`Db::read_mut`] for a body that returns nothing, compiled once.
+    fn read_mut_erased(&self, f: &mut dyn FnMut(&mut Connection) -> UaResult<()>) -> UaResult<()> {
         if self.inner.path.is_none() {
-            let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut conn)));
-            let _ = install_writer_progress_handler(&mut conn, &self.inner.writer_deadline);
-            return match res {
-                Ok(r) => r,
-                Err(payload) => std::panic::resume_unwind(payload),
-            };
+            let conn = self.writer()?;
+            return self.guarded(conn, |conn| {
+                let out = f(conn);
+                // The body may have installed a handler of its own.
+                let _ = install_writer_progress_handler(conn, &self.inner.writer_deadline);
+                out
+            });
         }
         let mut guard = self.reader()?;
         f(&mut guard)
@@ -920,8 +1089,14 @@ impl Db {
     /// file-backed database, waits at most `wait` for a pooled or overflow
     /// reader so readiness probes fail fast when the store is wedged.
     pub fn ping_with_timeout(&self, wait: Duration) -> UaResult<()> {
+        if let Some(why) = self.inner.writer_unusable.get() {
+            return Err(writer_unusable(why));
+        }
+        if self.inner.writer.is_poisoned() {
+            return Err(self.give_up_writer(POISONED));
+        }
         if self.inner.path.is_none() {
-            let conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
+            let conn = self.writer()?;
             let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
             return Ok(());
         }
@@ -951,7 +1126,7 @@ impl Db {
         if self.inner.path.is_none() {
             return Ok((false, 0, 0));
         }
-        let conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
+        let conn = self.writer()?;
         let (busy, log, done): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok((busy != 0, log, done))
@@ -965,6 +1140,9 @@ impl Db {
     pub fn wal_checkpoint_passive_try(&self) -> Option<WalCheckpointInfo> {
         self.inner.path.as_ref()?;
         let conn = self.inner.writer.try_lock().ok()?;
+        if self.inner.writer_unusable.get().is_some() {
+            return None;
+        }
         let (busy, log, done): (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .ok()?;
@@ -989,9 +1167,7 @@ impl Db {
         let actor = crate::ledger::current_actor();
         let provenance = crate::approvals::current_caller_provenance();
         let oauth = crate::ledger::current_oauth_context();
-        crate::hold::spawn_blocking(move || db.write_as(actor, provenance, oauth, f))
-            .await
-            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+        crate::hold::run(move || db.write_as(actor, provenance, oauth, f)).await
     }
 
     /// Async wrapper around [`Db::read`].
@@ -1000,9 +1176,7 @@ impl Db {
         f: impl FnOnce(&Connection) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        crate::hold::spawn_blocking(move || db.read(f))
-            .await
-            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+        crate::hold::run(move || db.read(f)).await
     }
 
     /// Async wrapper around [`Db::read_mut`].
@@ -1011,9 +1185,7 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        crate::hold::spawn_blocking(move || db.read_mut(f))
-            .await
-            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+        crate::hold::run(move || db.read_mut(f)).await
     }
 }
 
@@ -1134,7 +1306,45 @@ pub(crate) fn write_on_connection<T>(
     conn: &mut Connection,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> UaResult<T> {
-    run_write(conn, None, None, None, None, f).0
+    let mut body = Body::new(f);
+    run_write(conn, None, None, None, None, &mut |wtx: &mut WriteTx<'_>| body.run(|f| f(wtx))).0?;
+    body.value()
+}
+
+/// Why a writer whose lock was poisoned is given up.
+const POISONED: &str = "a panic while the writer was in use left it in an unknown state";
+
+/// What every write is refused with once the writer is unusable.
+fn writer_unusable(why: &str) -> UaError {
+    UaError::internal(format!("writer_unusable: {why}"))
+}
+
+/// A caller's body and the value it returned, for a core that is compiled
+/// once and so cannot know the value's type: the core runs the body through
+/// a closure that returns nothing, and the caller takes the value afterwards.
+struct Body<F, T> {
+    f: Option<F>,
+    value: Option<T>,
+}
+
+impl<F, T> Body<F, T> {
+    fn new(f: F) -> Self {
+        Self { f: Some(f), value: None }
+    }
+
+    /// Run the body, once, as `call` applies it. A second run is refused:
+    /// a core that asked twice would otherwise repeat a caller's writes.
+    fn run(&mut self, call: impl FnOnce(F) -> UaResult<T>) -> UaResult<()> {
+        let f = self.f.take().ok_or_else(|| UaError::internal("a database body was run twice"))?;
+        self.value = Some(call(f)?);
+        Ok(())
+    }
+
+    /// What the body returned. Only asked after the core reported success,
+    /// which it does only after it ran the body.
+    fn value(self) -> UaResult<T> {
+        self.value.ok_or_else(|| UaError::internal("a database body was never run"))
+    }
 }
 
 fn advance_wal_backoff(st: &mut WalCheckpointState, cfg: WalRestartConfig, in_hard_tier: bool) {
@@ -1156,14 +1366,14 @@ fn run_restart_checkpoint(conn: &Connection, timeout: Duration) -> rusqlite::Res
 /// One write transaction on `conn`: the result of `f` (or of the commit)
 /// and the events to broadcast. When the transaction does not commit, the
 /// surviving events are recorded in a transaction of their own.
-fn run_write<T>(
+fn run_write(
     conn: &mut Connection,
     deadline: Option<&Arc<AtomicU64>>,
     actor: Option<crate::ledger::LedgerActor>,
     provenance: Option<ua_core::CallerProvenance>,
     oauth: Option<crate::ledger::OAuthCallContext>,
-    f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
-) -> (UaResult<T>, Vec<Event>) {
+    f: &mut dyn FnMut(&mut WriteTx<'_>) -> UaResult<()>,
+) -> (UaResult<()>, Vec<Event>) {
     let (failure, surviving) = {
         let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
             Ok(tx) => tx,
@@ -1189,8 +1399,8 @@ fn run_write<T>(
             (UaError::internal(reason), surviving)
         } else {
             match out {
-                Ok(v) => match tx.commit() {
-                    Ok(()) => return (Ok(v), pending),
+                Ok(()) => match tx.commit() {
+                    Ok(()) => return (Ok(()), pending),
                     Err(e) => (UaError::from(e), surviving),
                 },
                 // Dropping the transaction rolls it back.
@@ -2450,5 +2660,289 @@ mod tests {
             completed_between >= 20,
             "other reads must keep completing between backed-off pauses, got {completed_between} ({stats:?})"
         );
+    }
+
+    fn rows(db: &Db) -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap()
+    }
+
+    fn insert(tx: &WriteTx<'_>) -> UaResult<()> {
+        tx.execute("INSERT INTO t (v) VALUES ('x')", [])?;
+        Ok(())
+    }
+
+    /// Another connection can start a write: the database's own writer has
+    /// no transaction open.
+    fn no_write_is_open(db: &Db) {
+        let other = Connection::open(db.path().unwrap()).unwrap();
+        other.busy_timeout(Duration::from_millis(200)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").expect("a write transaction was left open");
+    }
+
+    /// Each helper runs the body it is given exactly once and hands back
+    /// what the body returned, whether that is a value or an error.
+    #[tokio::test]
+    async fn every_helper_runs_its_body_once_and_returns_its_result() {
+        use std::sync::atomic::AtomicUsize;
+        let (_dir, db) = file_db();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ran = |runs: &Arc<AtomicUsize>| {
+            let runs = runs.clone();
+            move || runs.fetch_add(1, Ordering::SeqCst)
+        };
+        let refused = || UaError::denied("refused", "no");
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        assert_eq!(db.write(|_| Ok((a(), "w"))).unwrap().1, "w");
+        assert_eq!(db.read(|_| Ok((b(), "r"))).unwrap().1, "r");
+        assert_eq!(db.read_mut(|_| Ok((c(), "m"))).unwrap().1, "m");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        assert_eq!(db.write_async(move |_| Ok((a(), "w"))).await.unwrap().1, "w");
+        assert_eq!(db.read_async(move |_| Ok((b(), "r"))).await.unwrap().1, "r");
+        assert_eq!(db.read_mut_async(move |_| Ok((c(), "m"))).await.unwrap().1, "m");
+        assert_eq!(runs.load(Ordering::SeqCst), 6);
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        for e in [
+            db.write(|_| -> UaResult<()> { Err((a(), refused()).1) }).unwrap_err(),
+            db.read(|_| -> UaResult<()> { Err((b(), refused()).1) }).unwrap_err(),
+            db.read_mut(|_| -> UaResult<()> { Err((c(), refused()).1) }).unwrap_err(),
+        ] {
+            assert_eq!(e.reason_code(), Some("refused"), "{e:?}");
+        }
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        for e in [
+            db.write_async(move |_| -> UaResult<()> { Err((a(), refused()).1) }).await.unwrap_err(),
+            db.read_async(move |_| -> UaResult<()> { Err((b(), refused()).1) }).await.unwrap_err(),
+            db.read_mut_async(move |_| -> UaResult<()> { Err((c(), refused()).1) }).await.unwrap_err(),
+        ] {
+            assert_eq!(e.reason_code(), Some("refused"), "{e:?}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 12);
+    }
+
+    /// The slot a compiled-once core runs a body through never runs it twice.
+    #[test]
+    fn a_body_is_refused_a_second_run() {
+        let mut calls = 0;
+        let mut body = Body::new(|n: i64| -> UaResult<i64> {
+            calls += 1;
+            Ok(n + 1)
+        });
+        body.run(|mut f| f(1)).unwrap();
+        let e = body.run(|mut f| f(5)).unwrap_err();
+        assert_eq!(e.code(), "internal", "{e:?}");
+        assert_eq!(body.value().unwrap(), 2);
+        assert_eq!(calls, 1);
+        let never: Body<fn() -> UaResult<()>, ()> = Body::new(|| Ok(()));
+        assert_eq!(never.value().unwrap_err().code(), "internal");
+    }
+
+    /// A write commits what its body wrote when the body succeeds and
+    /// nothing when it fails, through either helper.
+    #[tokio::test]
+    async fn a_write_commits_on_success_and_rolls_back_on_error() {
+        let (_dir, db) = file_db();
+        db.write(|tx| insert(tx)).unwrap();
+        db.write_async(|tx| insert(tx)).await.unwrap();
+        assert_eq!(rows(&db), 2);
+        let failed = |tx: &mut WriteTx<'_>| -> UaResult<()> {
+            insert(tx)?;
+            Err(UaError::denied("refused", "no"))
+        };
+        assert_eq!(db.write(failed).unwrap_err().reason_code(), Some("refused"));
+        assert_eq!(db.write_async(failed).await.unwrap_err().reason_code(), Some("refused"));
+        assert_eq!(rows(&db), 2, "a failed write left rows");
+    }
+
+    /// A body that panics on a worker rolls its transaction back, the caller
+    /// gets an internal error that names the failed task, and the writer goes
+    /// on serving.
+    #[tokio::test]
+    async fn a_panic_in_an_async_write_rolls_back_and_the_writer_goes_on() {
+        let (_dir, db) = file_db();
+        let e = db
+            .write_async(|tx| -> UaResult<()> {
+                insert(tx)?;
+                panic!("boom")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "internal", "{e:?}");
+        assert!(e.to_string().contains("blocking task failed"), "{e}");
+        assert!(e.to_string().contains("boom"), "{e}");
+        assert_eq!(rows(&db), 0, "the panicked write left rows");
+        no_write_is_open(&db);
+        let e = db.read_async(|_| -> UaResult<()> { panic!("boom") }).await.unwrap_err();
+        assert!(e.to_string().contains("blocking task failed"), "{e}");
+        assert_eq!(rows(&db), 0);
+        // The writer was restored once: a panicking read never touches it.
+        assert_eq!(db.writer_health(), WriterHealth { recovered_panics: 1, unusable: None });
+        db.write_async(|tx| insert(tx)).await.unwrap();
+        assert_eq!(rows(&db), 1);
+        db.ping().unwrap();
+    }
+
+    /// A panic in a write body reaches the caller as the same panic, rolls
+    /// the transaction back and leaves a writer that takes the next write.
+    #[test]
+    fn a_panic_in_a_write_rolls_back_and_the_writer_goes_on() {
+        let (_dir, db) = file_db();
+        for n in 1..=2 {
+            let d = db.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = d.write(|tx| -> UaResult<()> {
+                    insert(tx)?;
+                    panic!("boom")
+                });
+            }));
+            let payload = r.unwrap_err();
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"), "another panic reached the caller");
+            assert_eq!(rows(&db), 0, "the panicked write left rows");
+            no_write_is_open(&db);
+            assert_eq!(db.writer_health(), WriterHealth { recovered_panics: n, unusable: None });
+        }
+        db.write(|tx| insert(tx)).unwrap();
+        assert_eq!(rows(&db), 1);
+    }
+
+    /// A read of an in-memory database runs on the writer. One that opened a
+    /// transaction and panicked leaves it open; the restore rolls it back.
+    #[test]
+    fn a_panic_that_leaves_a_transaction_open_is_rolled_back() {
+        let db = Db::open_in_memory(&[PART]).unwrap();
+        let d = db.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = d.read(|c| -> UaResult<()> {
+                c.execute_batch("BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('y');")?;
+                panic!("boom")
+            });
+        }));
+        assert!(r.is_err());
+        assert_eq!(db.writer_health(), WriterHealth { recovered_panics: 1, unusable: None });
+        assert_eq!(rows(&db), 0, "the open transaction was not rolled back");
+        db.write(|tx| insert(tx)).unwrap();
+        assert_eq!(rows(&db), 1);
+    }
+
+    /// A restore that cannot show the writer to be in order gives it up: the
+    /// caller still gets its own panic, a write that was already waiting for
+    /// the lock is refused, and so is everything after it.
+    #[test]
+    fn a_failed_restore_gives_the_writer_up_also_for_a_write_already_waiting() {
+        let (_dir, db) = file_db();
+        db.inner.fail_restore.store(true, Ordering::Relaxed);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let d = db.clone();
+        let panicking = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = d.write(|tx| -> UaResult<()> {
+                    insert(tx)?;
+                    inside_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    panic!("boom")
+                });
+            }))
+        });
+        inside_rx.recv().unwrap();
+        // Queue a write behind the one that holds the lock.
+        let d = db.clone();
+        let waiting = std::thread::spawn(move || d.write(|tx| insert(tx)));
+        std::thread::sleep(Duration::from_millis(100));
+        go_tx.send(()).unwrap();
+
+        let payload = panicking.join().unwrap().unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"), "another panic reached the caller");
+        let e = waiting.join().unwrap().unwrap_err();
+        assert!(e.to_string().contains("writer_unusable: "), "{e}");
+        let health = db.writer_health();
+        assert_eq!(health.recovered_panics, 0);
+        assert!(health.unusable.is_some_and(|why| why.contains("could not be restored after a panic")));
+        assert!(db.write(|tx| insert(tx)).unwrap_err().to_string().contains("writer_unusable: "));
+        assert!(db.ping().is_err());
+        assert!(db.wal_checkpoint_passive_try().is_none(), "the abandoned connection was used");
+        assert_eq!(rows(&db), 0);
+    }
+
+    /// A panic in a schema procedure that had turned foreign keys off: the
+    /// restore turns them on again before the writer is used.
+    #[test]
+    fn restoring_a_writer_sets_its_session_settings_back() {
+        let (_dir, db) = file_db();
+        let mut conn = db.inner.writer.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;").unwrap();
+        restore_writer(&mut conn, &db.inner.writer_deadline).unwrap();
+        let setting =
+            |name: &str| -> i64 { conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap() };
+        assert_eq!((setting("foreign_keys"), setting("legacy_alter_table")), (1, 0));
+    }
+
+    /// An in-memory database reads on its writer: a panicking read or write
+    /// there is restored the same way.
+    #[test]
+    fn an_in_memory_database_goes_on_after_a_panic_in_a_read_or_a_write() {
+        let db = Db::open_in_memory(&[PART]).unwrap();
+        let panics =
+            |f: &dyn Fn()| assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err());
+        panics(&|| drop(db.read(|_| -> UaResult<()> { panic!("boom") })));
+        panics(&|| drop(db.read_mut(|_| -> UaResult<()> { panic!("boom") })));
+        panics(&|| {
+            drop(db.write(|tx| -> UaResult<()> {
+                insert(tx)?;
+                panic!("boom")
+            }))
+        });
+        assert_eq!(db.writer_health(), WriterHealth { recovered_panics: 3, unusable: None });
+        db.write(|tx| insert(tx)).unwrap();
+        assert_eq!(rows(&db), 1);
+        db.ping().unwrap();
+    }
+
+    /// A panic under the writer lock that the helpers did not see leaves a
+    /// connection in an unknown state: the writer refuses every write from
+    /// then on, with an error of its own, and the readiness probe fails.
+    #[test]
+    fn a_writer_poisoned_outside_a_body_refuses_writes_and_fails_the_probe() {
+        let (_dir, db) = file_db();
+        db.write(|tx| insert(tx)).unwrap();
+        let d = db.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = d.inner.writer.lock().unwrap();
+            panic!("boom")
+        }));
+        assert!(r.is_err());
+        assert_eq!(db.writer_health().unusable, None, "nothing has asked for the writer yet");
+        // The probe notices without a write.
+        assert!(db.ping().unwrap_err().to_string().contains("writer_unusable: "));
+        for _ in 0..2 {
+            let e = db.write(|tx| insert(tx)).unwrap_err();
+            assert_eq!(e.code(), "internal", "{e:?}");
+            assert!(e.to_string().contains("writer_unusable: "), "{e}");
+        }
+        let health = db.writer_health();
+        assert_eq!(health.recovered_panics, 0);
+        assert!(health.unusable.is_some_and(|why| why.contains("unknown state")));
+        assert!(db.ping().unwrap_err().to_string().contains("writer_unusable: "));
+        assert!(db.checkpoint_truncate().unwrap_err().to_string().contains("writer_unusable: "));
+        // Reads of a file database do not need the writer.
+        assert_eq!(rows(&db), 1);
+    }
+
+    /// The restore itself: an open transaction is rolled back, the deadline
+    /// is cleared and the connection is left answering.
+    #[test]
+    fn restoring_a_writer_rolls_back_and_clears_the_deadline() {
+        let (_dir, db) = file_db();
+        let mut conn = db.inner.writer.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('x');").unwrap();
+        db.inner.writer_deadline.store(1, Ordering::Relaxed);
+        restore_writer(&mut conn, &db.inner.writer_deadline).unwrap();
+        assert!(conn.is_autocommit());
+        assert_eq!(db.inner.writer_deadline.load(Ordering::Relaxed), 0);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 }

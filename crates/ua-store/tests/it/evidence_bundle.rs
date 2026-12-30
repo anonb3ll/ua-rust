@@ -10357,6 +10357,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
 /// new helper there is seen here, with the same rule as
 /// [`ROWS_REGION_REFUSALS`].
 const ROW_CHECKS: &[&str] = &[
+    "check_attempt_contradictions",
     "check_egress",
     "check_hub_chain",
     "check_merkle",
@@ -15393,16 +15394,15 @@ fn inline_org_bundle_exceeding_max_bytes_fails_with_bundle_too_large() {
 /// over raw PAE).
 fn sign_v4_bundle_dir(dir: &Path, seed: [u8; 32]) {
     use ua_store::evidence_bundle::{
-        ATTESTATION_DSSE_FILE, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO,
-        build_v4_attestation_statement, sign_dsse_ed25519, to_jcs_bytes,
+        ATTESTATION_DSSE_FILE, DSSE_PAYLOAD_TYPE_IN_TOTO, build_v4_attestation_statement,
+        default_predicate_type_for_format, sign_dsse_ed25519, to_jcs_bytes,
     };
     let manifest_bytes = std::fs::read(dir.join("manifest.json")).unwrap();
     let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes).unwrap();
     let cp_file: BundleCheckpointFile =
         serde_json::from_slice(&std::fs::read(dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
-    let stmt =
-        build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE)
-            .unwrap();
+    let predicate_type = default_predicate_type_for_format(&manifest.format);
+    let stmt = build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, predicate_type).unwrap();
     let payload_bytes = to_jcs_bytes(&stmt).unwrap();
     let sk = SigningKey::from_bytes(&seed);
     let env = sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
@@ -16408,4 +16408,2112 @@ fn v4_merkle_real_exporter_growth_with_old_pin_and_v3_pin_warning() {
         "v3 bundle with pin must warn: {:?}",
         v_v3_pinned.warnings
     );
+}
+
+/// `#3467` Part 1 offline verifier test matrix across both v3 and v4 bundles
+/// and both Core (`VerifyOptions::core()`) and Extended
+/// (`VerifyOptions::extended(None)`):
+/// - accepted ONLY when `self_approved: true` + org `"default"` + tool
+///   `"dispatch_task"` + one-shot + bundled policy names no SoD rule for
+///   `"dispatch_task"`, reporting `"approved by its requester (hub owner, as
+///   recorded by the hub)"` (`HubAsserted` in Extended, never `Verified`);
+/// - removing each condition one at a time -> `receipt_sod_violation` in both
+///   Core and Extended (for both v3 and v4):
+///   1. `self_approved` absent (or `false`),
+///   2. org != `"default"`,
+///   3. tool != `"dispatch_task"` (`dispatch_resume`),
+///   4. non-one-shot (`agent.approval.pass_granted` or `consumed` with
+///      `pass_scope = "session"`),
+///   5. bundled policy names `"dispatch_task"` in `sod_tools`,
+///   6. bundled policy names `"dispatch_task"` in a `require_approval` rule
+///      with `separation_of_duties: true`,
+///   7. bundled policy revision missing its `document` (fail-closed).
+#[test]
+fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
+    use ua_store::evidence_bundle::BundleExportFormat;
+
+    const PHRASE: &str = "approved by its requester (hub owner, as recorded by the hub)";
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+
+    struct Case {
+        name: &'static str,
+        org_id: &'static str,
+        tool: &'static str,
+        self_approved: Option<bool>,
+        policy_doc: Option<Value>,
+        strip_policy_doc_in_bundle: bool,
+        policy_binding_mode_override: Option<&'static str>,
+        unmatched_policy_sha: bool,
+        add_pass_granted: bool,
+        add_session_consumed: bool,
+        expect_ok: bool,
+    }
+
+    let clean_policy = json!({
+        "version": 1,
+        "rules": [{ "name": "rate_dispatch", "type": "rate_limit", "tool": "dispatch_task", "action": "allow" }]
+    });
+    let sod_list_policy = json!({
+        "version": 1,
+        "sod_tools": ["dispatch_task"],
+        "rules": []
+    });
+    let sod_rule_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_dispatch",
+            "type": "tool",
+            "tool": "dispatch_task",
+            "action": "require_approval",
+            "separation_of_duties": true
+        }]
+    });
+    let sod_glob_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_dispatch_glob",
+            "type": "tool",
+            "tool": "dispatch_*",
+            "action": "require_approval",
+            "separation_of_duties": true
+        }]
+    });
+    let sod_omitted_tool_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_all",
+            "type": "tool",
+            "action": "require_approval",
+            "separation_of_duties": true
+        }]
+    });
+    let sod_multi_key_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_alias",
+            "type": "tool",
+            "tool": "dispatch_task",
+            "action": "require_approval",
+            "separation_of_duties": false,
+            "require_distinct_approver": true
+        }]
+    });
+
+    let cases = [
+        Case {
+            name: "accepted_default_dispatch_task_one_shot_no_sod",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: true,
+        },
+        Case {
+            name: "refuse_missing_self_approved",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: None,
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_self_approved_false",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(false),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_non_default_org",
+            org_id: "org-b",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_wrong_tool",
+            org_id: "default",
+            tool: "dispatch_resume",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_reusable_pass_granted",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: true,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_reusable_pass_consumed",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: true,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_tools_list",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_list_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_rule",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_rule_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_glob",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_glob_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_omitted_tool",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_omitted_tool_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_multi_key_alias",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_multi_key_policy),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_unregistered_drift_mode",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: Some("unregistered_drift"),
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_unmatched_policy_sha",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: None,
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: true,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_missing_policy_document",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy),
+            strip_policy_doc_in_bundle: true,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_no_policy_evidence",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: None,
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+    ];
+
+    for case in &cases {
+        let (_d, db) = open_test_db();
+        let payload_obj = json!({ "task_id": 7, "agent": "builder-1" });
+        let canon = ua_core::canonical::to_string(&payload_obj);
+        let digest = sha256_hex(canon.as_bytes());
+        let cp_id = format!("cp-{}", case.name);
+        db.write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            if case.org_id != "default" {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES (?1, ?1, 'Org B', '2026-11-20T00:00:00Z')",
+                    [case.org_id],
+                )?;
+            }
+            let mut pol_sha: Option<String> = None;
+            if let Some(doc) = &case.policy_doc {
+                let doc_canon = ua_core::canonical::to_string(doc);
+                let doc_sha = sha256_hex(doc_canon.as_bytes());
+                pol_sha = Some(doc_sha.clone());
+                let stored_doc = if case.strip_policy_doc_in_bundle { "" } else { doc_canon.as_str() };
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                     VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+                    params![stored_doc, doc_sha],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.config.revision",
+                        json!({
+                            "schema": 1,
+                            "kind": "policy",
+                            "revision": 1,
+                            "action": "commit",
+                            "document_sha256": doc_sha,
+                            "raw_sha256": doc_sha,
+                            "approval_id": null,
+                            "diff": ""
+                        }),
+                    )
+                    .by("operator"),
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (10, ?1, ?2, ?3, 'operator', 'approved', 'operator', 'http', \
+                 '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                params![case.org_id, case.tool, canon],
+            )?;
+            let mut req_ev = json!({
+                "approval_id": 10,
+                "tool": case.tool,
+                "requested_by": "operator",
+                "requested_by_kind": "user",
+                "requested_by_id": "u-owner-1",
+                "payload_sha256": digest,
+            });
+            let mut res_ev = json!({
+                "approval_id": 10,
+                "tool": case.tool,
+                "decision": "approve",
+                "resolved_by": "operator",
+                "resolved_by_kind": "user",
+                "resolved_by_id": "u-owner-1",
+                "resolver_is_requester": true,
+                "transport": "http",
+                "payload_sha256": digest,
+                "expires_at": "2026-11-21T00:05:00Z",
+            });
+            if let Some(sa) = case.self_approved {
+                res_ev["self_approved"] = json!(sa);
+            }
+            if let Some(sha) = pol_sha {
+                let mode = case.policy_binding_mode_override.unwrap_or("config_revision");
+                if mode == "config_revision" {
+                    req_ev["policy_revision"] = json!(1);
+                    res_ev["policy_revision"] = json!(1);
+                }
+                req_ev["policy_document_sha256"] = json!(sha);
+                req_ev["policy_binding_mode"] = json!(mode);
+                res_ev["policy_document_sha256"] = json!(sha);
+                res_ev["policy_binding_mode"] = json!(mode);
+            } else if case.unmatched_policy_sha {
+                let fake_sha = "e".repeat(64);
+                req_ev["policy_document_sha256"] = json!(fake_sha);
+                res_ev["policy_document_sha256"] = json!(fake_sha);
+            }
+            ledger::append(tx, EventInput::new(case.org_id, "agent.approval.requested", req_ev).by("operator"))?;
+            ledger::append(tx, EventInput::new(case.org_id, "agent.approval.resolved", res_ev).by("operator"))?;
+            if case.add_pass_granted {
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        case.org_id,
+                        "agent.approval.pass_granted",
+                        json!({
+                            "pass_id": 1,
+                            "source_approval_id": 10,
+                            "tool": case.tool,
+                            "scope_kind": "session",
+                            "requester_kind": "user",
+                            "requester_id": "u-owner-1",
+                            "approved_by": "operator",
+                            "max_uses": 5,
+                            "expires_at": "2026-11-21T00:05:00Z"
+                        }),
+                    )
+                    .by("operator"),
+                )?;
+            }
+            if case.add_session_consumed {
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        case.org_id,
+                        "agent.approval.consumed",
+                        json!({
+                            "approval_id": 10,
+                            "pass_id": 1,
+                            "pass_scope": "session",
+                            "tool": case.tool,
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("operator"),
+                )?;
+            }
+            write_hub_cp_at_head(tx, &cp_id, &sk, FIXTURE_KEY_ID)?;
+            Ok(())
+        })
+        .unwrap();
+
+        for (fmt_label, fmt) in [("v3", BundleExportFormat::V3), ("v4", BundleExportFormat::V4)] {
+            let out = tempdir().unwrap();
+            let mut opts = export_opts(&cp_id);
+            opts.format = fmt;
+            db.read(|c| export_bundle(c, out.path(), &opts)).unwrap();
+            match fmt {
+                BundleExportFormat::V3 => sign_bundle_offline(out.path(), &sk),
+                BundleExportFormat::V4 => sign_v4_bundle_dir(out.path(), FIXTURE_KEY_SEED),
+                _ => unreachable!(),
+            }
+
+            let v_core = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::core(),
+            );
+            let v_ext = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::extended(None),
+            );
+
+            if case.expect_ok {
+                assert!(v_core.ok, "{} ({fmt_label} core): {v_core:?}", case.name);
+                assert!(
+                    v_core.separation_of_duties.basis.contains(PHRASE),
+                    "{} ({fmt_label} core) must report hub-owner self-approval phrase: {:?}",
+                    case.name,
+                    v_core.separation_of_duties
+                );
+                assert!(
+                    !v_core.separation_of_duties.basis.contains("none resolved by its requester"),
+                    "{} ({fmt_label} core) must not claim independent approval: {:?}",
+                    case.name,
+                    v_core.separation_of_duties
+                );
+
+                assert!(v_ext.ok, "{} ({fmt_label} extended): {v_ext:?}", case.name);
+                assert_eq!(
+                    v_ext.separation_of_duties.status,
+                    ua_verify::Status::HubAsserted,
+                    "{} ({fmt_label} extended) must never grade self-approval as Verified: {:?}",
+                    case.name,
+                    v_ext.separation_of_duties
+                );
+                assert!(
+                    v_ext.separation_of_duties.basis.contains(PHRASE),
+                    "{} ({fmt_label} extended) must report hub-owner self-approval phrase: {:?}",
+                    case.name,
+                    v_ext.separation_of_duties
+                );
+            } else {
+                assert_eq!(
+                    (v_core.exit_code, v_core.reason.as_deref()),
+                    (1, Some("receipt_sod_violation")),
+                    "{} ({fmt_label} core): {v_core:?}",
+                    case.name
+                );
+                assert_eq!(
+                    (v_ext.exit_code, v_ext.reason.as_deref()),
+                    (1, Some("receipt_sod_violation")),
+                    "{} ({fmt_label} extended): {v_ext:?}",
+                    case.name
+                );
+            }
+        }
+    }
+}
+
+/// `#3475` (ua-store half): an interrupted-then-resumed run with one revision
+/// per attempt exports rev 1 under attempt 1, rev 2 under attempt 2, the
+/// pre-resume dispatch approval under attempt 1, the resume approval under
+/// attempt 2, and a pre-resume approval without a transition attempt binding
+/// with `attempt: None` (never overwritten by the later `dispatch_runs.attempt`).
+/// Also proves a pre-fix frozen `v3` snapshot carrying the old buggy `attempt: 2`
+/// heals from the immutable hash-verified ledger without re-reading `dispatch_runs`,
+/// and that legacy revisions with missing attempts export and verify cleanly.
+#[test]
+fn resumed_run_exports_each_revision_and_approval_with_its_own_attempt() {
+    use ua_store::evidence_bundle::BundleExportFormat;
+    use ua_store::evidence_bundle::snapshot::{SnapshotRunFacts, snapshot_capture};
+
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let rev1_sha = "1".repeat(40);
+    let rev2_sha = "2".repeat(40);
+    let rev3_sha = "3".repeat(40);
+    let run_id = "run-2-drill";
+
+    let cp_id = "cp-3475-resumed";
+    db.write(|tx| {
+        tx.execute_batch(
+            "ALTER TABLE deliverable_revisions ADD COLUMN run_id TEXT;
+             ALTER TABLE deliverable_revisions ADD COLUMN attempt INTEGER;
+             ALTER TABLE deliverable_revisions ADD COLUMN fence INTEGER;
+             ALTER TABLE deliverable_revisions ADD COLUMN binding_origin TEXT;",
+        )?;
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+        let (pol_doc, pol_sha) = policy_doc(1);
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+            params![pol_doc, pol_sha],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({
+                    "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                    "document_sha256": pol_sha, "raw_sha256": pol_sha, "approval_id": null, "diff": ""
+                }),
+            )
+            .by("operator"),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (2, 'default', 'Drill task', '2026-11-20T00:02:00Z')",
+            [],
+        )?;
+        // Final state of `dispatch_runs` after resume: attempt = 2 overwrote attempt = 1.
+        tx.execute(
+            "INSERT INTO dispatch_runs (run_id, task_id, attempt, created_at) VALUES (?1, 2, 2, '2026-11-20T00:02:00Z')",
+            [run_id],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (1, 'default', 2, 'commit', 'Drill line counter', 'builder-1', '2026-11-20T00:03:00Z')",
+            [],
+        )?;
+
+        // Approval 2: pre-resume `dispatch_task` approval -> claimed at attempt 1.
+        let p2 = ua_core::canonical::to_string(&json!({ "task_id": 2, "agent": "builder-1", "run_id": run_id }));
+        let d2 = sha256_hex(p2.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (2, 'default', 'dispatch_task', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:02:00Z', '2026-11-20T00:02:10Z', '2026-11-20T00:02:10Z', ?2)",
+            params![p2, run_id],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 2, "tool": "dispatch_task", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d2
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 2, "tool": "dispatch_task", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d2,
+                    "expires_at": "2026-11-21T00:02:10Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": run_id, "task_id": 2,
+                    "agent_label": "builder-1", "state": "claimed", "run_state": "claimed",
+                    "fence": 1, "attempt": 1, "retry_count": 0, "approval_id": 2,
+                    "timestamp": "2026-11-20T00:02:15Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Revision 1 recorded during attempt 1.
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at, run_id, attempt, fence, binding_origin) \
+             VALUES (1, 'default', 1, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z', ?2, 1, 1, 'live_run')",
+            params![rev1_sha, run_id],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 2, "revision_id": 1,
+                    "rev_no": 1, "kind": "commit", "identity": rev1_sha,
+                    "run_id": run_id, "attempt": 1, "fence": 1, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Approval 4: pre-resume non-transition approval linked to `run_id` without a transition attempt.
+        let p4 = ua_core::canonical::to_string(&json!({ "task_id": 2, "note": "pre-resume" }));
+        let d4 = sha256_hex(p4.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (4, 'default', 'task_add', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:03:10Z', '2026-11-20T00:03:20Z', '2026-11-20T00:03:20Z', ?2)",
+            params![p4, run_id],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 4, "tool": "task_add", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d4
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 4, "tool": "task_add", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d4,
+                    "expires_at": "2026-11-21T00:03:20Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+
+        // Approval 3: post-lapse `dispatch_resume` approval -> resumed at attempt 2.
+        let p3 = ua_core::canonical::to_string(&json!({ "run_id": run_id, "task_id": 2, "agent": "builder-1", "from_fence": 1 }));
+        let d3 = sha256_hex(p3.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (3, 'default', 'dispatch_resume', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:04:00Z', '2026-11-20T00:04:10Z', '2026-11-20T00:04:10Z', ?2)",
+            params![p3, run_id],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 3, "tool": "dispatch_resume", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d3
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 3, "tool": "dispatch_resume", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d3,
+                    "expires_at": "2026-11-21T00:04:10Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": run_id, "task_id": 2,
+                    "agent_label": "builder-1", "state": "resumed", "run_state": "claimed",
+                    "fence": 2, "attempt": 2, "retry_count": 1, "previous_fence": 1, "approval_id": 3,
+                    "timestamp": "2026-11-20T00:04:15Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Revision 2 recorded during attempt 2.
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at, run_id, attempt, fence, binding_origin) \
+             VALUES (2, 'default', 1, 2, ?1, 'builder-1', '2026-11-20T00:05:00Z', ?2, 2, 2, 'live_run')",
+            params![rev2_sha, run_id],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 2, "revision_id": 2,
+                    "rev_no": 2, "kind": "commit", "identity": rev2_sha,
+                    "run_id": run_id, "attempt": 2, "fence": 2, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Revision 3: legacy revision on a separate undispatched task (no attempt recorded anywhere).
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (3, 'default', 'Legacy task', '2026-11-20T00:05:30Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (2, 'default', 3, 'commit', 'Legacy commit', 'builder-1', '2026-11-20T00:05:30Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (3, 'default', 2, 1, ?1, 'builder-1', '2026-11-20T00:05:35Z')",
+            [&rev3_sha],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 2, "task_id": 3, "revision_id": 3,
+                    "rev_no": 1, "kind": "commit", "identity": rev3_sha
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        write_hub_cp_at_head(tx, cp_id, &sk, FIXTURE_KEY_ID)?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Freeze checkpoint and export v5 bundle.
+    db.write(|tx| snapshot_checkpoint(tx, cp_id, "2026-11-20T00:06:00Z")).unwrap();
+    let out = tempdir().unwrap();
+    let b1 = out.path().join("v5-a");
+    let mut opts = export_opts(cp_id);
+    opts.format = BundleExportFormat::V5;
+    let r1 = db.read(|c| export_bundle(c, &b1, &opts)).unwrap();
+    let arts: Vec<ArtifactIndexEntry> = read_json(&b1.join("artifacts/index.json"));
+    let a1 = arts.iter().find(|a| a.revision_id == 1).unwrap();
+    let a2 = arts.iter().find(|a| a.revision_id == 2).unwrap();
+    let a3 = arts.iter().find(|a| a.revision_id == 3).unwrap();
+    assert_eq!((a1.run_id.as_deref(), a1.attempt), (Some(run_id), Some(1)), "rev 1 must keep attempt 1");
+    assert_eq!((a2.run_id.as_deref(), a2.attempt), (Some(run_id), Some(2)), "rev 2 must keep attempt 2");
+    assert_eq!((a3.run_id.as_deref(), a3.attempt), (None, None), "legacy missing attempt stays None");
+
+    let rec2: ApprovalReceipt = read_json(&b1.join("approvals/2.json"));
+    let rec3: ApprovalReceipt = read_json(&b1.join("approvals/3.json"));
+    let rec4: ApprovalReceipt = read_json(&b1.join("approvals/4.json"));
+    assert_eq!(
+        (rec2.run_id.as_deref(), rec2.attempt),
+        (Some(run_id), Some(1)),
+        "pre-resume dispatch_task approval must be attempt 1, never 2"
+    );
+    assert_eq!(
+        (rec3.run_id.as_deref(), rec3.attempt),
+        (Some(run_id), Some(2)),
+        "dispatch_resume approval must be attempt 2"
+    );
+    assert_eq!(
+        (rec4.run_id.as_deref(), rec4.attempt),
+        (Some(run_id), None),
+        "approval without recorded attempt must export None, never 2"
+    );
+
+    // Verify v4 export verifies cleanly and re-export after deleting tasks/dispatch_runs is byte-identical.
+    let b_v4 = out.path().join("v4");
+    let mut v4_opts = export_opts(cp_id);
+    v4_opts.format = BundleExportFormat::V4;
+    db.read(|c| export_bundle(c, &b_v4, &v4_opts)).unwrap();
+    sign_v4_bundle_dir(&b_v4, FIXTURE_KEY_SEED);
+    let v = verify_bundle_dir(&b_v4, &trust).unwrap();
+    assert!(v.ok, "resumed-run bundle must verify cleanly: {v:?}");
+
+    // Also test a pre-fix frozen checkpoint whose snapshot stored the buggy attempt=2 for rev 1,
+    // approval 2, and approval 4, and None for rev 3, even after `dispatch_runs` is deleted.
+    let cp_prefix = "cp-3475-prefix";
+    db.write(|tx| {
+        write_hub_cp_at_head(tx, cp_prefix, &sk, FIXTURE_KEY_ID)?;
+        let cp = ua_store::evidence::checkpoint_get(tx, cp_prefix)?.unwrap();
+        let mut snap = snapshot_capture(tx, &cp)?;
+        // Simulate pre-fix snapshot bug: overwritten attempt=2 on rev 1, approval 2, approval 4.
+        snap.artifact_runs.insert(1, SnapshotRunFacts { run_id: Some(run_id.into()), attempt: Some(2) });
+        snap.artifact_runs.insert(3, SnapshotRunFacts { run_id: None, attempt: None });
+        snap.approval_facts.get_mut(&2).unwrap().attempt = Some(2);
+        snap.approval_facts.get_mut(&4).unwrap().attempt = Some(2);
+        tx.execute(
+            "INSERT INTO evidence_export_snapshot (checkpoint_id, snapshot, created_at) VALUES (?1, ?2, ?3)",
+            params![
+                cp_prefix,
+                String::from_utf8(to_canonical_bytes(&snap).unwrap()).unwrap(),
+                "2026-11-20T00:06:00Z"
+            ],
+        )?;
+        // Delete dispatch_runs + tasks to prove export never re-reads live dispatch_runs.
+        tx.execute("DELETE FROM dispatch_runs", [])?;
+        tx.execute("DELETE FROM tasks", [])?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Re-export original checkpoint after deletes -> byte-identical!
+    let b2 = out.path().join("v5-b");
+    let r2 = db.read(|c| export_bundle(c, &b2, &opts)).unwrap();
+    assert_eq!(r1.manifest, r2.manifest, "re-export drifted after deleting tasks/dispatch_runs");
+
+    // Export pre-fix frozen checkpoint -> heals rev 1 + approval 2 to attempt 1, drops approval 4 to None,
+    // keeps legacy rev 3 at (None, None) without reading dispatch_runs!
+    let b_prefix = out.path().join("v5-prefix");
+    let mut prefix_opts = export_opts(cp_prefix);
+    prefix_opts.format = BundleExportFormat::V5;
+    db.read(|c| export_bundle(c, &b_prefix, &prefix_opts)).unwrap();
+    let p_arts: Vec<ArtifactIndexEntry> = read_json(&b_prefix.join("artifacts/index.json"));
+    let pa1 = p_arts.iter().find(|a| a.revision_id == 1).unwrap();
+    let pa2 = p_arts.iter().find(|a| a.revision_id == 2).unwrap();
+    let pa3 = p_arts.iter().find(|a| a.revision_id == 3).unwrap();
+    assert_eq!(
+        (pa1.run_id.as_deref(), pa1.attempt),
+        (Some(run_id), Some(1)),
+        "pre-fix frozen checkpoint must heal rev 1 to attempt 1"
+    );
+    assert_eq!((pa2.run_id.as_deref(), pa2.attempt), (Some(run_id), Some(2)));
+    assert_eq!((pa3.run_id.as_deref(), pa3.attempt), (None, None));
+    let prec2: ApprovalReceipt = read_json(&b_prefix.join("approvals/2.json"));
+    let prec3: ApprovalReceipt = read_json(&b_prefix.join("approvals/3.json"));
+    let prec4: ApprovalReceipt = read_json(&b_prefix.join("approvals/4.json"));
+    assert_eq!(
+        (prec2.run_id.as_deref(), prec2.attempt),
+        (Some(run_id), Some(1)),
+        "pre-fix frozen checkpoint must heal approval 2 to attempt 1"
+    );
+    assert_eq!((prec3.run_id.as_deref(), prec3.attempt), (Some(run_id), Some(2)));
+    assert_eq!(
+        (prec4.run_id.as_deref(), prec4.attempt),
+        (Some(run_id), None),
+        "pre-fix frozen checkpoint must drop contradicted attempt=2 on approval 4"
+    );
+
+    // Helper: recompute manifest file digests (JCS) and re-sign DSSE attestation
+    // after a semantic edit on a v5 bundle so hashes and signatures are valid.
+    let remanifest_v5 = |dir: &Path| {
+        use ua_store::evidence_bundle::to_jcs_bytes;
+        let mp = dir.join("manifest.json");
+        let mut m: BundleManifest = read_json(&mp);
+        for (rel, digest) in m.files.iter_mut() {
+            let bytes = std::fs::read(dir.join(rel)).unwrap();
+            *digest = sha256_hex(&bytes);
+        }
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(&mp, to_jcs_bytes(&m).unwrap()).unwrap();
+        sign_v4_bundle_dir(dir, FIXTURE_KEY_SEED);
+    };
+
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+
+    // Honest signed v5 bundle passes Core and Extended non-strict (and never triggers tamper).
+    sign_v4_bundle_dir(&b1, FIXTURE_KEY_SEED);
+    let v_core_ok = ua_verify::verify_bundle_with_options(&b1, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert!(v_core_ok.ok, "honest v5 resumed bundle must pass Core: {v_core_ok:?}");
+    let v_ext_ok =
+        ua_verify::verify_bundle_with_options(&b1, &ua_trust, &ua_verify::VerifyOptions::extended(None));
+    assert!(v_ext_ok.ok, "honest v5 resumed bundle must pass Extended: {v_ext_ok:?}");
+
+    // Legacy missing attempt (rev 3 has None/None, approval 4 has attempt=None):
+    // under `--require-proven-match` it must stay exit 2 (`proven_match_required`),
+    // NEVER a false tamper exit 1.
+    let v_pm_legacy = ua_verify::verify_bundle_with_options(
+        &b1,
+        &ua_trust,
+        &ua_verify::VerifyOptions::extended(None).with_require_proven_match(true),
+    );
+    assert_eq!(
+        (v_pm_legacy.exit_code, v_pm_legacy.reason.as_deref()),
+        (2, Some("proven_match_required")),
+        "missing attempt/merge on honest bundle must stay exit 2 incomplete, never tamper: {v_pm_legacy:?}"
+    );
+
+    // 1. Edit rev 1 artifact attempt 1 -> 2 (exact pre-fix drill bug) and recompute
+    //    hashes + re-sign -> refused exit 1 (`artifact_attempt_contradiction`) reporting
+    //    both values in Core, Extended, and `--require-proven-match`.
+    let bad_art_att = out.path().join("bad-art-att");
+    copy_dir_recursive(&b1, &bad_art_att);
+    let ap = bad_art_att.join("artifacts/index.json");
+    let mut edited_arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    edited_arts.iter_mut().find(|a| a.revision_id == 1).unwrap().attempt = Some(2);
+    std::fs::write(&ap, ua_store::evidence_bundle::to_jcs_bytes(&edited_arts).unwrap()).unwrap();
+    remanifest_v5(&bad_art_att);
+    for (label, opts) in [
+        ("core", ua_verify::VerifyOptions::core()),
+        ("extended", ua_verify::VerifyOptions::extended(None)),
+        ("proven_match", ua_verify::VerifyOptions::extended(None).with_require_proven_match(true)),
+    ] {
+        let v = ua_verify::verify_bundle_with_options(&bad_art_att, &ua_trust, &opts);
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("artifact_attempt_contradiction")),
+            "{label}: edited artifact attempt with recomputed hashes must refuse: {v:?}"
+        );
+        let detail = v.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains('2') && detail.contains('1'),
+            "{label}: detail must report both values: {detail}"
+        );
+        assert_ne!(
+            v.attempt_trace.as_ref().map(|t| t.result),
+            Some(ua_verify::TraceResult::ProvenMatch),
+            "{label}: contradicted bundle must never score proven-match"
+        );
+    }
+
+    // 2. Edit rev 1 artifact run_id (`run-2-drill` -> `run-other`) and recompute hashes ->
+    //    refused exit 1 (`artifact_attempt_contradiction`) reporting both run_ids.
+    let bad_art_run = out.path().join("bad-art-run");
+    copy_dir_recursive(&b1, &bad_art_run);
+    let ap = bad_art_run.join("artifacts/index.json");
+    let mut edited_arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    edited_arts.iter_mut().find(|a| a.revision_id == 1).unwrap().run_id = Some("run-other".into());
+    std::fs::write(&ap, ua_store::evidence_bundle::to_jcs_bytes(&edited_arts).unwrap()).unwrap();
+    remanifest_v5(&bad_art_run);
+    let v_run =
+        ua_verify::verify_bundle_with_options(&bad_art_run, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert_eq!(
+        (v_run.exit_code, v_run.reason.as_deref()),
+        (1, Some("artifact_attempt_contradiction")),
+        "edited artifact run_id must refuse: {v_run:?}"
+    );
+    let d_run = v_run.detail.as_deref().unwrap_or("");
+    assert!(d_run.contains("run-other") && d_run.contains(run_id), "must report both run_ids: {d_run}");
+
+    // 3. Edit pre-resume approval 2 receipt attempt 1 -> 2, recompute receipt_id + hashes +
+    //    re-sign -> refused exit 1 (`receipt_attempt_contradiction`) in Core, Extended, and
+    //    `--require-proven-match`.
+    let bad_rec_att = out.path().join("bad-rec-att");
+    copy_dir_recursive(&b1, &bad_rec_att);
+    let rp = bad_rec_att.join("approvals/2.json");
+    let mut r2_edit: ApprovalReceipt = read_json(&rp);
+    r2_edit.attempt = Some(2);
+    r2_edit.receipt_id =
+        r2_edit.compute_receipt_id_for_format(ua_store::evidence_bundle::BUNDLE_FORMAT_V5).unwrap();
+    std::fs::write(&rp, ua_store::evidence_bundle::to_jcs_bytes(&r2_edit).unwrap()).unwrap();
+    remanifest_v5(&bad_rec_att);
+    for (label, opts) in [
+        ("core", ua_verify::VerifyOptions::core()),
+        ("extended", ua_verify::VerifyOptions::extended(None)),
+        ("proven_match", ua_verify::VerifyOptions::extended(None).with_require_proven_match(true)),
+    ] {
+        let v = ua_verify::verify_bundle_with_options(&bad_rec_att, &ua_trust, &opts);
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("receipt_attempt_contradiction")),
+            "{label}: edited approval receipt attempt must refuse: {v:?}"
+        );
+        let detail = v.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains('2') && detail.contains('1'),
+            "{label}: detail must report both values: {detail}"
+        );
+    }
+
+    // 4. Receipt vs covered artifact contradiction on `good_hub` (edit approvals/10.json
+    //    attempt 1 -> 2 with recomputed receipt_id + manifest + sig) -> refused exit 1
+    //    (`receipt_attempt_contradiction`) reporting both values; whereas setting attempt = None
+    //    (missing on one side) is NOT a contradiction and stays valid exit 0!
+    let good_cov_bad = out.path().join("good-cov-bad");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &good_cov_bad);
+    edit_receipt(&good_cov_bad, 10, |r| r.attempt = Some(2));
+    remanifest_and_resign(&good_cov_bad, &sk, false);
+    let v_cov_bad = verify_bundle_dir(&good_cov_bad, &trust).unwrap();
+    assert_eq!(
+        (v_cov_bad.exit_code, v_cov_bad.reason.as_deref()),
+        (1, Some("receipt_attempt_contradiction")),
+        "receipt attempt contradicting covered artifact must refuse: {v_cov_bad:?}"
+    );
+    let good_cov_none = out.path().join("good-cov-none");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &good_cov_none);
+    edit_receipt(&good_cov_none, 10, |r| r.attempt = None);
+    remanifest_and_resign(&good_cov_none, &sk, false);
+    let v_cov_none = verify_bundle_dir(&good_cov_none, &trust).unwrap();
+    assert!(
+        v_cov_none.ok,
+        "missing attempt on receipt must not be treated as a contradiction: {v_cov_none:?}"
+    );
+}
+
+/// `#3475` B1 regression: an unbound revision (interactive session, no run_id
+/// on `agent.deliverable.revised` or `deliverable_revisions`) on a task that
+/// already had `run-a`, later merged under `run-b` (via `agent.git.merged` or
+/// `agent.github.pr_merged`), must NOT export the fallback guess `run-a` next
+/// to `recorded_run_id = run-b` and must verify with exit 0 in Core/Extended
+/// and exit 2 (`proven_match_required`, never tamper exit 1) under
+/// `--require-proven-match` — including from a pre-fix frozen checkpoint.
+#[test]
+fn unbound_revision_merged_by_later_run_is_not_refused_as_tampered() {
+    use ua_store::evidence_bundle::BundleExportFormat;
+    use ua_store::evidence_bundle::snapshot::{SnapshotRunFacts, snapshot_capture};
+
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+
+    for (label, merge_channel) in
+        [("git_merged", "agent.git.merged"), ("github_pr_merged", "agent.github.pr_merged")]
+    {
+        let (_d, db) = open_test_db();
+        let sha = "a".repeat(40);
+        let cp_fresh = format!("cp-b1-{label}-fresh");
+        let cp_prefix = format!("cp-b1-{label}-prefix");
+
+        db.write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            let (pol_doc, pol_sha) = policy_doc(1);
+            tx.execute(
+                "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                 VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:00:01Z')",
+                params![pol_doc, pol_sha],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.config.revision",
+                    json!({
+                        "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                        "document_sha256": pol_sha, "raw_sha256": pol_sha, "approval_id": null, "diff": ""
+                    }),
+                )
+                .by("operator"),
+            )?;
+
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) VALUES (1, 'default', 'b1 repro', '2026-11-20T00:00:30Z')",
+                [],
+            )?;
+            // Run A existed on the task before the interactive revision was recorded.
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, attempt, created_at) \
+                 VALUES ('run-a', 1, 1, '2026-11-20T00:01:00Z')",
+                [],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.dispatch.transition",
+                    json!({
+                        "org_id": "default",
+                        "actor_label": "builder-1",
+                        "task_id": 1,
+                        "run_id": "run-a",
+                        "agent_label": "builder-1",
+                        "state": "running",
+                        "run_state": "running",
+                        "attempt": 1,
+                        "fence": 1,
+                        "retry_count": 0,
+                        "timestamp": "2026-11-20T00:01:00Z"
+                    }),
+                )
+                .by("builder-1"),
+            )?;
+
+            // Interactive revision recorded with NO run binding.
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (1, 'default', 1, 'commit', 'Interactive commit', 'operator', '2026-11-20T00:02:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (1, 'default', 1, 1, ?1, 'operator', '2026-11-20T00:02:00Z')",
+                params![sha],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.revised",
+                    json!({
+                        "org_id": "default",
+                        "deliverable_id": 1,
+                        "rev_no": 1,
+                        "revision_id": 1,
+                        "task_id": 1,
+                        "kind": "commit",
+                        "identity": sha
+                    }),
+                )
+                .by("operator"),
+            )?;
+
+            // Run B is dispatched later and merges that commit under live_run.
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, attempt, created_at) \
+                 VALUES ('run-b', 1, 1, '2026-11-20T00:03:00Z')",
+                [],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.dispatch.transition",
+                    json!({
+                        "org_id": "default",
+                        "actor_label": "builder-1",
+                        "task_id": 1,
+                        "run_id": "run-b",
+                        "agent_label": "builder-1",
+                        "state": "running",
+                        "run_state": "running",
+                        "attempt": 1,
+                        "fence": 1,
+                        "retry_count": 0,
+                        "timestamp": "2026-11-20T00:03:00Z"
+                    }),
+                )
+                .by("builder-1"),
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    merge_channel,
+                    json!({
+                        "task_id": 1,
+                        "head": sha,
+                        "run_id": "run-b",
+                        "attempt": 1,
+                        "fence": 1,
+                        "binding_origin": "live_run"
+                    }),
+                )
+                .by("builder-1"),
+            )?;
+
+            write_hub_cp_at_head(tx, &cp_fresh, &sk, FIXTURE_KEY_ID)?;
+            snapshot_checkpoint(tx, &cp_fresh, "2026-11-20T00:05:00Z")?;
+
+            // Also build a pre-fix frozen snapshot carrying fallback `run-a` attempt 1.
+            write_hub_cp_at_head(tx, &cp_prefix, &sk, FIXTURE_KEY_ID)?;
+            let cp = ua_store::evidence::checkpoint_get(tx, &cp_prefix)?.unwrap();
+            let mut snap = snapshot_capture(tx, &cp)?;
+            snap.artifact_runs
+                .insert(1, SnapshotRunFacts { run_id: Some("run-a".into()), attempt: Some(1) });
+            tx.execute(
+                "INSERT INTO evidence_export_snapshot (checkpoint_id, snapshot, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    cp_prefix,
+                    String::from_utf8(to_canonical_bytes(&snap).unwrap()).unwrap(),
+                    "2026-11-20T00:05:00Z"
+                ],
+            )?;
+            // Delete dispatch_runs + tasks so both fresh and pre-fix exports prove no live-table read.
+            tx.execute("DELETE FROM dispatch_runs", [])?;
+            tx.execute("DELETE FROM tasks", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+        for (cp_label, cp_id) in [("fresh", cp_fresh.as_str()), ("prefix", cp_prefix.as_str())] {
+            let out = tempdir().unwrap();
+            let mut opts = export_opts(cp_id);
+            opts.format = BundleExportFormat::V5;
+            db.read(|c| export_bundle(c, out.path(), &opts)).unwrap();
+            sign_v4_bundle_dir(out.path(), FIXTURE_KEY_SEED);
+
+            let arts: Vec<ArtifactIndexEntry> = read_json(&out.path().join("artifacts/index.json"));
+            assert_eq!(arts.len(), 1, "{label}/{cp_label}");
+
+            let v_core = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::core(),
+            );
+            assert!(v_core.ok, "{label}/{cp_label} core must pass exit 0 (art={:?}): {v_core:?}", arts[0]);
+
+            assert_eq!(
+                (arts[0].run_id.as_deref(), arts[0].attempt),
+                (None, None),
+                "{label}/{cp_label}: fallback guess run-a must yield to recorded merge run-b: {:?}",
+                arts[0]
+            );
+            assert_eq!(
+                (arts[0].recorded_run_id.as_deref(), arts[0].recorded_attempt),
+                (Some("run-b"), Some(1)),
+                "{label}/{cp_label}: recorded merge binding must stay intact"
+            );
+
+            let v_ext = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::extended(None),
+            );
+            assert!(v_ext.ok, "{label}/{cp_label} extended must pass exit 0: {v_ext:?}");
+
+            let v_pm = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::extended(None).with_require_proven_match(true),
+            );
+            assert_eq!(
+                (v_pm.exit_code, v_pm.reason.as_deref()),
+                (2, Some("proven_match_required")),
+                "{label}/{cp_label} --require-proven-match must be exit 2 (not tamper exit 1): {v_pm:?}"
+            );
+        }
+    }
+}
+
+/// `#3475` R4 regression: exporter (`export.rs`) and verifier (`verify.rs` check 1b +
+/// `attempt_trace.rs`) align on ALL clear in-window hash-verified
+/// `agent.deliverable.revised` events:
+/// 1. Disagreeing duplicate `agent.deliverable.revised` events (attempt 1 and attempt 2)
+///    export `(None, None)` (R2/R4 fail-closed) and verify exit 0 in Core & Extended,
+///    while forging `attempt: 1` OR `attempt: 2` on `artifacts/index.json` refuses exit 1
+///    `artifact_attempt_contradiction` (proving check 1b + `attempt_trace` inspect all
+///    revised events, not only the first).
+/// 2. Windowed/incremental export (`from_seq` after rev 3's single revised event, with
+///    release_cancelled inside window 2) respects window bounds and verifies exit 0 in Core & Extended.
+/// 3. Redacted `agent.deliverable.revised` event (containing a secret token) does not
+///    leak its redacted attempt binding into `artifacts/index.json` and verifies cleanly.
+#[test]
+fn r4_windowed_redacted_and_duplicate_revised_event_parity() {
+    use ua_store::evidence_bundle::{BundleExportFormat, to_jcs_bytes};
+
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+    let (_d, db) = open_test_db();
+    let sha1 = "b".repeat(40);
+    let sha2 = "c".repeat(40);
+    let sha3 = "f".repeat(40);
+    let cp_full = "cp-r4-full";
+    let cp_win = "cp-r4-win";
+    let mut win_start_seq = 0i64;
+    let mut win_prev_hash = String::new();
+
+    db.write(|tx| {
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+        let (pol_doc, pol_sha) = policy_doc(1);
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:00:01Z')",
+            params![pol_doc, pol_sha],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({
+                    "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                    "document_sha256": pol_sha, "raw_sha256": pol_sha, "approval_id": null, "diff": ""
+                }),
+            )
+            .by("operator"),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (1, 'default', 'R4 task 1', '2026-11-20T00:01:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO dispatch_runs (run_id, task_id, attempt, created_at) VALUES ('run-r4', 1, 2, '2026-11-20T00:01:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (1, 'default', 1, 'commit', 'Dup rev deliverable', 'builder-1', '2026-11-20T00:01:30Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (1, 'default', 1, 1, ?1, 'builder-1', '2026-11-20T00:01:30Z')",
+            params![sha1],
+        )?;
+        // Two disagreeing revised events for revision_id=1: attempt 1 and attempt 2.
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 1,
+                    "rev_no": 1, "kind": "commit", "identity": sha1,
+                    "run_id": "run-r4", "attempt": 1, "fence": 1, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 1,
+                    "rev_no": 1, "kind": "commit", "identity": sha1,
+                    "run_id": "run-r4", "attempt": 2, "fence": 2, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Revision 3: single clean revised event (attempt 1) before the window boundary.
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (3, 'default', 1, 2, ?1, 'builder-1', '2026-11-20T00:01:40Z')",
+            params![sha3],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 3,
+                    "rev_no": 2, "kind": "commit", "identity": sha3,
+                    "run_id": "run-r4", "attempt": 1, "fence": 1, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Window boundary sits after rev 1 and rev 3's revised events.
+        (win_start_seq, win_prev_hash) = tx.query_row(
+            "SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        // Window 2: a release event referencing rev 3 + a revision (rev 2) whose
+        // revised event contains a secret token and is therefore redacted in the bundle.
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.release_cancelled",
+                json!({ "org_id": "default", "deliverable_id": 1, "revision_id": 3, "reason": "window-marker" }),
+            )
+            .by("operator"),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (2, 'default', 'R4 task 2', '2026-11-20T00:03:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (2, 'default', 2, 'commit', 'Redacted rev deliverable', 'builder-1', '2026-11-20T00:03:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (2, 'default', 2, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
+            params![sha2],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 2, "task_id": 2, "revision_id": 2,
+                    "rev_no": 1, "kind": "commit", "identity": sha2,
+                    "run_id": "run-secret", "attempt": 1,
+                    "note": "leaked ghp_0123456789abcdef0123456789abcdef0123"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        write_hub_cp_at_head(tx, cp_full, &sk, FIXTURE_KEY_ID)?;
+        snapshot_checkpoint(tx, cp_full, "2026-11-20T00:04:00Z")?;
+        write_hub_cp_at_head(tx, cp_win, &sk, FIXTURE_KEY_ID)?;
+        // Simulate a frozen snapshot for `cp_win` that had no run for rev 2 so we prove
+        // export does not pull `run-secret` out of the redacted revised event.
+        let cp = ua_store::evidence::checkpoint_get(tx, cp_win)?.unwrap();
+        let mut snap = ua_store::evidence_bundle::snapshot::snapshot_capture(tx, &cp)?;
+        snap.artifact_runs.remove(&2);
+        tx.execute(
+            "INSERT INTO evidence_export_snapshot (checkpoint_id, snapshot, created_at) VALUES (?1, ?2, ?3)",
+            params![
+                cp_win,
+                String::from_utf8(to_canonical_bytes(&snap).unwrap()).unwrap(),
+                "2026-11-20T00:04:00Z"
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. Full export: disagreeing duplicate revised events export (None, None) and
+    //    verify cleanly; forging EITHER attempt 1 OR attempt 2 on rev 1 refuses exit 1.
+    let out = tempdir().unwrap();
+    let b_full = out.path().join("full");
+    let mut opts_full = export_opts(cp_full);
+    opts_full.format = BundleExportFormat::V5;
+    db.read(|c| export_bundle(c, &b_full, &opts_full)).unwrap();
+    sign_v4_bundle_dir(&b_full, FIXTURE_KEY_SEED);
+
+    let full_arts: Vec<ArtifactIndexEntry> = read_json(&b_full.join("artifacts/index.json"));
+    let fa1 = full_arts.iter().find(|a| a.revision_id == 1).unwrap();
+    assert_eq!(
+        (fa1.run_id.as_deref(), fa1.attempt),
+        (None, None),
+        "disagreeing duplicate revised events must export both null"
+    );
+    let v_full_core =
+        ua_verify::verify_bundle_with_options(&b_full, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert!(
+        v_full_core.ok,
+        "disagreeing duplicate revised events + redacted rev 2 must pass Core: {v_full_core:?}"
+    );
+    let v_full_ext =
+        ua_verify::verify_bundle_with_options(&b_full, &ua_trust, &ua_verify::VerifyOptions::extended(None));
+    assert!(
+        v_full_ext.ok,
+        "disagreeing duplicate revised events + redacted rev 2 must pass Extended: {v_full_ext:?}"
+    );
+    assert!(v_full_ext.redacted_events >= 1, "secret-bearing revised event must be redacted");
+
+    // Forging rev 1 to attempt 1 (contradicts 2nd revised event) OR attempt 2 (contradicts
+    // 1st revised event) MUST refuse exit 1 `artifact_attempt_contradiction`.
+    for forged_att in [1i64, 2] {
+        let dir = out.path().join(format!("dup-forged-{forged_att}"));
+        copy_dir_recursive(&b_full, &dir);
+        let ap = dir.join("artifacts/index.json");
+        let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+        let e = arts.iter_mut().find(|a| a.revision_id == 1).unwrap();
+        e.run_id = Some("run-r4".into());
+        e.attempt = Some(forged_att);
+        std::fs::write(&ap, to_jcs_bytes(&arts).unwrap()).unwrap();
+        let mp = dir.join("manifest.json");
+        let mut m: BundleManifest = read_json(&mp);
+        for (rel, digest) in m.files.iter_mut() {
+            *digest = sha256_hex(&std::fs::read(dir.join(rel)).unwrap());
+        }
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(&mp, to_jcs_bytes(&m).unwrap()).unwrap();
+        sign_v4_bundle_dir(&dir, FIXTURE_KEY_SEED);
+        let v = ua_verify::verify_bundle_with_options(&dir, &ua_trust, &ua_verify::VerifyOptions::core());
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("artifact_attempt_contradiction")),
+            "forged attempt {forged_att} must contradict the other revised event: {v:?}"
+        );
+    }
+
+    // 2. Windowed export (`from_seq = Some(win_start_seq)`): rev 3 enters via its window-2
+    //    release_cancelled event (its revised event is before the window), and rev 2's
+    //    revised event is redacted so `run-secret` must NOT leak into `artifacts/index.json`.
+    let b_win = out.path().join("win");
+    let mut opts_win = export_opts(cp_win);
+    opts_win.format = BundleExportFormat::V5;
+    opts_win.from_seq = Some(win_start_seq);
+    db.read(|c| export_bundle(c, &b_win, &opts_win)).unwrap();
+    sign_v4_bundle_dir(&b_win, FIXTURE_KEY_SEED);
+
+    let win_arts: Vec<ArtifactIndexEntry> = read_json(&b_win.join("artifacts/index.json"));
+    let wa3 = win_arts.iter().find(|a| a.revision_id == 3).unwrap();
+    let wa2 = win_arts.iter().find(|a| a.revision_id == 2).unwrap();
+    assert_eq!((wa3.run_id.as_deref(), wa3.attempt), (Some("run-r4"), Some(1)));
+    assert_eq!(
+        (wa2.run_id.as_deref(), wa2.attempt),
+        (None, None),
+        "exporter must not leak run_id/attempt from a redacted revised event"
+    );
+    let win_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        pinned_hub: Some(ua_verify::PinnedHub { seq: win_start_seq, hash: win_prev_hash }),
+        ..ua_verify::Trust::default()
+    };
+    let v_win_core =
+        ua_verify::verify_bundle_with_options(&b_win, &win_trust, &ua_verify::VerifyOptions::core());
+    assert!(v_win_core.ok, "windowed + redacted bundle must pass Core: {v_win_core:?}");
+    let v_win_ext =
+        ua_verify::verify_bundle_with_options(&b_win, &win_trust, &ua_verify::VerifyOptions::extended(None));
+    assert!(v_win_ext.ok, "windowed + redacted bundle must pass Extended: {v_win_ext:?}");
+}
+
+/// `#3475` R2 regression (Option 1 ruling `#1664`): a contradicted pair (revised event
+/// attempt 1 vs stored column attempt 2 with agreeing run_id) and a half-recorded pair
+/// (run_id present without attempt) both export `(None, None)` to satisfy `extended.rs:2968`
+/// / `ADV7-2`, verifying exit 0 in Core and Extended and exit 2 under `--require-proven-match`.
+#[test]
+fn r2_contradicted_and_half_recorded_artifact_pairs_export_both_null() {
+    use ua_store::evidence_bundle::BundleExportFormat;
+
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+    let (_d, db) = open_test_db();
+    let sha1 = "1".repeat(40);
+    let sha2 = "2".repeat(40);
+    let cp_id = "cp-r2-pairs";
+
+    db.write(|tx| {
+        tx.execute_batch(
+            "ALTER TABLE deliverable_revisions ADD COLUMN run_id TEXT;
+             ALTER TABLE deliverable_revisions ADD COLUMN attempt INTEGER;",
+        )?;
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+        let (pol_doc, pol_sha) = policy_doc(1);
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:00:01Z')",
+            params![pol_doc, pol_sha],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({
+                    "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                    "document_sha256": pol_sha, "raw_sha256": pol_sha, "approval_id": null, "diff": ""
+                }),
+            )
+            .by("operator"),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (1, 'default', 'R2 task', '2026-11-20T00:01:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO dispatch_runs (run_id, task_id, attempt, created_at) VALUES ('run-r2', 1, 2, '2026-11-20T00:01:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (1, 'default', 1, 'commit', 'R2 deliverable', 'builder-1', '2026-11-20T00:01:30Z')",
+            [],
+        )?;
+        // Rev 1: contradicted pair (revised event attempt=1 vs stored column attempt=2, agreeing run_id).
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at, run_id, attempt) \
+             VALUES (1, 'default', 1, 1, ?1, 'builder-1', '2026-11-20T00:01:30Z', 'run-r2', 2)",
+            params![sha1],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 1,
+                    "rev_no": 1, "kind": "commit", "identity": sha1,
+                    "run_id": "run-r2", "attempt": 1
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        // Rev 2: half-recorded pair (run_id present without attempt).
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at, run_id, attempt) \
+             VALUES (2, 'default', 1, 2, ?1, 'builder-1', '2026-11-20T00:02:00Z', 'run-r2', NULL)",
+            params![sha2],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 2,
+                    "rev_no": 2, "kind": "commit", "identity": sha2,
+                    "run_id": "run-r2"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        write_hub_cp_at_head(tx, cp_id, &sk, FIXTURE_KEY_ID)?;
+        snapshot_checkpoint(tx, cp_id, "2026-11-20T00:03:00Z")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("r2");
+    let mut opts = export_opts(cp_id);
+    opts.format = BundleExportFormat::V5;
+    db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+    sign_v4_bundle_dir(&dir, FIXTURE_KEY_SEED);
+
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    let a1 = arts.iter().find(|a| a.revision_id == 1).unwrap();
+    let a2 = arts.iter().find(|a| a.revision_id == 2).unwrap();
+    assert_eq!(
+        (a1.run_id.as_deref(), a1.attempt),
+        (None, None),
+        "contradicted attempt pair must export both null"
+    );
+    assert_eq!((a2.run_id.as_deref(), a2.attempt), (None, None), "half-recorded pair must export both null");
+
+    let v_core = ua_verify::verify_bundle_with_options(&dir, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert!(v_core.ok, "R2 bundle must pass Core exit 0: {v_core:?}");
+    let v_ext =
+        ua_verify::verify_bundle_with_options(&dir, &ua_trust, &ua_verify::VerifyOptions::extended(None));
+    assert!(v_ext.ok, "R2 bundle must pass Extended exit 0: {v_ext:?}");
+    let v_pm = ua_verify::verify_bundle_with_options(
+        &dir,
+        &ua_trust,
+        &ua_verify::VerifyOptions::extended(None).with_require_proven_match(true),
+    );
+    assert_eq!(
+        (v_pm.exit_code, v_pm.reason.as_deref()),
+        (2, Some("proven_match_required")),
+        "R2 bundle under --require-proven-match must be exit 2 (not broken_artifact_trace or tamper): {v_pm:?}"
+    );
+}
+
+/// `#3475` R5 regression: `check_attempt_contradictions` checks 2b and 3 must not
+/// falsely refuse when:
+/// 1. An earlier approval is cited by `agent.dispatch.transition` events at different
+///    attempts (transitions disagree among themselves), while check 2a still refuses
+///    a receipt that disagrees with its own `agent.approval.resolved` payload;
+/// 2. A multi-cover approval receipt covers artifacts from different attempts
+///    (covered artifacts disagree among themselves).
+#[test]
+fn r5_multi_attempt_transitions_and_multi_cover_receipts_do_not_falsely_refuse() {
+    use ua_store::evidence_bundle::{BUNDLE_FORMAT_V5, BundleExportFormat, to_jcs_bytes};
+
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+    let (_d, db) = open_test_db();
+    let sha1 = "d".repeat(40);
+    let sha2 = "e".repeat(40);
+    let cp_id = "cp-r5";
+
+    db.write(|tx| {
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+        let (pol_doc, pol_sha) = policy_doc(1);
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:00:01Z')",
+            params![pol_doc, pol_sha],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({
+                    "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                    "document_sha256": pol_sha, "raw_sha256": pol_sha, "approval_id": null, "diff": ""
+                }),
+            )
+            .by("operator"),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (1, 'default', 'R5 task', '2026-11-20T00:01:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO dispatch_runs (run_id, task_id, attempt, created_at) VALUES ('run-r5', 1, 2, '2026-11-20T00:01:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (1, 'default', 1, 'commit', 'R5 deliverable', 'builder-1', '2026-11-20T00:01:30Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (1, 'default', 1, 1, ?1, 'builder-1', '2026-11-20T00:01:30Z')",
+            params![sha1],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (2, 'default', 1, 2, ?1, 'builder-1', '2026-11-20T00:02:30Z')",
+            params![sha2],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 1,
+                    "rev_no": 1, "kind": "commit", "identity": sha1,
+                    "run_id": "run-r5", "attempt": 1, "fence": 1, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({
+                    "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 2,
+                    "rev_no": 2, "kind": "commit", "identity": sha2,
+                    "run_id": "run-r5-b", "attempt": 2, "fence": 2, "binding_origin": "live_run"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Approval 10: cited by BOTH attempt 1 and attempt 2 dispatch transitions.
+        let p10 = ua_core::canonical::to_string(&json!({ "task_id": 1, "run_id": "run-r5" }));
+        let d10 = sha256_hex(p10.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (10, 'default', 'dispatch_task', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:01:00Z', '2026-11-20T00:01:10Z', '2026-11-20T00:01:10Z', 'run-r5')",
+            params![p10],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 10, "tool": "dispatch_task", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d10
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 10, "tool": "dispatch_task", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d10,
+                    "expires_at": "2026-11-21T00:01:10Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        // Transition 1 (attempt 1) and Transition 2 (attempt 2) both cite approval 10.
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5", "task_id": 1,
+                    "agent_label": "builder-1", "state": "claimed", "run_state": "claimed",
+                    "fence": 1, "attempt": 1, "retry_count": 0, "approval_id": 10,
+                    "timestamp": "2026-11-20T00:01:15Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5", "task_id": 1,
+                    "agent_label": "builder-1", "state": "resumed", "run_state": "claimed",
+                    "fence": 2, "attempt": 2, "retry_count": 1, "approval_id": 10,
+                    "timestamp": "2026-11-20T00:02:15Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Approval 12: single-attempt transition (attempt 1 only) — editing its receipt
+        // to attempt 2 MUST still refuse exit 1 (`receipt_attempt_contradiction`).
+        let p12 = ua_core::canonical::to_string(&json!({ "task_id": 1, "run_id": "run-r5", "single": true }));
+        let d12 = sha256_hex(p12.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (12, 'default', 'dispatch_task', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:01:02Z', '2026-11-20T00:01:12Z', '2026-11-20T00:01:12Z', 'run-r5')",
+            params![p12],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 12, "tool": "dispatch_task", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d12
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 12, "tool": "dispatch_task", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d12,
+                    "expires_at": "2026-11-21T00:01:12Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5", "task_id": 1,
+                    "agent_label": "builder-1", "state": "claimed", "run_state": "claimed",
+                    "fence": 1, "attempt": 1, "retry_count": 0, "approval_id": 12,
+                    "timestamp": "2026-11-20T00:01:16Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Approval 13: cited by two different `(run_id, attempt)` transitions:
+        // `(run-r5, 1)` and `(run-r5-b, 2)`. A receipt with `(run-r5, 1)` passes,
+        // while a cross-pair splice `(run-r5, 2)` or fabricated `(run-r5, 5)` refuses.
+        let p13 = ua_core::canonical::to_string(&json!({ "task_id": 1, "run_id": "run-r5", "pair": true }));
+        let d13 = sha256_hex(p13.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (13, 'default', 'dispatch_task', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:01:03Z', '2026-11-20T00:01:13Z', '2026-11-20T00:01:13Z', 'run-r5')",
+            params![p13],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 13, "tool": "dispatch_task", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d13
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 13, "tool": "dispatch_task", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d13,
+                    "expires_at": "2026-11-21T00:01:13Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5", "task_id": 1,
+                    "agent_label": "builder-1", "state": "claimed", "run_state": "claimed",
+                    "fence": 1, "attempt": 1, "retry_count": 0, "approval_id": 13,
+                    "timestamp": "2026-11-20T00:01:17Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5-b", "task_id": 1,
+                    "agent_label": "builder-1", "state": "resumed", "run_state": "claimed",
+                    "fence": 2, "attempt": 2, "retry_count": 1, "approval_id": 13,
+                    "timestamp": "2026-11-20T00:02:17Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Approval 11: releases BOTH rev 1 (`run-r5`, attempt 1) and rev 2 (`run-r5-b`, attempt 2) -> multi-cover.
+        let p11 = ua_core::canonical::to_string(&json!({ "deliverable_id": 1, "revisions": [1, 2] }));
+        let d11 = sha256_hex(p11.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (11, 'default', 'deliverable_release', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:02:40Z', '2026-11-20T00:02:45Z', '2026-11-20T00:02:45Z', 'run-r5')",
+            params![p11],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 11, "tool": "deliverable_release", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d11
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 11, "tool": "deliverable_release", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d11,
+                    "expires_at": "2026-11-21T00:02:45Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        for (rev_id, sha) in [(1i64, &sha1), (2i64, &sha2)] {
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.released",
+                    json!({
+                        "task_id": 1, "deliverable_id": 1, "revision_id": rev_id,
+                        "sha256": sha, "approval_id": 11, "approver": "operator"
+                    }),
+                )
+                .by("operator"),
+            )?;
+        }
+
+        write_hub_cp_at_head(tx, cp_id, &sk, FIXTURE_KEY_ID)?;
+        snapshot_checkpoint(tx, cp_id, "2026-11-20T00:03:00Z")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let out = tempdir().unwrap();
+    let b1 = out.path().join("r5-base");
+    let mut opts = export_opts(cp_id);
+    opts.format = BundleExportFormat::V5;
+    db.read(|c| export_bundle(c, &b1, &opts)).unwrap();
+    sign_v4_bundle_dir(&b1, FIXTURE_KEY_SEED);
+
+    let remanifest_v5 = |dir: &Path| {
+        let mp = dir.join("manifest.json");
+        let mut m: BundleManifest = read_json(&mp);
+        for (rel, digest) in m.files.iter_mut() {
+            let bytes = std::fs::read(dir.join(rel)).unwrap();
+            *digest = sha256_hex(&bytes);
+        }
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(&mp, to_jcs_bytes(&m).unwrap()).unwrap();
+        sign_v4_bundle_dir(dir, FIXTURE_KEY_SEED);
+    };
+
+    // 1. Honest export passes Core & Extended; approval 10 has attempt = None because
+    //    transitions disagreed (attempt 1 and 2).
+    let r10: ApprovalReceipt = read_json(&b1.join("approvals/10.json"));
+    assert_eq!((r10.run_id.as_deref(), r10.attempt), (Some("run-r5"), None));
+    let r11: ApprovalReceipt = read_json(&b1.join("approvals/11.json"));
+    assert_eq!(r11.covers.len(), 2, "approval 11 must cover both rev 1 and rev 2");
+    assert!(
+        ua_verify::verify_bundle_with_options(&b1, &ua_trust, &ua_verify::VerifyOptions::extended(None)).ok
+    );
+
+    // 2. Setting receipt 10 to `(run-r5, 1)` (one of `{(run-r5, 1), (run-r5, 2)}`),
+    //    receipt 13 to `(run-r5, 1)` (one of `{(run-r5, 1), (run-r5-b, 2)}`), and
+    //    receipt 11 to `(run-r5, 1)` (covers rev 1 `(run-r5, 1)` + rev 2 `(run-r5-b, 2)`)
+    //    MUST pass in both Core and Extended.
+    let multi_ok = out.path().join("r5-multi-ok");
+    copy_dir_recursive(&b1, &multi_ok);
+    for aid in [10i64, 11, 13] {
+        let rp = multi_ok.join(format!("approvals/{aid}.json"));
+        let mut r: ApprovalReceipt = read_json(&rp);
+        r.run_id = Some("run-r5".into());
+        r.attempt = Some(1);
+        r.receipt_id = r.compute_receipt_id_for_format(BUNDLE_FORMAT_V5).unwrap();
+        std::fs::write(&rp, to_jcs_bytes(&r).unwrap()).unwrap();
+    }
+    remanifest_v5(&multi_ok);
+    let v_multi_core =
+        ua_verify::verify_bundle_with_options(&multi_ok, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert!(
+        v_multi_core.ok,
+        "multi-attempt transitions + multi-cover receipt matching an observed pair must pass Core: {v_multi_core:?}"
+    );
+    let v_multi_ext = ua_verify::verify_bundle_with_options(
+        &multi_ok,
+        &ua_trust,
+        &ua_verify::VerifyOptions::extended(None),
+    );
+    assert!(
+        v_multi_ext.ok,
+        "multi-attempt transitions + multi-cover receipt matching an observed pair must pass Extended: {v_multi_ext:?}"
+    );
+
+    // 3. Membership + pair-compatibility refusals (Core AND Extended):
+    //    - multi-attempt transitions (approval 10): fabricated attempt 5 beside {1, 2} refuses
+    //    - multi-cover receipt (approval 11): fabricated attempt 5 beside {1, 2} refuses
+    //    - multi-run transitions (approval 13): cross-pair splice `(run-r5, 2)` beside
+    //      `{(run-r5, 1), (run-r5-b, 2)}` refuses
+    //    - multi-cover receipt (approval 11): cross-pair splice `(run-r5, 2)` beside
+    //      `{(run-r5, 1), (run-r5-b, 2)}` refuses
+    //    - single-transition approval 12: attempt 2 beside {1} refuses
+    for (case_name, aid, run_override, attempt_override) in [
+        ("multi_attempt_fabricated_5", 10i64, "run-r5", 5i64),
+        ("multi_cover_fabricated_5", 11, "run-r5", 5),
+        ("multi_run_pair_splice", 13, "run-r5", 2),
+        ("multi_cover_pair_splice", 11, "run-r5", 2),
+        ("single_transition_attempt_2", 12, "run-r5", 2),
+    ] {
+        let dir = out.path().join(format!("r5-bad-{case_name}"));
+        copy_dir_recursive(&b1, &dir);
+        let rp = dir.join(format!("approvals/{aid}.json"));
+        let mut r: ApprovalReceipt = read_json(&rp);
+        r.run_id = Some(run_override.into());
+        r.attempt = Some(attempt_override);
+        r.receipt_id = r.compute_receipt_id_for_format(BUNDLE_FORMAT_V5).unwrap();
+        std::fs::write(&rp, to_jcs_bytes(&r).unwrap()).unwrap();
+        remanifest_v5(&dir);
+        for (prof, opts) in [
+            ("core", ua_verify::VerifyOptions::core()),
+            ("extended", ua_verify::VerifyOptions::extended(None)),
+        ] {
+            let v = ua_verify::verify_bundle_with_options(&dir, &ua_trust, &opts);
+            assert_eq!(
+                (v.exit_code, v.reason.as_deref()),
+                (1, Some("receipt_attempt_contradiction")),
+                "{case_name} ({prof}) must refuse exit 1 receipt_attempt_contradiction: {v:?}"
+            );
+        }
+    }
 }
