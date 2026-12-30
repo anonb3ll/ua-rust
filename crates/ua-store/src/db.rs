@@ -163,6 +163,9 @@ struct Inner {
     writer_unusable: OnceLock<String>,
     /// Panics under the writer lock after which the writer was restored.
     writer_recoveries: AtomicU64,
+    /// Makes the next restore report a failure.
+    #[cfg(test)]
+    fail_restore: std::sync::atomic::AtomicBool,
     readers: Mutex<Pool>,
     reader_free: Condvar,
     checkpoint_drained: Condvar,
@@ -202,9 +205,10 @@ fn install_writer_progress_handler(conn: &mut Connection, slot: &Arc<AtomicU64>)
 }
 
 /// Bring the writer back to the state every write starts from, after a panic
-/// under its lock: no deadline, no open transaction, the progress handler
-/// installed, and a connection that answers. `Err` says what could not be
-/// shown, and the writer must then not be used again.
+/// under its lock: no deadline, no open transaction, the session settings a
+/// schema procedure may have changed set back, the progress handler
+/// installed, and a connection that reads its database. `Err` says what
+/// could not be shown, and the writer must then not be used again.
 fn restore_writer(conn: &mut Connection, slot: &Arc<AtomicU64>) -> Result<(), String> {
     slot.store(0, Ordering::Relaxed);
     if !conn.is_autocommit() {
@@ -213,11 +217,21 @@ fn restore_writer(conn: &mut Connection, slot: &Arc<AtomicU64>) -> Result<(), St
     if !conn.is_autocommit() {
         return Err("a transaction is still open after the rollback".into());
     }
+    // A rebuild turns these off for its own transaction and sets them back
+    // when it returns, which a panic skips.
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA legacy_alter_table = OFF;")
+        .map_err(|e| format!("its session settings could not be set back: {e}"))?;
+    let enforced: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .map_err(|e| format!("its session settings could not be read: {e}"))?;
+    if enforced != 1 {
+        return Err("foreign keys are not enforced".into());
+    }
     install_writer_progress_handler(conn, slot)
         .map_err(|e| format!("its progress handler could not be installed: {e}"))?;
-    conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
         .map(drop)
-        .map_err(|e| format!("it does not answer a query: {e}"))
+        .map_err(|e| format!("it does not read its database: {e}"))
 }
 
 /// What [`Db::writer_health`] reports.
@@ -575,6 +589,8 @@ impl Db {
                 writer_deadline,
                 writer_unusable: OnceLock::new(),
                 writer_recoveries: AtomicU64::new(0),
+                #[cfg(test)]
+                fail_restore: std::sync::atomic::AtomicBool::new(false),
                 readers: Mutex::new(Pool {
                     idle: readers,
                     overflow: 0,
@@ -638,10 +654,13 @@ impl Db {
             return Err(writer_unusable(why));
         }
         match self.inner.writer.lock() {
-            Ok(conn) => Ok(conn),
-            Err(_) => {
-                Err(self.give_up_writer("a panic while the writer was in use left it in an unknown state"))
-            }
+            Ok(conn) => match self.inner.writer_unusable.get() {
+                // Given up while this call waited for the lock: the flag is
+                // set under the lock, so it is seen here.
+                Some(why) => Err(writer_unusable(why)),
+                None => Ok(conn),
+            },
+            Err(_) => Err(self.give_up_writer(POISONED)),
         }
     }
 
@@ -670,13 +689,20 @@ impl Db {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut conn))) {
             Ok(out) => out,
             Err(panic) => {
-                match restore_writer(&mut conn, &self.inner.writer_deadline) {
+                let restored = restore_writer(&mut conn, &self.inner.writer_deadline);
+                #[cfg(test)]
+                let restored = match self.inner.fail_restore.load(Ordering::Relaxed) {
+                    true => Err("a test made the restore fail".to_string()),
+                    false => restored,
+                };
+                match restored {
                     Ok(()) => {
                         let n = self.inner.writer_recoveries.fetch_add(1, Ordering::Relaxed) + 1;
                         tracing::error!(
                             marker = WRITER_RECOVERED_MARKER,
                             recovered_panics = n,
-                            "a panic under the database writer was rolled back; the writer goes on"
+                            "a panic under the database writer: any open transaction was rolled back and \
+                             the writer goes on"
                         );
                     }
                     Err(why) => {
@@ -1066,6 +1092,9 @@ impl Db {
         if let Some(why) = self.inner.writer_unusable.get() {
             return Err(writer_unusable(why));
         }
+        if self.inner.writer.is_poisoned() {
+            return Err(self.give_up_writer(POISONED));
+        }
         if self.inner.path.is_none() {
             let conn = self.writer()?;
             let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
@@ -1111,6 +1140,9 @@ impl Db {
     pub fn wal_checkpoint_passive_try(&self) -> Option<WalCheckpointInfo> {
         self.inner.path.as_ref()?;
         let conn = self.inner.writer.try_lock().ok()?;
+        if self.inner.writer_unusable.get().is_some() {
+            return None;
+        }
         let (busy, log, done): (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .ok()?;
@@ -1278,6 +1310,9 @@ pub(crate) fn write_on_connection<T>(
     run_write(conn, None, None, None, None, &mut |wtx: &mut WriteTx<'_>| body.run(|f| f(wtx))).0?;
     body.value()
 }
+
+/// Why a writer whose lock was poisoned is given up.
+const POISONED: &str = "a panic while the writer was in use left it in an unknown state";
 
 /// What every write is refused with once the writer is unusable.
 fn writer_unusable(why: &str) -> UaError {
@@ -2773,26 +2808,76 @@ mod tests {
         assert_eq!(rows(&db), 1);
     }
 
-    /// A body that left a transaction of its own open when it panicked: the
-    /// restore rolls that back too.
+    /// A read of an in-memory database runs on the writer. One that opened a
+    /// transaction and panicked leaves it open; the restore rolls it back.
     #[test]
-    fn a_panic_that_leaves_its_own_transaction_open_is_rolled_back() {
-        let (_dir, db) = file_db();
+    fn a_panic_that_leaves_a_transaction_open_is_rolled_back() {
+        let db = Db::open_in_memory(&[PART]).unwrap();
         let d = db.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = d.write(|tx| -> UaResult<()> {
-                insert(tx)?;
-                // End the helper's transaction and open one it knows nothing of.
-                tx.execute_batch("COMMIT; BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('y');")?;
+            let _ = d.read(|c| -> UaResult<()> {
+                c.execute_batch("BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('y');")?;
                 panic!("boom")
             });
         }));
         assert!(r.is_err());
-        no_write_is_open(&db);
-        assert_eq!(rows(&db), 1, "only what the body itself committed stays");
         assert_eq!(db.writer_health(), WriterHealth { recovered_panics: 1, unusable: None });
+        assert_eq!(rows(&db), 0, "the open transaction was not rolled back");
         db.write(|tx| insert(tx)).unwrap();
-        assert_eq!(rows(&db), 2);
+        assert_eq!(rows(&db), 1);
+    }
+
+    /// A restore that cannot show the writer to be in order gives it up: the
+    /// caller still gets its own panic, a write that was already waiting for
+    /// the lock is refused, and so is everything after it.
+    #[test]
+    fn a_failed_restore_gives_the_writer_up_also_for_a_write_already_waiting() {
+        let (_dir, db) = file_db();
+        db.inner.fail_restore.store(true, Ordering::Relaxed);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let d = db.clone();
+        let panicking = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = d.write(|tx| -> UaResult<()> {
+                    insert(tx)?;
+                    inside_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    panic!("boom")
+                });
+            }))
+        });
+        inside_rx.recv().unwrap();
+        // Queue a write behind the one that holds the lock.
+        let d = db.clone();
+        let waiting = std::thread::spawn(move || d.write(|tx| insert(tx)));
+        std::thread::sleep(Duration::from_millis(100));
+        go_tx.send(()).unwrap();
+
+        let payload = panicking.join().unwrap().unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"), "another panic reached the caller");
+        let e = waiting.join().unwrap().unwrap_err();
+        assert!(e.to_string().contains("writer_unusable: "), "{e}");
+        let health = db.writer_health();
+        assert_eq!(health.recovered_panics, 0);
+        assert!(health.unusable.is_some_and(|why| why.contains("could not be restored after a panic")));
+        assert!(db.write(|tx| insert(tx)).unwrap_err().to_string().contains("writer_unusable: "));
+        assert!(db.ping().is_err());
+        assert!(db.wal_checkpoint_passive_try().is_none(), "the abandoned connection was used");
+        assert_eq!(rows(&db), 0);
+    }
+
+    /// A panic in a schema procedure that had turned foreign keys off: the
+    /// restore turns them on again before the writer is used.
+    #[test]
+    fn restoring_a_writer_sets_its_session_settings_back() {
+        let (_dir, db) = file_db();
+        let mut conn = db.inner.writer.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;").unwrap();
+        restore_writer(&mut conn, &db.inner.writer_deadline).unwrap();
+        let setting =
+            |name: &str| -> i64 { conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap() };
+        assert_eq!((setting("foreign_keys"), setting("legacy_alter_table")), (1, 0));
     }
 
     /// An in-memory database reads on its writer: a panicking read or write
@@ -2830,6 +2915,8 @@ mod tests {
         }));
         assert!(r.is_err());
         assert_eq!(db.writer_health().unusable, None, "nothing has asked for the writer yet");
+        // The probe notices without a write.
+        assert!(db.ping().unwrap_err().to_string().contains("writer_unusable: "));
         for _ in 0..2 {
             let e = db.write(|tx| insert(tx)).unwrap_err();
             assert_eq!(e.code(), "internal", "{e:?}");

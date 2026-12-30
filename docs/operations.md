@@ -537,21 +537,25 @@ timed out. This limits the number of blocked workers to one per hub.
 ### A write that panics
 
 A panic inside a database write is a defect, but it does not stop the hub
-from writing. The write is rolled back, the writer connection is checked (no
-open transaction, its deadline handler installed, a query answers) and the
-next write proceeds. The caller still gets the failure. Each such panic is
-logged once at error level with `marker=store_writer_recovered`, and
+from writing. Any transaction still open is rolled back, the writer
+connection is checked (no open transaction, foreign keys enforced, its
+deadline handler installed, its database readable) and the next write
+proceeds. The caller still gets the failure. A write that had already
+committed when the panic happened stays committed. Each such panic is logged
+once at error level with `marker=store_writer_recovered`, and
 `system_doctor` counts them in its `store_writer` row.
 
 If that check fails, or a panic happened while the writer was in use
-outside a write, the state of the connection is not known and the writer is
-not used again: every write is refused with `writer_unusable: ..` and a
-reason, `GET /readyz` returns 503 `store_unavailable`, and one error is
-logged with `marker=store_writer_unusable`. Reads go on. Restart the hub;
-nothing was half written, because the transaction never committed.
-`system_doctor` reports this state in the `store_writer` row when it can
-run; a call that must record itself is refused like any other write, so
-rely on `/readyz` and the log.
+outside those paths, the state of the connection is not known and the
+writer is not used again: every write is refused with `writer_unusable: ..`
+and a reason, `GET /readyz` returns 503 `store_unavailable`, and one error
+is logged with `marker=store_writer_unusable`. `GET /healthz` stays 200.
+Database reads go on, but a governed call that reserves its record before
+it runs is refused too. Restart the hub.
+
+`system_doctor` reports the refusing state in its `store_writer` row only
+when it can run: with a policy file loaded every call reserves its record
+first, so the doctor is refused as well. Rely on `/readyz` and the log.
 
 ### Log format
 

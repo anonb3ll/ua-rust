@@ -1537,13 +1537,15 @@ fn writer_check(health: &ua_store::WriterHealth) -> Value {
             format!("every write is refused until the hub restarts: {why}"),
             GATE,
         ),
-        (None, 0) => finding("store_writer", LIVE, "no write has panicked since the hub started", GATE),
+        (None, 0) => {
+            finding("store_writer", LIVE, "no panic under the database writer since the hub started", GATE)
+        }
         (None, n) => finding(
             "store_writer",
             LIVE,
             format!(
-                "{n} write(s) panicked since the hub started; each was rolled back and the writer went on. \
-                 A panic is a defect: the log line marked {} names it",
+                "{n} panic(s) under the database writer since the hub started; any open transaction was \
+                 rolled back and the writer went on. A panic is a defect: the log line marked {} names it",
                 ua_store::db::WRITER_RECOVERED_MARKER
             ),
             GATE,
@@ -3339,7 +3341,7 @@ mod tests {
         let row = writer_check(&health(2, None));
         assert_eq!(row["status"], LIVE);
         let detail = row["detail"].as_str().unwrap();
-        assert!(detail.starts_with("2 write(s) panicked"), "{detail}");
+        assert!(detail.starts_with("2 panic(s) under the database writer"), "{detail}");
         assert!(detail.contains(ua_store::db::WRITER_RECOVERED_MARKER), "{detail}");
         // Refusing wins over having recovered before.
         let row = writer_check(&health(2, Some("its open transaction did not roll back")));
