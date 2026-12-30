@@ -59,9 +59,6 @@ export function CostsPage({
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/costs" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

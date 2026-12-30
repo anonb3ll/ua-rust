@@ -131,7 +131,7 @@ it("calls routine_list with include_paused and recent_runs=5, renders active/pau
   const heading1 = await screen.findByRole("heading", { name: "#1 Daily triage <script>alert(1)</script>" });
   expect(heading1).toBeTruthy();
   expect(document.querySelector("script")).toBeNull();
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/routines");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   expect(calls[0]).toEqual({
     url: "/api/tools/routine_list",

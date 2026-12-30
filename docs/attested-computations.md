@@ -235,9 +235,9 @@ Extending `crates/ua-tools/src/families/memory/mod.rs` and `crates/ua-memory/src
   - **`failed` (any `mismatch_code`) or `pending` / `missing` (no bound verdict):** **Refused from trusted metric sections** in `context_pack` and listed instead under `unattested_computations: [{ computation_id, metric, status, mismatch_code?, as_of }]` (mirroring `okf_retired`), never presenting an unverified or failed value as a sanctioned number.
   - **Hook mode (`format = "hook"`):** Any included computation summary is rendered strictly inside the 128-bit OS-CSPRNG fence with its badge (`[ATTESTED verified]` or `[ATTESTED stale]`); failed/pending computations are omitted from the injected block and surfaced only as metadata pointers in `unattested_computations`.
 
-### Control Center Display Gates (`crates/ua-server/src/ui/`)
+### Control Center Display Gates (`web/src/` and `crates/ua-server/src/ui/`)
 
-Control Center operational views (`/ui/work`, `/ui/costs`, `/ui/inbox`, and the planned `/ui/metrics` / `/ui/computations` views) call through `Registry::call` and render explicit attestation state beside every metric card backed by `#3123` / `#3158`:
+Control Center operational views (`/ui/app/work`, `/ui/app/costs`, `/ui/app/approvals`, and `/ui/app/computations`) call through `Registry::call` and render explicit attestation state beside every metric card backed by `#3123` / `#3158`:
 
 | Attestation State | UI Rendering & Gate |
 |---|---|

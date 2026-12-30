@@ -186,7 +186,7 @@ it("calls cost_rollup, normalizes unknown group_by, encodes JSON API href, and d
   expect(screen.getByRole("link", { name: "JSON API" }).getAttribute("href")).toBe(
     "/api/costs?group_by=org&since=2026-06-01T00%3A00%3A00Z&until=2026-07-01T00%3A00%3A00Z",
   );
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/costs");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   // Unknown group_by normalized to "org".
   expect(router.state.matches.at(-1)?.search).toEqual({

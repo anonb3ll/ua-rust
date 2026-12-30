@@ -2,13 +2,13 @@
 import { queryOptions } from "@tanstack/react-query";
 import { callTool } from "./api";
 
-/** Matches `RUN_PAGE` in `crates/ua-server/src/ui/runs.rs`. */
+/** Number of newest runs fetched per page. */
 export const RUN_PAGE_SIZE = 200;
 
-/** Matches `MAX_RUN_ID` in `crates/ua-server/src/ui/runs.rs`. */
+/** Maximum accepted run id length before issuing `run_get`. */
 export const MAX_RUN_ID = 128;
 
-/** Matches `RUN_KINDS` in `crates/ua-server/src/ui/runs.rs`; empty means every kind. */
+/** Supported run kind filters; empty means every kind. */
 export const RUN_KINDS = ["", "dispatch", "session", "workflow", "node"] as const;
 export type RunKindFilter = (typeof RUN_KINDS)[number];
 export type RunKind = Exclude<RunKindFilter, "">;
@@ -115,13 +115,13 @@ export function validateRunsSearch(raw: Record<string, unknown>): RunsSearch {
   };
 }
 
-/** Guard matching `ui/runs.rs`: empty or >128-char ids are rejected without calling `run_get`. */
+/** Reject empty or >128-char ids without calling `run_get`. */
 export function isValidRunId(id: string): boolean {
   const trimmed = id.trim();
   return trimmed.length > 0 && trimmed.length <= MAX_RUN_ID;
 }
 
-/** Matches `truthy` in `crates/ua-server/src/ui/runs.rs` (handles booleans and SQLite 0/1 ints). */
+/** Coerce JSON booleans and SQLite 0/1 ints to boolean. */
 export function isTruthy(v: unknown): boolean {
   if (typeof v === "boolean") return v;
   if (typeof v === "number") return v !== 0;

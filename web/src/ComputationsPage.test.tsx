@@ -192,6 +192,7 @@ it("enforces all 4 display-gate states on list, filters by metric, and never aut
     return el!;
   });
   expect(within(verifiedCard).getByText("Attested")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(within(verifiedCard).getByText("abcdef123456")).toBeTruthy();
   expect(within(verifiedCard).getByText("42")).toBeTruthy();
 
@@ -341,6 +342,7 @@ it("renders detail metadata, attested result, verdicts, explicit Verify now with
 
   renderComputations("/computations/comp-detail-1");
   expect(await screen.findByRole("heading", { name: /tasks_by_status/ })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByRole("heading", { name: "Attested result" })).toBeTruthy();
   expect(screen.getByText("99")).toBeTruthy();
   expect(screen.getByText("sha-comp-1")).toBeTruthy();
