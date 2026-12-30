@@ -1231,7 +1231,7 @@ pub fn resolve_effective_with_catalog(
                 if let Some(overlay_resolved) = catalog.resolve_for_org(&caller.org_id, &overlay_id) {
                     let universe = catalog.universe();
                     if overlay_resolved.is_subset_of(&eff_resolved, universe) {
-                        eff_caller = Caller { profile: overlay_id, ..eff_caller };
+                        eff_caller = eff_caller.with_profile(overlay_id);
                         eff_resolved = overlay_resolved.clone();
                     } else if !eff_resolved.is_subset_of(overlay_resolved, universe) {
                         // Incomparable subsets of `code_default`: intersect so

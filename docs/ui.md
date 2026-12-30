@@ -146,10 +146,20 @@ UI prints JSON.
   and recursive secret-key redaction in delegation details (legacy
   `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found`
   to them preserving query strings).
-- **Agents** (`/ui/app/agents`): read-only agent roster and open sessions from
-  `agent_list` and `session_list` with independent panel refusal alerts,
-  liveness and live-session chips, and task links (classic `/ui/agents` remains
-  available as fallback).
+- **Agents** (`/ui/app/agents`): unified read-only per-agent view joining
+  `agent_list`, open `session_list` (including multi-session agents, linked
+  tasks, `"doing"` text/age, and activity), claimed `doing` tasks, open
+  questions (`coordination_manage` `question_list`) and pending approvals
+  (`approval_pending`) linked to `/ui/app/approvals`, newest finished run or
+  7-day completed task (`run_list`, compact `task_list` in its own longer-lived
+  query), and direct live-node startability (`node_list`: `ua can start this
+  agent` only when the agent owns a live node advertising runnable backends,
+  otherwise `started by hand / unknown`), with active or waiting agents first,
+  `free` shown only for online or startable agents (`not running` otherwise),
+  offline agents without work folded under one disclosure line, explicit
+  partial-failure and truncation alerts that never mark an agent free or show a
+  truncated task page as newest, and SSE live refresh over `/api/events/stream`
+  (classic `/ui/agents` remains available as fallback).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
   expandable HTML-escaped bodies, trust levels, and task links (classic

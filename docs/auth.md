@@ -291,8 +291,8 @@ Rules the server enforces:
 - **Per-grant one-shot approval binding and ledger provenance (`approvals.v10.oauth_grant_binding`).**
   Every OAuth caller built by `caller_for` carries its verified grant
   attribution (`grant_id`, `ua-oauth-grant-v1` 64-hex `grant_digest`, and
-  `client_id`) directly on `Caller.oauth` (`skip_serializing`,
-  `skip_deserializing`), so it moves automatically across every `/api`,
+  `client_id`) directly on `Caller.oauth` (`skip_serializing`;
+  `Caller` is not `Deserialize`), so it moves automatically across every `/api`,
   sessionful/stateless `/mcp`, `tokio::spawn`, and MCP `tasks/*` path without
   changing non-OAuth wire shapes. `Registry` and HTTP/MCP handlers seed
   `WriteTx` ledger provenance from `Caller.oauth`, and any OAuth caller with a
