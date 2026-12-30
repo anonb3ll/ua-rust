@@ -121,10 +121,13 @@ export interface MessageTrust {
   level?: string | null;
 }
 
+export type MessageSenderKind = "hub" | "agent" | "person";
+
 export interface MessageRow {
   seq?: number | string | null;
   created_at?: string | null;
   from_agent?: string | null;
+  sender_kind?: string | null;
   to_agent?: string | null;
   to_session?: string | null;
   act?: string | null;
@@ -132,6 +135,10 @@ export interface MessageRow {
   read_at?: string | null;
   task_id?: number | string | null;
   trust?: MessageTrust | null;
+}
+
+export function normalizeSenderKind(raw: unknown): MessageSenderKind | null {
+  return raw === "hub" || raw === "agent" || raw === "person" ? raw : null;
 }
 
 export interface MessageListResponse {
