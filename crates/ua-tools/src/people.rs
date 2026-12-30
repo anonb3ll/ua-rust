@@ -79,9 +79,9 @@ pub struct UiSessionFence {
     pub narrow_approval_resolve: bool,
     /// Ephemeral `#3467` direct-browser capability for one-shot hub-owner
     /// `dispatch_task` self-approval in `default`. Granted only at the cookie
-    /// auth boundary (`UiSession::fence`), stripped when capturing
-    /// `SpawnedCallScope`, and stripped on nested or non-`approval_resolve`
-    /// tool invocations (`depth > 0`).
+    /// auth boundary (`UiSession::fence`), preserved for direct top-level
+    /// (`depth == 0`) calls, and stripped when capturing `SpawnedCallScope` or
+    /// entering nested tool calls (`depth > 0`).
     pub direct_owner_dispatch_self_approve: bool,
 }
 

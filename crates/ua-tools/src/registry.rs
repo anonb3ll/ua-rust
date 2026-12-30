@@ -726,12 +726,14 @@ fn current_call_depth() -> usize {
     CALL_DEPTH.try_with(|d| *d).unwrap_or(0)
 }
 
-/// Scope `CALL_DEPTH` (`depth + 1`) around a tool handler and strip the
-/// ephemeral `#3467` direct-browser self-approval capability for every call
-/// other than a direct top-level (`depth == 0`) `approval_resolve`.
-async fn scope_handler_call<F: Future>(depth: usize, allow_direct_self_approve: bool, fut: F) -> F::Output {
+/// Scope `CALL_DEPTH` (`depth + 1`) around a tool handler, preserving the
+/// ephemeral `#3467` direct-browser self-approval capability at `depth == 0`
+/// (so both direct `approval_resolve` and `coordination_manage(action="needs_you")`
+/// see it) and stripping it for every nested call (`depth > 0`). Spawned tasks
+/// strip it separately in [`SpawnedCallScope::capture_with_cancel`].
+async fn scope_handler_call<F: Future>(depth: usize, fut: F) -> F::Output {
     let boxed = Box::pin(fut);
-    if allow_direct_self_approve {
+    if depth == 0 {
         CALL_DEPTH.scope(depth + 1, boxed).await
     } else {
         CALL_DEPTH.scope(depth + 1, crate::people::without_direct_owner_dispatch_self_approve(boxed)).await
@@ -859,13 +861,8 @@ impl DeferredCall {
                     .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
             } else {
                 let depth = current_call_depth();
-                let allow_direct_self_approve = depth == 0 && name == "approval_resolve";
-                let result = REGISTRY_GATED
-                    .scope(
-                        gated,
-                        scope_handler_call(depth, allow_direct_self_approve, (def.handler)(ctx, args)),
-                    )
-                    .await;
+                let result =
+                    REGISTRY_GATED.scope(gated, scope_handler_call(depth, (def.handler)(ctx, args))).await;
                 if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                     crate::approvals::notify_pending(&hub, caller.org_id.as_str(), tool, *approval_id).await;
                     return result;
@@ -1078,13 +1075,9 @@ impl DeferredCall {
                 }
             } else {
                 let depth = current_call_depth();
-                let allow_direct_self_approve = depth == 0 && name == "approval_resolve";
                 let mut handler_fut = Box::pin(CANCEL_SCOPE.scope(
                     Some(my_scope),
-                    REGISTRY_GATED.scope(
-                        gated,
-                        scope_handler_call(depth, allow_direct_self_approve, (def.handler)(ctx, args)),
-                    ),
+                    REGISTRY_GATED.scope(gated, scope_handler_call(depth, (def.handler)(ctx, args))),
                 ));
                 let outcome = tokio::select! {
                     biased;
@@ -3966,19 +3959,19 @@ mod family_org_guards {
                 .await;
             assert!(!spawned_cap, "spawned call must strip direct_owner_dispatch_self_approve");
 
-            // Direct depth-0 approval_resolve preserves it, while any nested call inside it loses it.
-            let (direct_cap, nested_cap) = super::scope_handler_call(0, true, async {
+            // Direct depth-0 calls preserve it, while any nested call (`depth > 0`) loses it.
+            let (direct_cap, nested_cap) = super::scope_handler_call(0, async {
                 let d =
                     crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve);
-                let n = super::scope_handler_call(super::current_call_depth(), false, async {
+                let n = super::scope_handler_call(super::current_call_depth(), async {
                     crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve)
                 })
                 .await;
                 (d, n)
             })
             .await;
-            assert!(direct_cap, "direct depth-0 approval_resolve preserves capability");
-            assert!(!nested_cap, "nested call must strip capability");
+            assert!(direct_cap, "direct depth-0 call preserves capability");
+            assert!(!nested_cap, "nested call (depth > 0) must strip capability");
         })
         .await;
     }

@@ -116,18 +116,20 @@ requester (`self_approval`). Setting
 exception for one-shot `dispatch_task` approvals only: a verified hub owner
 in `default` on a direct top-level Control Center browser request
 (`UiSessionFence` with the cookie-boundary direct self-approval capability,
-stripped on nested and spawned calls) may approve their own pending
-`dispatch_task` request (matching `user` principal pair) when the live policy
-document names no separation-of-duties rule covering `dispatch_task`
-(`sod_tools` or a `require_approval` rule with `separation_of_duties` /
-`require_distinct_approver` / `different_approver: true`) and matches the
-non-null park-time policy digest, recorded as `self_approved: true`.
-Decision-side browser proof is enforced; the request side is not proven to
-come from a browser. The config switch is enforced at resolve and pass
-consumption (leaving the independent-approver path intact when off).
-`dispatch_resume`, `dispatch_retry_cancellation`, reusable passes
-(`pass_scope = "session"`), nested or spawned calls, and non-browser
-credentials keep the `self_approval` refusal.
+preserved at call depth `0` and stripped on nested (`depth > 0`) and spawned
+calls) may approve their own pending `dispatch_task` request (matching `user`
+principal pair) when the live policy document names no separation-of-duties
+rule covering `dispatch_task` (`sod_tools` or a `require_approval` rule with
+`separation_of_duties` / `require_distinct_approver` / `different_approver:
+true`) and matches the non-null park-time policy digest, recorded as
+`self_approved: true`. Decision-side browser proof is enforced; the request
+side is not proven to come from a browser. The config switch is enforced at
+resolve and pass consumption (leaving the independent-approver path intact
+when off). `dispatch_resume`, `dispatch_retry_cancellation`, reusable passes
+(`pass_scope = "session"`), nested or spawned calls (including a policy
+`rate_limit` rule covering `approval_resolve`, which runs in a spawned task
+and fails closed), and non-browser credentials keep the `self_approval`
+refusal.
 
 ## The run credential
 
