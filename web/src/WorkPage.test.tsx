@@ -810,3 +810,92 @@ it("does not display prior run task.evidence_ref inside TaskDrawer pending revie
   const banner = screen.getByRole("region", { name: "Pending run review" });
   expect(within(banner).queryByText("pr#1@old-r1")).toBeNull();
 });
+
+it("shows pre-click profile hints and disables Create task, Save changes, Accept, and Send back when the profile lacks them (#3483)", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            waiting_review_run_id: "run-1-r1",
+            review_generation: 1,
+            pending_review_run: {
+              run_id: "run-1-r1",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T10:00:00Z",
+              evidence_ref: null,
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+          }),
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url === "/api/session") {
+      return Response.json({
+        identity: "operator",
+        kind: "human",
+        verified: true,
+        auth: "cookie",
+        org_id: "default",
+        hub_owner: true,
+        csrf_token: "t-op",
+        profile: "operator",
+        enforce_profile: true,
+        ui_capabilities: {
+          dispatch_task: false,
+          dispatch_cancel: true,
+          task_add: false,
+          task_update: false,
+          message_send: false,
+          task_review_accept: false,
+          task_review_send_back: false,
+        },
+      });
+    }
+    const tool = url.replace("/api/tools/", "");
+    const args = JSON.parse(String(init?.body));
+    calls.push({ tool, args, csrf: (init?.headers as Record<string, string>)["x-csrf-token"] });
+    const [status, body] = answer(tool, args);
+    return Response.json(body, { status });
+  });
+
+  open({ task: 1 });
+  fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+  const createBtn = (await screen.findByRole("button", { name: "Create task" })) as HTMLButtonElement;
+  await waitFor(() => expect(createBtn.disabled).toBe(true));
+  expect(document.querySelector('[data-slot="task-add-profile-note"]')?.textContent).toContain(
+    '[profiles] operator = "coordinator"',
+  );
+
+  const dialog = document.querySelector("dialog")!;
+  const acceptBtn = (await within(dialog).findByRole("button", { name: "Accept" })) as HTMLButtonElement;
+  const sendBackBtn = within(dialog).getByRole("button", { name: "Send back" }) as HTMLButtonElement;
+  const saveBtn = within(dialog).getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
+  await waitFor(() => {
+    expect(acceptBtn.disabled).toBe(true);
+    expect(sendBackBtn.disabled).toBe(true);
+    expect(saveBtn.disabled).toBe(true);
+  });
+  expect(dialog.querySelector('[data-slot="review-profile-note"]')?.textContent).toContain(
+    '[profiles] operator = "coordinator"',
+  );
+  expect(dialog.querySelector('[data-slot="task-update-profile-note"]')?.textContent).toContain(
+    '[profiles] operator = "coordinator"',
+  );
+  expect(
+    calls.some((c) => ["task_add", "task_update", "coordination_manage"].includes(c.tool)),
+  ).toBe(false);
+});

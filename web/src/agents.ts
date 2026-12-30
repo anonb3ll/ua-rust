@@ -13,7 +13,13 @@
  * task as newest.
  */
 import { queryOptions } from "@tanstack/react-query";
-import { ApiError, callTool, type Session } from "./api";
+import {
+  ApiError,
+  callTool,
+  profileCapabilityHint,
+  sessionHasCapability,
+  type Session,
+} from "./api";
 import {
   type ApprovalDetailResponse,
   type ApprovalListRow,
@@ -1551,7 +1557,13 @@ export type StartAccess =
   | { allowed: true }
   | {
       allowed: false;
-      reason: "loading" | "unverified" | "not_hub_owner" | "config_disabled" | "not_org_owner";
+      reason:
+        | "loading"
+        | "unverified"
+        | "not_hub_owner"
+        | "config_disabled"
+        | "not_org_owner"
+        | "profile_denied";
       message: string;
     };
 
@@ -1561,6 +1573,18 @@ function isVerifiedHumanBrowserSession(session: Session | null | undefined): ses
       session.verified === true &&
       session.auth === "cookie" &&
       (session.kind === "human" || session.kind === "person"),
+  );
+}
+
+function holdsDispatchOperatorRole(session: Session | null | undefined): boolean {
+  if (!isVerifiedHumanBrowserSession(session)) {
+    return false;
+  }
+  const orgId = (session.org_id ?? "default").trim() || "default";
+  if (orgId === "default") return session.hub_owner === true;
+  return (
+    Array.isArray(session.memberships) &&
+    session.memberships.some((m) => m.org_id === orgId && m.role === "org_owner")
   );
 }
 
@@ -1591,6 +1615,15 @@ export function getStartAccess(session: Session | null | undefined): StartAccess
           "Another person must approve starting a run (only the hub owner can approve their own Start).",
       };
     }
+    if (!sessionHasCapability(session, "dispatch_task")) {
+      return {
+        allowed: false,
+        reason: "profile_denied",
+        message:
+          profileCapabilityHint(session, "Start", ["dispatch_task"]) ??
+          "Your current profile does not include dispatch_task, so Start is unavailable.",
+      };
+    }
     if (session.owner_dispatch_self_approve_enabled !== true) {
       return {
         allowed: false,
@@ -1612,24 +1645,36 @@ export function getStartAccess(session: Session | null | undefined): StartAccess
         "Another person must approve starting a run (only an organization owner can approve their own Start).",
     };
   }
+  if (!sessionHasCapability(session, "dispatch_task")) {
+    return {
+      allowed: false,
+      reason: "profile_denied",
+      message:
+        profileCapabilityHint(session, "Start", ["dispatch_task"]) ??
+        "Your current profile does not include dispatch_task, so Start is unavailable.",
+    };
+  }
   return { allowed: true };
 }
 
 /**
  * Whether the signed-in browser user may cancel a hub-dispatched run (`dispatch_cancel`),
  * matching `holds_org_operator` (`ua-org/src/authz.rs:452-459`): hub owner in `default` org,
- * or active `org_owner` in a non-default org.
+ * or active `org_owner` in a non-default org, and holding `dispatch_cancel` in their profile.
  */
 export function canStopDispatch(session: Session | null | undefined): boolean {
-  if (!isVerifiedHumanBrowserSession(session)) {
-    return false;
+  return holdsDispatchOperatorRole(session) && sessionHasCapability(session, "dispatch_cancel");
+}
+
+/**
+ * Pre-click hint when an otherwise eligible dispatch operator lacks `dispatch_cancel`
+ * in their current profile.
+ */
+export function getStopProfileHint(session: Session | null | undefined): string | null {
+  if (!holdsDispatchOperatorRole(session) || sessionHasCapability(session, "dispatch_cancel")) {
+    return null;
   }
-  const orgId = (session.org_id ?? "default").trim() || "default";
-  if (orgId === "default") return session.hub_owner === true;
-  return (
-    Array.isArray(session.memberships) &&
-    session.memberships.some((m) => m.org_id === orgId && m.role === "org_owner")
-  );
+  return profileCapabilityHint(session, "Stop", ["dispatch_cancel"]);
 }
 
 /** Normalize a POSIX path by collapsing duplicate slashes and trimming trailing slashes (except "/"). */

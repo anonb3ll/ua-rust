@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
+import { fetchSession, profileCapabilityHint, sessionHasCapability } from "./api";
 import {
   acceptTaskReview,
   answerQuestion,
@@ -32,6 +33,23 @@ function Words({ children }: { children: string }) {
 export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
   const client = useQueryClient();
   const queue = useQuery(needsYouQuery(pollMs));
+  const sessionQuery = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+    staleTime: 60_000,
+  });
+  const canAccept = sessionHasCapability(sessionQuery.data, "task_review_accept");
+  const canSendBack = sessionHasCapability(sessionQuery.data, "task_review_send_back");
+  const reviewProfileHint =
+    !canAccept || !canSendBack
+      ? profileCapabilityHint(
+          sessionQuery.data,
+          [!canAccept ? "Accept" : null, !canSendBack ? "Send back" : null]
+            .filter(Boolean)
+            .join(" and "),
+          ["task_update"],
+        )
+      : null;
   const [sent, setSent] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Kept here, not in the card: the card is gone once its question closes.
@@ -131,6 +149,9 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
               <Row
                 row={row}
                 busy={answer.isPending || accept.isPending || sendBack.isPending}
+                canAccept={canAccept}
+                canSendBack={canSendBack}
+                reviewProfileHint={reviewProfileHint}
                 onAnswer={(option, text) => answer.mutate({ id: String(row.id), option, text })}
                 onAccept={(taskId, runId, gen) =>
                   accept.mutate({ task_id: taskId, run_id: runId, review_generation: gen })
@@ -153,12 +174,18 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
 function Row({
   row,
   busy,
+  canAccept,
+  canSendBack,
+  reviewProfileHint,
   onAnswer,
   onAccept,
   onSendBack,
 }: {
   row: NeedsYouRow;
   busy: boolean;
+  canAccept: boolean;
+  canSendBack: boolean;
+  reviewProfileHint: string | null;
   onAnswer: (option: string | undefined, text: string) => void;
   onAccept: (taskId: number, runId: string, reviewGeneration: number) => void;
   onSendBack: (
@@ -239,6 +266,9 @@ function Row({
           runId={row.waiting_review_run_id}
           reviewGeneration={row.review_generation}
           busy={busy}
+          canAccept={canAccept}
+          canSendBack={canSendBack}
+          reviewProfileHint={reviewProfileHint}
           onAccept={onAccept}
           onSendBack={onSendBack}
         />
@@ -253,6 +283,9 @@ function TaskReviewActions({
   runId,
   reviewGeneration,
   busy,
+  canAccept,
+  canSendBack,
+  reviewProfileHint,
   onAccept,
   onSendBack,
 }: {
@@ -260,6 +293,9 @@ function TaskReviewActions({
   runId: string;
   reviewGeneration: number;
   busy: boolean;
+  canAccept: boolean;
+  canSendBack: boolean;
+  reviewProfileHint: string | null;
   onAccept: (taskId: number, runId: string, reviewGeneration: number) => void;
   onSendBack: (
     taskId: number,
@@ -278,7 +314,8 @@ function TaskReviewActions({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={busy}
+          disabled={busy || !canAccept}
+          title={!canAccept ? (reviewProfileHint ?? undefined) : undefined}
           onClick={() => onAccept(taskId, runId, reviewGeneration)}
         >
           Accept
@@ -286,7 +323,8 @@ function TaskReviewActions({
         <button
           type="button"
           className="btn"
-          disabled={busy}
+          disabled={busy || !canSendBack}
+          title={!canSendBack ? (reviewProfileHint ?? undefined) : undefined}
           onClick={() => {
             setSendingBack((v) => !v);
             setNoteError(null);
@@ -298,7 +336,12 @@ function TaskReviewActions({
           Open task #{taskId}
         </Link>
       </div>
-      {sendingBack && (
+      {reviewProfileHint && (
+        <p data-slot="review-profile-note" className="text-xs text-warn">
+          {reviewProfileHint}
+        </p>
+      )}
+      {sendingBack && canSendBack && (
         <form
           className="grid gap-2"
           onSubmit={(e) => {
