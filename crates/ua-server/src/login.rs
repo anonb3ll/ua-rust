@@ -124,6 +124,7 @@ impl UiSession {
             user_id: self.user_id.clone(),
             org_id: self.org_id.clone(),
             narrow_approval_resolve: self.narrow_approval_resolve,
+            direct_owner_dispatch_self_approve: self.hub_owner && self.org_id == ua_core::DEFAULT_ORG,
         }
     }
 }

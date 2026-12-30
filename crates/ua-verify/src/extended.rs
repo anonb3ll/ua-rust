@@ -43,13 +43,59 @@ pub fn is_evidence_channel(channel: &str) -> bool {
 }
 
 /// Zero-dependency glob matcher for policy tool patterns (`*`, `?`, `[...]`,
-/// and single-level `{a,b}` alternation), matching the tool-glob semantics of
+/// and simple `{a,b}` alternation), matching the tool-glob semantics of
 /// `policy.rs` without pulling `globset` into the standalone `ua-verify` crate.
+///
+/// Fails closed (returns `true`, treating the pattern as covering `tool`) for
+/// `globset` syntax this lightweight matcher does not parse directly — namely
+/// backslash escapes (`\`), nested or unbalanced braces, character classes
+/// combined with braces, or more than 4 brace groups — so a policy SoD rule
+/// accepted by `globset` can never fail open and permit self-approval.
 pub fn sod_pattern_matches_tool(pattern: &str, tool: &str) -> bool {
     let p = pattern.trim();
     if p.is_empty() {
         return false;
     }
+    if has_unsupported_sod_glob_syntax(p) {
+        return true;
+    }
+    sod_pattern_matches_simple(p, tool)
+}
+
+fn has_unsupported_sod_glob_syntax(p: &str) -> bool {
+    if p.contains('\\') {
+        return true;
+    }
+    if p.contains('[') && (p.contains('{') || p.contains('}')) {
+        return true;
+    }
+    let mut brace_depth = 0usize;
+    let mut brace_groups = 0usize;
+    for b in p.bytes() {
+        match b {
+            b'{' => {
+                brace_depth += 1;
+                if brace_depth > 1 {
+                    return true;
+                }
+                brace_groups += 1;
+                if brace_groups > 4 {
+                    return true;
+                }
+            }
+            b'}' => {
+                if brace_depth == 0 {
+                    return true;
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    brace_depth != 0
+}
+
+fn sod_pattern_matches_simple(p: &str, tool: &str) -> bool {
     if let (Some(open), Some(close)) = (p.find('{'), p.find('}'))
         && open < close
     {
@@ -60,7 +106,7 @@ pub fn sod_pattern_matches_tool(pattern: &str, tool: &str) -> bool {
             candidate.push_str(prefix);
             candidate.push_str(alt);
             candidate.push_str(suffix);
-            sod_pattern_matches_tool(&candidate, tool)
+            sod_pattern_matches_simple(&candidate, tool)
         });
     }
     glob_match_bytes(p.as_bytes(), tool.as_bytes())
@@ -693,18 +739,19 @@ pub(crate) fn owner_dispatch_self_approval_permitted(
         }
     }
     if !checked_any {
-        // No revision was explicitly cited or placed by the timeline; if the
-        // bundle still carries any policy revision at or before this event,
-        // verify it fail-closed.
+        // No revision was explicitly cited or placed by the timeline; require
+        // at least one verified bundled policy revision at or before this
+        // event, failing closed when the bundle carries no policy evidence.
         for pol in policy_by_rev.values() {
-            if cmp_ts(&pol.created_at, &ev.created_at) != std::cmp::Ordering::Greater
-                && !policy_revision_allows_dispatch_self_approval(pol)
-            {
-                return false;
+            if cmp_ts(&pol.created_at, &ev.created_at) != std::cmp::Ordering::Greater {
+                if !policy_revision_allows_dispatch_self_approval(pol) {
+                    return false;
+                }
+                checked_any = true;
             }
         }
     }
-    true
+    checked_any
 }
 
 #[cfg(test)]
@@ -719,6 +766,10 @@ mod sod_self_approval_tests {
         assert!(sod_pattern_matches_tool("dispatch_?ask", "dispatch_task"));
         assert!(sod_pattern_matches_tool("dispatch_[a-z]ask", "dispatch_task"));
         assert!(sod_pattern_matches_tool("{run_cmd,dispatch_task}", "dispatch_task"));
+        assert!(sod_pattern_matches_tool(r"dispatch\_task", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("{run_cmd,{plan_delete,dispatch_task}}", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_[t{,]ask", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("{run_cmd,plan_delete}", "dispatch_task"));
         assert!(!sod_pattern_matches_tool("dispatch_resume", "dispatch_task"));
         assert!(!sod_pattern_matches_tool("plan_*", "dispatch_task"));
         assert!(!sod_pattern_matches_tool("dispatch_[!t]ask", "dispatch_task"));
@@ -855,6 +906,24 @@ mod sod_self_approval_tests {
             &ev,
             0,
             &unmatched_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[],
+            &timeline,
+        ));
+
+        // No policy evidence at all (no policy_revision, no policy_document_sha256,
+        // empty timeline, empty policy_revisions) must fail closed.
+        let empty_policy_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task"
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &empty_policy_payload,
             10,
             None,
             Some(DEFAULT_ORG),

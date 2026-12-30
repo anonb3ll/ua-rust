@@ -1984,42 +1984,6 @@ fn approver_refusal(
 /// browser-session self-approval exception.
 const OWNER_DISPATCH_SELF_APPROVE_TOOL: &str = "dispatch_task";
 
-/// Park-time check for the `#3467` kill switch: when a verified hub owner in
-/// the `default` organization invokes `dispatch_task` from a Control Center
-/// browser session (`UiSessionFence`) while
-/// `approval_owner_dispatch_self_approve_enabled` is `false`, refuse before
-/// parking a pending approval card.
-pub(crate) fn check_owner_dispatch_self_approve_park(
-    c: &rusqlite::Connection,
-    cfg: &Config,
-    caller: &Caller,
-    ui_fence: Option<&crate::people::UiSessionFence>,
-) -> UaResult<()> {
-    if cfg.approval_owner_dispatch_self_approve_enabled || caller.org_id != ua_core::DEFAULT_ORG {
-        return Ok(());
-    }
-    if !ua_org::authz::person(caller) {
-        return Ok(());
-    }
-    let Some(caller_uid) = ua_org::authz::person_user_id(caller) else {
-        return Ok(());
-    };
-    let Some(fence) = ui_fence else {
-        return Ok(());
-    };
-    if fence.org_id == ua_core::DEFAULT_ORG
-        && fence.user_id == caller_uid
-        && crate::people::is_hub_owner(c, cfg, caller_uid)?
-    {
-        return Err(UaError::denied(
-            "owner_dispatch_self_approve_disabled",
-            "owner self-approval for dispatch_task is disabled in hub configuration \
-             (approval_owner_dispatch_self_approve_enabled = false)",
-        ));
-    }
-    Ok(())
-}
-
 /// Whether `caller` qualifies for the narrow `#3467` default-organization
 /// hub-owner browser-session self-approval exception for one-shot
 /// `dispatch_task` approvals.
@@ -2030,11 +1994,13 @@ pub(crate) fn check_owner_dispatch_self_approve_park(
 /// 3. `row.tool == "dispatch_task"` (exact match),
 /// 4. verified person caller with a `PrincipalKind::User` id matching the
 ///    pending row's `(requested_by_kind = "user", requested_by_id = user_id)`,
-/// 5. live `UiSessionFence` bound to the request with `fence.org_id == DEFAULT_ORG`
-///    and `fence.user_id == user_id`,
+/// 5. live `UiSessionFence` bound to the direct browser request with
+///    `fence.direct_owner_dispatch_self_approve == true`,
+///    `fence.org_id == DEFAULT_ORG`, and `fence.user_id == user_id`,
 /// 6. `is_hub_owner(c, cfg, user_id)` and `require_live_hub_owner_session(c, cfg, fence)`
 ///    passing inside the committing transaction,
-/// 7. live policy document names no separation-of-duties rule for `dispatch_task`.
+/// 7. live policy document names no separation-of-duties rule covering
+///    `dispatch_task` and matches the non-null park-time `row.policy_digest`.
 fn owner_dispatch_self_approve_allowed(
     c: &rusqlite::Connection,
     cfg: &Config,
@@ -2064,7 +2030,10 @@ fn owner_dispatch_self_approve_allowed(
     let Some(fence) = ui_fence else {
         return Ok(false);
     };
-    if fence.org_id != ua_core::DEFAULT_ORG || fence.user_id != caller_uid {
+    if !fence.direct_owner_dispatch_self_approve
+        || fence.org_id != ua_core::DEFAULT_ORG
+        || fence.user_id != caller_uid
+    {
         return Ok(false);
     }
     if !crate::people::is_hub_owner(c, cfg, caller_uid)? {
@@ -2077,14 +2046,15 @@ fn owner_dispatch_self_approve_allowed(
     if ua_store::evidence_bundle::sod_tools_cover(&sod_tools, OWNER_DISPATCH_SELF_APPROVE_TOOL) {
         return Ok(false);
     }
-    // Refuse self-approval across policy drift between park and resolve: the
-    // resolved event stamps the park-time `row.policy_revision`/`row.policy_digest`,
-    // so approving under a different live policy would bind `self_approved: true`
-    // to a stale (potentially SoD) policy revision.
-    if row.policy_digest.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case(&live_digest)) {
+    // Refuse self-approval when the park-time policy digest is missing or
+    // disagrees with live policy: the resolved event stamps the park-time
+    // `row.policy_revision`/`row.policy_digest`, so approving without a
+    // matching digest would fail open or bind `self_approved: true` to a stale
+    // (potentially SoD) policy revision.
+    let Some(parked_digest) = row.policy_digest.as_deref() else {
         return Ok(false);
-    }
-    Ok(true)
+    };
+    Ok(parked_digest.eq_ignore_ascii_case(&live_digest))
 }
 
 /// Whether `caller` is the verified `org_owner` of the non-default
@@ -2594,6 +2564,7 @@ mod admission_race_tests {
                 pass_duration_secs: None,
                 pass_max_uses: None,
             },
+            None,
         )
         .unwrap();
 

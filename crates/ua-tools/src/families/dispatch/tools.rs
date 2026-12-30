@@ -791,7 +791,6 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();
     let (hub, caller, ag) = (ctx.hub.clone(), ctx.caller.clone(), agent.clone());
-    let ui_fence = crate::people::current_ui_session();
     let h2 = harness.clone();
     let lease_at = after_seconds(lease);
     let gated = ctx
@@ -921,7 +920,6 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                     payload["prompt_text"] = json!(prompt);
                 }
             }
-            approvals::check_owner_dispatch_self_approve_park(tx, hub.cfg(), &caller, ui_fence.as_ref())?;
             let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_task", &payload)? {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => {

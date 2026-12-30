@@ -387,25 +387,30 @@ async fn non_owner_role_self_approval_is_still_refused() {
 
 /// `#3467` Part 1 pure hub-side test matrix:
 /// - accepted only when `approval_owner_dispatch_self_approve_enabled = true`,
-///   default org, tool `dispatch_task`, one-shot, same user pair, all four
-///   `UiSessionFence` checks pass, and live policy names no SoD rule for
-///   `dispatch_task` (records `self_approved: true`, retry consumes and starts
-///   run);
-/// - each fence condition removed one at a time (missing fence, wrong org,
-///   mismatched user, not hub owner, revoked session, bumped membership
-///   generation) -> `self_approval`;
+///   default org, tool `dispatch_task`, one-shot, same user pair, all
+///   `UiSessionFence` checks pass (including direct cookie-boundary capability),
+///   park-time policy digest is present and matches live policy, and live policy
+///   names no SoD rule covering `dispatch_task` (records `self_approved: true`,
+///   retry consumes and starts run);
+/// - each fence condition removed one at a time (missing fence, missing direct
+///   capability, nested tool call with a valid fence, wrong org, mismatched
+///   user, not hub owner, revoked session, bumped membership generation) ->
+///   `self_approval`;
 /// - live policy naming `dispatch_task` in `sod_tools` or a `require_approval`
-///   rule with `separation_of_duties: true` -> `self_approval`;
-/// - config key off disables at park (`owner_dispatch_self_approve_disabled`,
-///   zero row parked), at resolve (`self_approval`), and at consume
+///   rule with `separation_of_duties: true` (including globs, omitted `tool`,
+///   multi-key alias, and nested braces), park-vs-resolve policy drift, or
+///   missing park-time `policy_digest` -> `self_approval`;
+/// - config key off still parks `dispatch_task` so an independent approver can
+///   approve and launch it, while refusing self-approval at resolve and consume
 ///   (`self_approval`);
-/// - `self_approved` never appears on other tools (`task_add`, `dispatch_resume`)
-///   or an agent sharing the owner's label;
+/// - `self_approved` never appears on other tools (`plan_delete`) or an agent
+///   sharing the owner's label;
 /// - `pass_scope = "session"` stays refused (`self_approval`).
 #[tokio::test]
 async fn owner_dispatch_self_approval_hub_matrix() {
     use ua_core::config::HarnessConfig;
     use ua_tools::people::{UiSessionFence, scope_ui_session};
+    use ua_tools::registry::{ToolCtx, tool};
 
     let dir = tempfile::tempdir().unwrap();
     let wt = dir.path().join("wt-3467");
@@ -432,7 +437,14 @@ async fn owner_dispatch_self_approval_hub_matrix() {
 
     let hub_on = Hub::in_memory(make_cfg(true, None)).unwrap();
     ua_tools::people::bootstrap(&hub_on).unwrap();
-    let reg = builtin_registry();
+    let mut reg = builtin_registry();
+    reg.add(tool(
+        "nested_approve_wrapper",
+        "Test-only outer tool that invokes approval_resolve nested inside a handler.",
+        |ctx: ToolCtx, a: Value| async move {
+            builtin_registry().call(&ctx.hub, &ctx.caller, "approval_resolve", a).await
+        },
+    ));
 
     // Look up bootstrapped hub owner user_id + generation and seed a live browser session,
     // plus a second default-org non-owner person with their own live browser session.
@@ -491,6 +503,7 @@ async fn owner_dispatch_self_approval_hub_matrix() {
         user_id: owner_uid.clone(),
         org_id: DEFAULT_ORG.into(),
         narrow_approval_resolve: false,
+        direct_owner_dispatch_self_approve: true,
     };
 
     async fn make_task(reg: &Registry, hub: &Hub, owner: &Caller, wt: &std::path::Path, title: &str) -> i64 {
@@ -509,26 +522,65 @@ async fn owner_dispatch_self_approval_hub_matrix() {
         tid
     }
 
-    // 1. Config OFF at park: hub owner with browser fence is refused BEFORE parking (0 rows).
-    let hub_off = Hub::new(make_cfg(false, None), hub_on.db().clone());
-    let tid_off = make_task(&reg, &hub_on, &owner, &wt, "Config off at park").await;
-    let before_rows: i64 =
-        hub_off.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
-    let park_off_err = scope_ui_session(
+    // 1. Config OFF: hub owner with browser fence STILL parks `dispatch_task`
+    // so an independent approver can approve and start it, while self-approval
+    // stays refused (`self_approval`).
+    let mut cfg_off_two = make_cfg(false, None);
+    cfg_off_two.human_identities.push("operator-indep".into());
+    let hub_off = Hub::new(cfg_off_two, hub_on.db().clone());
+    let indep_uid = "u-owner-indep".to_string();
+    hub_off
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO users (id, status, bootstrap, created_at) \
+                 VALUES (?1, 'active', 0, '2026-01-01T00:00:00+00:00')",
+                [&indep_uid],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('default', ?1, 'operator-indep', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00')",
+                [&indep_uid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let indep_owner = Caller {
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        transport: Transport::Http,
+        ..person(DEFAULT_ORG, "operator-indep", &indep_uid)
+    };
+    let tid_off = make_task(&reg, &hub_on, &owner, &wt, "Config off independent approver").await;
+    let off_args = json!({ "task_id": tid_off, "agent": "builder-1", "harness": "echo" });
+    let UaError::ApprovalRequired { approval_id: aid_off, .. } = scope_ui_session(
         Some(owner_fence.clone()),
-        reg.call(
-            &hub_off,
-            &owner,
-            "dispatch_task",
-            json!({ "task_id": tid_off, "agent": "builder-1", "harness": "echo" }),
-        ),
+        reg.call(&hub_off, &owner, "dispatch_task", off_args.clone()),
+    )
+    .await
+    .unwrap_err() else {
+        panic!("expected dispatch_task with config off to park an approval for an independent approver");
+    };
+    let self_off_err = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_off, &owner, "approval_resolve", json!({ "id": aid_off, "decision": "approve" })),
     )
     .await
     .unwrap_err();
-    assert_eq!(reason(&park_off_err), "owner_dispatch_self_approve_disabled", "{park_off_err:?}");
-    let after_rows: i64 =
-        hub_off.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
-    assert_eq!(before_rows, after_rows, "config-off park refusal must create zero approval rows");
+    assert_eq!(
+        reason(&self_off_err),
+        "self_approval",
+        "config off must refuse self-approval: {self_off_err:?}"
+    );
+    let indep_ok = reg
+        .call(&hub_off, &indep_owner, "approval_resolve", json!({ "id": aid_off, "decision": "approve" }))
+        .await
+        .unwrap();
+    assert_eq!(indep_ok["approval"]["status"], "approved", "{indep_ok}");
+    let started_off = reg.call(&hub_off, &owner, "dispatch_task", off_args).await.unwrap();
+    assert_eq!(started_off["ok"], true, "{started_off}");
+    assert!(started_off["run_id"].as_str().is_some(), "{started_off}");
 
     // 2. Park with config ON -> test each removed fence condition and guardrail one at a time.
     let tid_matrix = make_task(&reg, &hub_on, &owner, &wt, "Matrix dispatch").await;
@@ -566,6 +618,35 @@ async fn owner_dispatch_self_approval_hub_matrix() {
     .unwrap_err();
     assert_eq!(reason(&e), "self_approval", "mismatched user fence: {e:?}");
 
+    // 2c2. Valid fence without direct_owner_dispatch_self_approve capability -> self_approval.
+    let no_cap_fence = UiSessionFence { direct_owner_dispatch_self_approve: false, ..owner_fence.clone() };
+    let e = scope_ui_session(
+        Some(no_cap_fence),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "fence without direct capability: {e:?}");
+
+    // 2c3. Nested approval_resolve invoked from inside an outer tool handler
+    // with a valid live owner_fence -> capability stripped -> self_approval.
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(
+            &hub_on,
+            &owner,
+            "nested_approve_wrapper",
+            json!({ "id": aid_matrix, "decision": "approve" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        reason(&e),
+        "self_approval",
+        "nested approval_resolve must strip direct browser capability: {e:?}"
+    );
+
     // 2d. Non-owner person in `default` with their own live browser session -> refused (self_approval / not_human).
     let non_owner_fence = UiSessionFence {
         id_hash: "hash-member-live".into(),
@@ -573,6 +654,7 @@ async fn owner_dispatch_self_approval_hub_matrix() {
         user_id: non_owner_uid.clone(),
         org_id: DEFAULT_ORG.into(),
         narrow_approval_resolve: false,
+        direct_owner_dispatch_self_approve: false,
     };
     let tid_non_owner = make_task(&reg, &hub_on, &owner, &wt, "Non owner dispatch").await;
     let aid_non_owner = match hub_on
@@ -676,6 +758,11 @@ async fn owner_dispatch_self_approval_hub_matrix() {
             "version: 1\nrules:\n  - name: sod_alias\n    type: tool\n    tool: dispatch_task\n    action: require_approval\n    separation_of_duties: false\n    require_distinct_approver: true\n",
             "multi-key SoD alias rule",
         ),
+        (
+            "policy-sod-nested-brace.yaml",
+            "version: 1\nrules:\n  - name: sod_nested\n    type: tool\n    tool: \"{run_cmd,{plan_delete,dispatch_task}}\"\n    action: require_approval\n    separation_of_duties: true\n",
+            "nested-brace SoD rule",
+        ),
     ] {
         let p = dir.path().join(fname);
         std::fs::write(&p, yaml).unwrap();
@@ -726,6 +813,39 @@ async fn owner_dispatch_self_approval_hub_matrix() {
     .await
     .unwrap_err();
     assert_eq!(reason(&e), "self_approval", "park-vs-resolve policy drift must refuse: {e:?}");
+
+    // 2g4. Missing park-time policy_digest (`NULL`) must fail closed (`self_approval`).
+    let saved_digest: Option<String> = hub_on
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT policy_digest FROM approvals WHERE id = ?1", [aid_matrix], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert!(saved_digest.is_some(), "newly parked row should carry a policy_digest");
+    hub_on
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE approvals SET policy_digest = NULL WHERE id = ?1", [aid_matrix])?;
+            Ok(())
+        })
+        .unwrap();
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "NULL park-time policy_digest must fail closed: {e:?}");
+    hub_on
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE approvals SET policy_digest = ?2 WHERE id = ?1",
+                rusqlite::params![aid_matrix, saved_digest],
+            )?;
+            Ok(())
+        })
+        .unwrap();
 
     // 2h. `pass_scope = "session"` stays refused (`self_approval`) even with all conditions met.
     let e = scope_ui_session(

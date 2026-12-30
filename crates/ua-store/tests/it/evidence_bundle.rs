@@ -16699,6 +16699,19 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             add_session_consumed: false,
             expect_ok: false,
         },
+        Case {
+            name: "refuse_no_policy_evidence",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: None,
+            strip_policy_doc_in_bundle: false,
+            policy_binding_mode_override: None,
+            unmatched_policy_sha: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
     ];
 
     for case in &cases {
