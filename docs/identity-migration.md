@@ -1323,8 +1323,8 @@ the schema is unchanged and dual-write continues.
 
   - **The verified principal (D1).** `Caller` gains `principal_kind:
     Option<PrincipalKind>` and `principal_id: Option<String>`, read through
-    `Caller::principal()` (both halves or neither). Neither deserializes
-    (`skip_deserializing`), so a serialized caller cannot carry one in, and
+    `Caller::principal()` (both halves or neither). `Caller` is not
+    `Deserialize`, so a serialized caller cannot carry one in, and
     a source guard (`ua-core/tests/principal_guard.rs`) holds every `Caller`
     literal to `None` except the resolver's two in `caller_for`, refuses any
     `.principal_kind =` / `.principal_id =` assignment, and keeps
@@ -1346,7 +1346,8 @@ the schema is unchanged and dual-write continues.
     constructor (`local`, `system_job`, `unattended_run`, `attended_run`,
     `confirmed_hub_owner`, `with_profile`) whose call sites are counted by
     file; nothing assigns a field; and an `AuthIdentity` is built outside the
-    resolver at four counted sites, each with its exact kind. Making the
+    resolver at four counted sites, each with its exact kind. `Caller` is not
+    `Deserialize`, so no input becomes one. Making the
     fields private is left until test code uses the constructors too.
   - **Reads by id.** A credential row whose id is set resolves through it
     (`ua_store::principal_ids::agent_by_id`): to the agent row holding the
@@ -1450,7 +1451,7 @@ the schema is unchanged and dual-write continues.
   refused as tool arguments); `tokens.rs` (the OAuth reads per
   organization, codes removed with the grant); the vault ingest and
   `principal_ids` unit tests; `ua-core/tests/principal_guard.rs` and the
-  `Caller` unit tests (both halves or neither, never deserialized).
+  `Caller` unit tests (both halves or neither).
 - **I7b. Lifecycle.** Retire, unretire and forget act on the id
   (`governance/lifecycle.rs`, `nodes.rs:1505`); forget closes the interval and
   revokes by id. Tests: `agents_tenant.rs`, `nodes_tenant.rs`; §10 row 8 in
@@ -2135,8 +2136,8 @@ Tests: `identity_two_org.rs` (`rows_1_3_15_and_17_*`), `agents_tenant.rs`,
 `org_admin` of the row's organization (transitional `Operator` until M2).
 Tests: `identity_two_org.rs` rows 11 and 18. Rollback: revert.
 
-**I11. No organization-free caller.** Remove the serde default
-(`identity.rs:57`), refuse `caller_without_org`, refuse MCP stdio and local
+**I11. No organization-free caller.** The serde default is gone (`Caller` is
+no longer `Deserialize`). Refuse `caller_without_org`, refuse MCP stdio and local
 `ua` tool calls while a non-default organization is active unless they
 authenticate (§7, §10 row 19). Hub-host recovery commands stay exempt. Tests:
 `ua-core` unit tests, `crates/ua-server/tests/it/auth_multi_org.rs`. Rollback:
@@ -2442,13 +2443,12 @@ call; it is never carried on the caller and never hub authority.
   human check stays hub authority, by id.
 - **Why two kinds, not one.** Folding `Person` into `Human` and telling a
   hub owner apart by the principal alone would be a privilege escalation:
-  the principal fields are set where a credential becomes a caller and are
-  never deserialized, so a serialized `Caller` of a person who is not a hub
-  owner would read back as `Human`, a hub owner. The kinds also record
-  facts with different lifetimes: `Human` is an **authentication** fact,
-  fixed when the credential resolves; a person's role is an
-  **authorization** fact, re-read on every call. Two kinds keep that
-  difference in the type.
+  the principal fields are set only where a credential becomes a caller, so
+  a caller of a person who is not a hub owner, copied without them, would be
+  a plain `Human`, a hub owner. The kinds also record facts with different
+  lifetimes: `Human` is an **authentication** fact, fixed when the credential
+  resolves; a person's role is an **authorization** fact, re-read on every
+  call. Two kinds keep that difference in the type.
 - **Every role signs in** (`SIGN_IN_ROLES`: `org_owner`, `org_admin`,
   `team_lead`, `member`, `auditor`). In a **suspended** organization only its
   `org_owner` and `auditor` members sign in (`SUSPENDED_SIGN_IN_ROLES`), to

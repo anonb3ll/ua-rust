@@ -18,12 +18,11 @@
 //!   name are counted in [`OTHER_FIELDS`];
 //! - an `AuthIdentity`, whose kind `caller_for` copies, is built outside the
 //!   resolver only at [`IDENTITIES`], each with its exact kind;
-//! - `Caller` is not renamed, reached as `<Caller>::`, implemented for
-//!   elsewhere, or deserialized.
+//! - `Caller` is not renamed, reached as `<Caller>::` or implemented for
+//!   elsewhere, and it never gains `Deserialize`, so no input can become one.
 //!
-//! What it cannot see: a caller deserialized as a field of another type, or
-//! code a macro writes. Private fields would close both; they wait until test
-//! code builds its callers through constructors too.
+//! What it cannot see is code a macro writes. Private fields would close that;
+//! they wait until test code builds its callers through constructors too.
 
 use crate::support;
 
@@ -117,8 +116,6 @@ static INDIRECT: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         (re(r"\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*Caller\s*;"), "renames Caller"),
         (re(r"<\s*(?:\w+\s*::\s*)*Caller\s*>\s*::"), "reaches Caller through a qualified path"),
         (re(r"\bimpl\b[^{};()]*\bCaller\s*(?:where[^{};]*)?\{"), "implements for Caller"),
-        (re(r"::\s*<\s*(?:\w+\s*::\s*)*Caller\s*>\s*\("), "builds a Caller through a type argument"),
-        (re(r":\s*(?:\w+\s*::\s*)*Caller\s*=\s*(?:serde_json|toml)\b"), "deserializes a Caller"),
     ]
 });
 
@@ -318,6 +315,32 @@ fn every_constructor_is_listed() {
     assert!(with("pub fn is_oauth(&self) -> bool { x }").is_empty());
 }
 
+/// The traits `Caller` derives, as written above the struct.
+fn derives_of(home: &str) -> Vec<String> {
+    let m = without_tests(home);
+    let before = &m[..m.find("pub struct Caller {").expect("identity.rs has no `struct Caller`")];
+    let attrs = &before[before.rfind(['}', ';']).map_or(0, |n| n + 1)..];
+    re(r"#\[\s*derive\(([^)]*)\)")
+        .captures_iter(attrs)
+        .flat_map(|c| c[1].split(',').map(|t| t.trim().to_string()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// No input can become a caller: the type is not `Deserialize`, by derive or
+/// by hand, and has no `Default` or `From` that would build one unseen.
+#[test]
+fn a_caller_is_never_deserialized() {
+    let files = sources();
+    let home = files.iter().find(|(p, _)| p.to_string_lossy().replace('\\', "/").ends_with(HOME)).unwrap();
+    assert_eq!(derives_of(&home.1), ["Debug", "Clone", "Serialize"]);
+    let hand = re(r"\bimpl\b[^{};()]*\bfor\s+Caller\b");
+    assert!(!hand.is_match(&without_tests(&home.1)), "a trait implemented for Caller by hand");
+    // Both ways to add it are seen.
+    let src = "struct A;\n#[derive(Debug)]\n#[derive(Clone, Deserialize)]\npub struct Caller { }";
+    assert_eq!(derives_of(src), ["Debug", "Clone", "Deserialize"]);
+    assert!(hand.is_match("impl<'de> Deserialize<'de> for Caller { }"));
+}
+
 /// Findings of one snippet of function body at `path`.
 fn at(path: &str, body: &str) -> Vec<String> {
     findings(&[(PathBuf::from(format!("crates/{path}")), format!("fn f() {{ {body} }}"))], false)
@@ -425,8 +448,7 @@ fn another_way_to_reach_the_type_is_caught() {
         "fn f() { <ua_core::Caller>::local(l, t); }",
         "impl From<X> for Caller { fn from(x: X) -> Self { Self { kind: k } } }",
         "impl Admin for ua_core::Caller { fn up(self) -> Self { self } }",
-        "fn f() { serde_json::from_value::<Caller>(v); }",
-        "fn f() { let c: ua_core::Caller = serde_json::from_value(v)?; }",
+        "impl<'de> serde::Deserialize<'de> for Caller { }",
     ] {
         let found = file(src);
         assert_eq!(found.len(), 1, "{src}: {found:?}");

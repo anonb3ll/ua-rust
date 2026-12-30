@@ -200,7 +200,9 @@ impl CallerProvenance {
 /// `caller_for`, and everything else goes through a named constructor below.
 /// `tests/it/caller_guard.rs` holds both the struct literals and every call to
 /// a constructor to exact counts outside test code.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// It is not `Deserialize`: no input, stored or sent, can become a caller.
+#[derive(Debug, Clone, Serialize)]
 pub struct Caller {
     /// Identity label, e.g. `builder-1`. For anonymous callers this is the
     /// configured local default.
@@ -216,8 +218,7 @@ pub struct Caller {
     pub transport: Transport,
     /// The organization the caller acts in. Always [`DEFAULT_ORG`] until
     /// memberships exist (`docs/organization.md`); nothing reads it for
-    /// authority yet. Missing in serialized form means the default.
-    #[serde(default = "default_org")]
+    /// authority yet.
     pub org_id: String,
     /// The verified kind of [`Self::principal_id`] (condition D1 of
     /// `docs/identity-migration.md`): set only where a credential becomes a
@@ -225,25 +226,19 @@ pub struct Caller {
     /// type, never from a tool argument. `None` for a caller whose
     /// credential names no principal id (anonymous, stdio, the CLI, a
     /// person until memberships exist, a legacy row the backfill could not
-    /// resolve). Never deserialized: a serialized caller cannot carry one.
-    #[serde(default, skip_deserializing)]
+    /// resolve).
     pub principal_kind: Option<PrincipalKind>,
     /// The immutable id of the principal the credential is bound to
     /// (`agents.agent_id`, or `nodes.node_id` for a session credential that
     /// names no agent id). Set together with [`Self::principal_kind`], or
     /// neither: read it through [`Caller::principal`].
-    #[serde(default, skip_deserializing)]
     pub principal_id: Option<String>,
     /// Verified OAuth grant attribution (`#3425` Slice 2), set only where a
     /// verified OAuth `AuthIdentity` becomes a `Caller` (`ua-server`'s
-    /// `caller_for`). Never serialized or deserialized so non-OAuth wire shapes
-    /// stay byte-identical and external input cannot forge an OAuth grant.
-    #[serde(default, skip_serializing, skip_deserializing)]
+    /// `caller_for`). Never serialized, so non-OAuth wire shapes stay
+    /// byte-identical.
+    #[serde(skip_serializing)]
     pub oauth: Option<Box<CallerOAuth>>,
-}
-
-fn default_org() -> String {
-    DEFAULT_ORG.to_string()
 }
 
 /// The label of an unauthenticated local caller that configured none. It
@@ -475,23 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn a_serialized_caller_never_carries_a_principal_back() {
-        let mut c = Caller::local("builder-1", Transport::Http);
-        c.principal_kind = Some(PrincipalKind::Agent);
-        c.principal_id = Some("id-1".into());
-        let v = serde_json::to_value(&c).unwrap();
-        let back: Caller = serde_json::from_value(v).unwrap();
-        assert_eq!(back.principal(), None);
-        let forged = serde_json::json!({
-            "label": "builder-1", "kind": "agent", "profile": "developer", "enforce_profile": true,
-            "session_key": null, "transport": "http", "principal_kind": "agent", "principal_id": "id-1",
-        });
-        let back: Caller = serde_json::from_value(forged).unwrap();
-        assert_eq!((back.principal_kind, back.principal_id), (None, None));
-    }
-
-    #[test]
-    fn caller_oauth_is_never_serialized_or_deserialized_and_validates_digest() {
+    fn caller_oauth_is_never_serialized_and_validates_digest() {
         let non_oauth = Caller::local("builder-1", Transport::Http);
         let non_oauth_json = serde_json::to_value(&non_oauth).unwrap();
         assert!(non_oauth_json.get("oauth").is_none());
@@ -509,15 +488,6 @@ mod tests {
         // Wire representation is byte-identical to non-OAuth callers.
         assert_eq!(serde_json::to_value(&with_oauth).unwrap(), non_oauth_json);
 
-        // Forged JSON cannot inject `oauth`.
-        let forged = serde_json::json!({
-            "label": "builder-1", "kind": "agent", "profile": "developer", "enforce_profile": true,
-            "session_key": null, "transport": "http",
-            "oauth": { "grant_id": "fam-1", "grant_digest": valid_digest, "client_id": "client-1" },
-        });
-        let back: Caller = serde_json::from_value(forged).unwrap();
-        assert_eq!(back.oauth, None);
-
         // Missing/blank/malformed grant digest or blank grant_id fails closed (`oauth_grant_missing`).
         for bad in [
             CallerOAuth { grant_id: "fam-1".into(), grant_digest: "".into(), client_id: "c".into() },
@@ -528,15 +498,6 @@ mod tests {
             c.oauth = Some(Box::new(bad));
             assert_eq!(c.oauth_grant_digest(), Err("oauth_grant_missing"));
         }
-    }
-
-    #[test]
-    fn a_serialized_caller_without_org_id_reads_as_the_default() {
-        let mut v = serde_json::to_value(Caller::local("builder-1", Transport::Http)).unwrap();
-        assert_eq!(v["org_id"], DEFAULT_ORG);
-        v.as_object_mut().unwrap().remove("org_id");
-        let back: Caller = serde_json::from_value(v).unwrap();
-        assert_eq!(back.org_id, DEFAULT_ORG);
     }
 
     #[test]
