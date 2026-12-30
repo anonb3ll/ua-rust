@@ -11,8 +11,9 @@ import {
   type NeedsYouRow,
   type Question,
 } from "./needsYou";
+import { NodeRunAnswer } from "./NodeRunAnswer";
 import { Problem } from "./Problem";
-import { formatTaskRunCount, runKeys } from "./runs";
+import { formatTaskRunCount, parseNodeItemIdFromEvidenceRef, runKeys } from "./runs";
 import { taskKeys } from "./tasks";
 import { timeAgo } from "./time";
 
@@ -218,6 +219,13 @@ function Row({
         <p className="mt-2 text-xs text-muted">
           Evidence: <code className="wrap-anywhere">{row.evidence_ref}</code>
         </p>
+      )}
+      {hasPendingReview && (
+        <NodeRunAnswer
+          itemId={parseNodeItemIdFromEvidenceRef(row.evidence_ref)}
+          runStatus="finished"
+          variant="review"
+        />
       )}
       {row.kind === "approval" && (
         <p className="mt-3">

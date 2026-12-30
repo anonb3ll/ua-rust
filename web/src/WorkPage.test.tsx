@@ -809,4 +809,234 @@ it("does not display prior run task.evidence_ref inside TaskDrawer pending revie
   expect(await screen.findByText(/run 2 of 2/i)).toBeTruthy();
   const banner = screen.getByRole("region", { name: "Pending run review" });
   expect(within(banner).queryByText("pr#1@old-r1")).toBeNull();
+  expect(within(banner).getByText(/no node receipt is available/i)).toBeTruthy();
+  expect(calls.some((c) => c.tool === "node_items")).toBe(false);
+});
+
+it("shows the node receipt answer as plain text with exit code, changed files, collapse toggle, and truncation notice in TaskDrawer", async () => {
+  const usual = answer;
+  const longBody = [
+    '<script>window.__xss = true;</script><b>not html</b>',
+    ...Array.from({ length: 12 }, (_, idx) => `Detail line ${idx + 1}: verified step output.`),
+    "TAIL_MARKER_AT_END",
+  ].join("\n");
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            waiting_review_run_id: "run-1-node",
+            review_generation: 1,
+            pending_review_run: {
+              run_id: "run-1-node",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T16:25:00Z",
+              evidence_ref: "node:Desktop:nd-e796eb94609d4ad6",
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items" && args.item_id === "nd-e796eb94609d4ad6") {
+      return [
+        200,
+        {
+          item: {
+            item_id: "nd-e796eb94609d4ad6",
+            node: "Desktop",
+            agent: "builder-1",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: longBody,
+              exit_code: 0,
+              backend_status: "success",
+              files_modified: ["web/src/TaskDrawer.tsx", "web/src/RunDetailPage.tsx"],
+              truncated: true,
+            },
+          },
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+
+  open({ task: 1 });
+  const banner = await screen.findByRole("region", { name: "Pending run review" });
+  const answerRegion = within(banner).getByRole("region", { name: "Run answer" });
+
+  expect(await within(answerRegion).findByText("exit code 0")).toBeTruthy();
+  expect(within(answerRegion).getByText("2 files changed")).toBeTruthy();
+  expect(within(answerRegion).getByText("Output truncated")).toBeTruthy();
+  expect(within(answerRegion).getByText(/output was truncated/i)).toBeTruthy();
+
+  // Plain text only: HTML tags appear literally in <pre> and are never parsed into DOM elements.
+  const pre = answerRegion.querySelector("pre")!;
+  expect(pre.textContent).toContain("<script>window.__xss = true;</script><b>not html</b>");
+  expect(answerRegion.querySelector("script")).toBeNull();
+  expect(answerRegion.querySelector("b")).toBeNull();
+
+  // Long text starts collapsed and expands on toggle.
+  expect(pre.textContent).not.toContain("TAIL_MARKER_AT_END");
+  const toggle = within(answerRegion).getByRole("button", { name: "Show full answer" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(toggle);
+  expect(answerRegion.querySelector("pre")!.textContent).toContain("TAIL_MARKER_AT_END");
+  expect(within(answerRegion).getByRole("button", { name: "Collapse answer" }).getAttribute("aria-expanded")).toBe("true");
+
+  // Changed files are listed in the disclosure.
+  expect(within(answerRegion).getByText("web/src/TaskDrawer.tsx")).toBeTruthy();
+  expect(within(answerRegion).getByText("web/src/RunDetailPage.tsx")).toBeTruthy();
+
+  expect(calls.some((c) => c.tool === "node_items" && c.args.item_id === "nd-e796eb94609d4ad6")).toBe(true);
+});
+
+it("shows 'This run finished without an answer.' when node receipt text is empty and keeps Accept and Send back working", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            waiting_review_run_id: "run-1-empty",
+            review_generation: 1,
+            pending_review_run: {
+              run_id: "run-1-empty",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T16:25:00Z",
+              evidence_ref: "node:Desktop:nd-e796eb94609d4ad6",
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items" && args.item_id === "nd-e796eb94609d4ad6") {
+      return [
+        200,
+        {
+          item: {
+            item_id: "nd-e796eb94609d4ad6",
+            node: "Desktop",
+            agent: "builder-1",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: "",
+              exit_code: 0,
+              backend_status: "success",
+              files_modified: [],
+              truncated: false,
+            },
+          },
+        },
+      ];
+    }
+    if (tool === "coordination_manage" && args.action === "task_review_send_back") {
+      return [
+        200,
+        {
+          ok: true,
+          task_id: 1,
+          run_id: "run-1-empty",
+          status: "open",
+          next_owner: "builder-1",
+          review_generation: 2,
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+
+  open({ task: 1 });
+  const banner = await screen.findByRole("region", { name: "Pending run review" });
+  expect(await within(banner).findByText("This run finished without an answer.")).toBeTruthy();
+  expect(within(banner).getByText("exit code 0")).toBeTruthy();
+  expect(within(banner).getByText("0 files changed")).toBeTruthy();
+
+  // Accept and Send back stay enabled and functional without altering run state.
+  expect((within(banner).getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(within(banner).getByRole("button", { name: "Send back" }));
+  fireEvent.change(within(banner).getByLabelText(/Note for the agent/i), {
+    target: { value: "Please include the summary in your final message." },
+  });
+  fireEvent.click(within(banner).getByRole("button", { name: "Confirm send back" }));
+  expect(await screen.findByText(/Sent back to builder-1\./i)).toBeTruthy();
+});
+
+it("explains a node_items refusal plainly and keeps Accept and Send back working", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            waiting_review_run_id: "run-1-denied",
+            review_generation: 4,
+            pending_review_run: {
+              run_id: "run-1-denied",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T16:25:00Z",
+              evidence_ref: "node:Desktop:nd-0123456789abcdef",
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items") {
+      return [403, { message: "node_items is not in this profile" }];
+    }
+    if (tool === "coordination_manage" && args.action === "task_review_accept") {
+      return [
+        200,
+        {
+          ok: true,
+          task_id: 1,
+          run_id: "run-1-denied",
+          status: "done",
+          review_generation: 5,
+          completed_at: "2026-12-30T16:30:00Z",
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+
+  open({ task: 1 });
+  const banner = await screen.findByRole("region", { name: "Pending run review" });
+  const alert = await within(banner).findByRole("alert");
+  expect(alert.textContent).toContain("node_items is not in this profile");
+  expect(alert.textContent).toMatch(/still accept or send back/i);
+
+  fireEvent.click(within(banner).getByRole("button", { name: "Accept" }));
+  expect(await screen.findByText(/Accepted\. Task marked done\./i)).toBeTruthy();
 });

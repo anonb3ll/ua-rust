@@ -1,7 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment } from "react";
 import { dispatchStop } from "./dispatchStop";
+import { NodeRunAnswer } from "./NodeRunAnswer";
 import {
   asText,
   formatDetailFields,
@@ -9,11 +10,14 @@ import {
   isTruthy,
   isValidRunId,
   parseTaskId,
+  resolveNodeItemIdForRun,
   runDetailQuery,
+  runKeys,
   type RunRow,
 } from "./runs";
 
 export function RunDetailPage({ id }: { id: string }) {
+  const client = useQueryClient();
   const trimmed = id.trim();
   const validId = isValidRunId(id);
 
@@ -37,6 +41,7 @@ export function RunDetailPage({ id }: { id: string }) {
   }
 
   const run = detail.data?.run;
+  const nodeItemId = run ? resolveNodeItemIdForRun(run) : null;
 
   return (
     <>
@@ -49,7 +54,12 @@ export function RunDetailPage({ id }: { id: string }) {
             type="button"
             className="btn"
             disabled={detail.isFetching}
-            onClick={() => void detail.refetch()}
+            onClick={() => {
+              void detail.refetch();
+              if (nodeItemId) {
+                void client.invalidateQueries({ queryKey: runKeys.nodeItem(nodeItemId) });
+              }
+            }}
           >
             {detail.isFetching ? "Refreshing…" : "Refresh"}
           </button>
@@ -100,6 +110,9 @@ function RunDetailBody({ run }: { run: RunRow }) {
   const delegationId = asText(run.delegation_id) || asText(delegationObj?.id);
   const taskId = parseTaskId(run.task_id);
   const runCountLabel = formatTaskRunCount(run.task_run_index, run.task_run_count);
+  const nodeItemId = resolveNodeItemIdForRun(run);
+  const harness = asText(run.harness).trim() || null;
+  const showAnswerSection = nodeItemId !== null || kind === "dispatch";
   const fields = formatDetailFields(run);
 
   return (
@@ -163,6 +176,15 @@ function RunDetailBody({ run }: { run: RunRow }) {
           </p>
         )}
       </div>
+
+      {showAnswerSection && (
+        <NodeRunAnswer
+          itemId={nodeItemId}
+          harness={harness}
+          runStatus={status}
+          variant="detail"
+        />
+      )}
 
       <section
         aria-labelledby="fields-h"
