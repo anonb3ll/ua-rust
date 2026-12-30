@@ -23,7 +23,7 @@ export interface Question {
 }
 
 export interface NeedsYouRow {
-  kind: "approval" | "question" | "task";
+  kind: "approval" | "question" | "task" | "plan";
   id: number | string;
   title: string;
   from?: string | null;
@@ -40,6 +40,8 @@ export interface NeedsYouRow {
   reviewer_label?: string | null;
   task_run_index?: number | null;
   task_run_count?: number | null;
+  pending_items?: number | null;
+  total_items?: number | null;
   question?: Question;
 }
 

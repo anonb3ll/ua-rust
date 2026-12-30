@@ -13,6 +13,7 @@ import { useEffect } from "react";
 import { type ActivitySearch, parseActivitySearch, validateActivitySearch } from "./activity";
 import { ActivityPage } from "./ActivityPage";
 import { AgentsPage } from "./AgentsPage";
+import { type AgentsSearch, parseAgentsSearch, validateAgentsSearch } from "./agents";
 import { ApiError, fetchSession, type Session } from "./api";
 import { resetApprovalsCache } from "./approvals";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
@@ -428,7 +429,11 @@ export const delegationDetailRoute = createRoute({
 export const agentsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/agents",
-  component: AgentsPage,
+  validateSearch: (raw: Record<string, unknown>): AgentsSearch => validateAgentsSearch(raw),
+  component: function Agents() {
+    const search = parseAgentsSearch(agentsRoute.useSearch() as Record<string, unknown>);
+    return <AgentsPage search={search} />;
+  },
 });
 
 export const messagesRoute = createRoute({

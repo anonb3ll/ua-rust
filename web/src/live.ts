@@ -20,6 +20,10 @@ export const APPROVAL_CHANNELS = [
 
 export const QUESTION_CHANNELS = ["asked", "answered", "defaulted", "withdrawn"].map((c) => `agent.question.${c}`);
 
+export const PROPOSAL_CHANNELS = ["filed", "item_approved", "item_rejected", "withdrawn"].map(
+  (c) => `agent.work_proposal.${c}`,
+);
+
 /** The task events that can move a task into or out of a person's queue. */
 export const QUEUE_TASK_CHANNELS = ["created", "updated", "claimed", "claim_released", "completed", "deleted"].map(
   (c) => `agent.task.${c}`,
@@ -139,6 +143,7 @@ export function connectNeedsYouLive(client: QueryClient, onState: (s: LiveState)
   const refreshes = [
     { channels: APPROVAL_CHANNELS, queryKey: approvalKeys.all },
     { channels: QUESTION_CHANNELS, queryKey: needsYouKey },
+    { channels: PROPOSAL_CHANNELS, queryKey: needsYouKey },
     { channels: QUEUE_TASK_CHANNELS, queryKey: needsYouKey, settleMs: QUEUE_TASK_SETTLE_MS },
   ];
   const channels = refreshes.flatMap((r) => r.channels).join(",");

@@ -207,6 +207,9 @@ beforeEach(() => {
       if (tool === "coordination_manage" && args.action === "question_list") {
         return Response.json({ questions: [] });
       }
+      if (tool === "coordination_manage" && args.action === "work_proposal_list") {
+        return Response.json({ proposals: [] });
+      }
       if (tool === "message_list") return Response.json({ messages: [], unread: 0 });
       if (tool === "cost_rollup") {
         return Response.json({
