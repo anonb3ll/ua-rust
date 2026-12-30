@@ -1,6 +1,7 @@
 /** Live updates: ledger events tell the page which reads are out of date. */
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { agentsKeys } from "./agents";
 import { approvalKeys, resetApprovalsCache } from "./approvals";
 import { needsYouKey } from "./needsYou";
 import { taskKeys } from "./tasks";
@@ -23,6 +24,17 @@ export const QUESTION_CHANNELS = ["asked", "answered", "defaulted", "withdrawn"]
 export const QUEUE_TASK_CHANNELS = ["created", "updated", "claimed", "claim_released", "completed", "deleted"].map(
   (c) => `agent.task.${c}`,
 );
+
+export const AGENT_SESSION_CHANNELS = ["started", "ended", "reaped", "reopened"].map(
+  (c) => `agent.session.${c}`,
+);
+
+export const AGENT_DISPATCH_CHANNELS = [
+  "agent.dispatch.transition",
+  "agent.workflow.finished",
+] as const;
+
+export const AGENT_NODE_CHANNELS = ["register", "reassign", "forget"].map((c) => `agent.node.${c}`);
 
 /**
  * A burst of events causes one refetch, not one per event. Each refetch is a
@@ -49,6 +61,10 @@ function connectStream(
   client: QueryClient,
   onState: (s: LiveState) => void,
 ): () => void {
+  if (typeof EventSource === "undefined") {
+    onState("offline");
+    return () => {};
+  }
   const source = new EventSource(url);
   const timers = new Map<Refresh, ReturnType<typeof setTimeout>>();
   let dropped = false;
@@ -123,6 +139,25 @@ export function connectNeedsYouLive(client: QueryClient, onState: (s: LiveState)
   return connectStream(`/api/events/stream?channels=${channels}`, refreshes, client, onState);
 }
 
+/** One stream for the Agents screen: debounced invalidation with no polling loop. */
+export function connectAgentsLive(client: QueryClient, onState: (s: LiveState) => void): () => void {
+  const refreshes: Refresh[] = [
+    {
+      channels: [
+        ...AGENT_SESSION_CHANNELS,
+        ...AGENT_DISPATCH_CHANNELS,
+        ...AGENT_NODE_CHANNELS,
+        ...APPROVAL_CHANNELS,
+        ...QUESTION_CHANNELS,
+      ],
+      queryKey: agentsKeys.all,
+    },
+    { channels: QUEUE_TASK_CHANNELS, queryKey: agentsKeys.all, settleMs: QUEUE_TASK_SETTLE_MS },
+  ];
+  const channels = refreshes.flatMap((r) => r.channels).join(",");
+  return connectStream(`/api/events/stream?channels=${channels}`, refreshes, client, onState);
+}
+
 export function useLive(client: QueryClient, enabled = true): LiveState {
   const [state, setState] = useState<LiveState>("connecting");
   useEffect(() => {
@@ -142,5 +177,11 @@ export function useApprovalsLive(client: QueryClient): LiveState {
 export function useNeedsYouLive(client: QueryClient): LiveState {
   const [state, setState] = useState<LiveState>("connecting");
   useEffect(() => connectNeedsYouLive(client, setState), [client]);
+  return state;
+}
+
+export function useAgentsLive(client: QueryClient): LiveState {
+  const [state, setState] = useState<LiveState>("connecting");
+  useEffect(() => connectAgentsLive(client, setState), [client]);
   return state;
 }
