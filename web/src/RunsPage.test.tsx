@@ -13,10 +13,13 @@ import { RunDetailPage } from "./RunDetailPage";
 import {
   formatDetailFields,
   isSecretKey,
+  parseNodeItemIdFromEvidenceRef,
   parseRunsSearch,
   redactValue,
+  resolveNodeItemIdForRun,
   type RunRow,
   type RunsSearch,
+  summarizeNodeReceipt,
   validateRunsSearch,
 } from "./runs";
 import { RunsPage } from "./RunsPage";
@@ -513,4 +516,180 @@ it("displays task run count (run X of Y) distinctly from attempt on RunsPage", a
   };
   openApp("/ui/app/runs");
   expect(await screen.findByText(/run 2 of 3/)).toBeTruthy();
+});
+
+it("parses node item ids strictly and summarizes node receipts", () => {
+  expect(parseNodeItemIdFromEvidenceRef("node:Desktop:nd-e796eb94609d4ad6")).toBe("nd-e796eb94609d4ad6");
+  expect(parseNodeItemIdFromEvidenceRef("node:my-node_1:nd-0123456789abcdef")).toBe("nd-0123456789abcdef");
+  expect(parseNodeItemIdFromEvidenceRef("pr#2@new-r2")).toBeNull();
+  expect(parseNodeItemIdFromEvidenceRef("node:Desktop:nd-SHORT")).toBeNull();
+  expect(parseNodeItemIdFromEvidenceRef(null)).toBeNull();
+
+  expect(
+    resolveNodeItemIdForRun({ kind: "dispatch", run_id: "run-1", evidence_ref: "node:Desktop:nd-e796eb94609d4ad6" }),
+  ).toBe("nd-e796eb94609d4ad6");
+  expect(resolveNodeItemIdForRun({ kind: "node", run_id: "nd-0123456789abcdef", evidence_ref: null })).toBe(
+    "nd-0123456789abcdef",
+  );
+  expect(resolveNodeItemIdForRun({ kind: "dispatch", run_id: "run-1", evidence_ref: "abc123" })).toBeNull();
+
+  const empty = summarizeNodeReceipt({
+    item_id: "nd-e796eb94609d4ad6",
+    status: "finished",
+    receipt: { status: "finished", text: "   ", exit_code: 0, files_modified: [], truncated: false },
+  });
+  expect(empty.hasReceipt).toBe(true);
+  expect(empty.hasAnswer).toBe(false);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.filesChangedCount).toBe(0);
+  expect(empty.truncated).toBe(false);
+
+  const running = summarizeNodeReceipt({
+    item_id: "nd-e796eb94609d4ad6",
+    status: "claimed",
+    receipt: null,
+  });
+  expect(running.hasReceipt).toBe(false);
+  expect(running.inProgress).toBe(true);
+});
+
+it("shows the node receipt answer on RunDetailPage for node-backed dispatch runs and refetches on Refresh", async () => {
+  let receiptText = "<b>escaped</b>\nCompleted step 1.";
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "dispatch",
+            status: "finished",
+            outcome: "finished",
+            ended_at: "2026-12-30T16:25:00Z",
+            evidence_ref: "node:Desktop:nd-e796eb94609d4ad6",
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items" && args.item_id === "nd-e796eb94609d4ad6") {
+      return [
+        200,
+        {
+          item: {
+            item_id: "nd-e796eb94609d4ad6",
+            node: "Desktop",
+            agent: "builder-1",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: receiptText,
+              exit_code: 0,
+              files_modified: ["README.md"],
+              truncated: false,
+            },
+          },
+        },
+      ];
+    }
+    return [404, { message: "unexpected tool" }];
+  };
+
+  openApp("/ui/app/runs/run-3480-1");
+  const answerRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(await within(answerRegion).findByText("exit code 0")).toBeTruthy();
+  expect(within(answerRegion).getByText("1 file changed")).toBeTruthy();
+  expect(answerRegion.querySelector("pre")!.textContent).toBe("<b>escaped</b>\nCompleted step 1.");
+  expect(answerRegion.querySelector("b")).toBeNull();
+
+  receiptText = "Updated receipt text.";
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(answerRegion.querySelector("pre")!.textContent).toBe("Updated receipt text."));
+  expect(calls.filter((c) => c.tool === "node_items")).toHaveLength(2);
+});
+
+it("shows empty-answer notice, refusal notice, and local-harness notice cleanly on RunDetailPage", async () => {
+  // 1. Empty answer on a node run
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "node",
+            status: "finished",
+            outcome: "finished",
+            evidence_ref: "node:Desktop:nd-e796eb94609d4ad6",
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items") {
+      return [
+        200,
+        {
+          item: {
+            item_id: "nd-e796eb94609d4ad6",
+            status: "finished",
+            receipt: { status: "finished", text: "", exit_code: 0, files_modified: [], truncated: false },
+          },
+        },
+      ];
+    }
+    return [404, { message: "unexpected" }];
+  };
+  openApp("/ui/app/runs/nd-e796eb94609d4ad6");
+  const emptyRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(await within(emptyRegion).findByText("This run finished without an answer.")).toBeTruthy();
+  expect(within(emptyRegion).getByText("exit code 0")).toBeTruthy();
+  expect(within(emptyRegion).getByText("0 files changed")).toBeTruthy();
+
+  // 2. node_items refused (404/403)
+  cleanup();
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "dispatch",
+            status: "finished",
+            evidence_ref: "node:Desktop:nd-0123456789abcdef",
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items") {
+      return [404, { message: "no node item nd-0123456789abcdef visible to you" }];
+    }
+    return [404, { message: "unexpected" }];
+  };
+  openApp("/ui/app/runs/run-hidden-1");
+  const deniedRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect((await within(deniedRegion).findByRole("alert")).textContent).toContain(
+    "no node item nd-0123456789abcdef visible to you",
+  );
+  expect(screen.getByRole("region", { name: "Details" })).toBeTruthy();
+
+  // 3. Local harness dispatch run (does not call node_items)
+  cleanup();
+  calls = [];
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "dispatch",
+            status: "finished",
+            harness: "codex",
+            evidence_ref: "commit-abc123",
+          }),
+        },
+      ];
+    }
+    return [404, { message: "unexpected" }];
+  };
+  openApp("/ui/app/runs/run-local-1");
+  const localRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(within(localRegion).getByText(/local harness run \(codex\)/i)).toBeTruthy();
+  expect(calls.map((c) => c.tool)).toEqual(["run_get"]);
 });
