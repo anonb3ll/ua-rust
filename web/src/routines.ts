@@ -2,7 +2,7 @@
 import { queryOptions } from "@tanstack/react-query";
 import { callTool } from "./api";
 
-/** Matches `RECENT_FIRES` in `crates/ua-server/src/ui/runs.rs`. */
+/** Number of newest fire receipts requested per routine. */
 export const RECENT_FIRES = 5;
 
 export interface RoutineFireRow {

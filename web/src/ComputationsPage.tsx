@@ -110,9 +110,6 @@ export function ComputationsPage({
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/computations" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

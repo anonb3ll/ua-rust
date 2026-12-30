@@ -98,7 +98,7 @@ export function formatMicroUsd(microusd: number | bigint | string | null | undef
   return `$${microusdDecimalString(value)}`;
 }
 
-/** Match `encode_query_val` in `crates/ua-server/src/ui/costs.rs`. */
+/** Percent-encode a query parameter value using RFC 3986 unreserved characters. */
 export function encodeQueryVal(s: string): string {
   return encodeURIComponent(s).replace(
     /[!'()*]/g,
@@ -146,7 +146,7 @@ export function costRollupArgs(search: CostsSearch): Record<string, unknown> {
   return args;
 }
 
-/** Format a group's display label matching `CostGroupRow::from_value` in `ui/costs.rs`. */
+/** Format a cost rollup group's display label. */
 export function costGroupLabel(row: CostGroupRaw): string {
   const key = asText(row.key);
   const agentLabel = asText(row.agent_label);

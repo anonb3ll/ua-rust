@@ -1,4 +1,4 @@
-//! Read-only `/api/costs` JSON endpoint and `/ui/costs` Control Center page
+//! Read-only `/api/costs` JSON endpoint and `/ui/costs` legacy redirect
 //! (`docs/cost-ledger.md` §10, slice S4, task #3080).
 
 use std::sync::Arc;
@@ -139,19 +139,12 @@ async fn api_costs_and_ui_costs_enforce_auth_and_scope_and_group_by_session() {
     let bad = send(&app, "/api/costs?group_by=bogus", Some(OPERATOR_TOKEN)).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    // Server-rendered UI `/ui/costs?group_by=session` shows exact USD, session keys, and JSON link.
-    let ui_op = send(&app, "/ui/costs?group_by=session", Some(OPERATOR_TOKEN)).await;
-    assert_eq!(ui_op.status(), StatusCode::OK);
-    let html_op = body_text(ui_op).await;
-    assert!(html_op.contains("$0.0125"), "{html_op}");
-    assert!(html_op.contains("sess-alpha"), "{html_op}");
-    assert!(html_op.contains("sess-beta"), "{html_op}");
-    assert!(html_op.contains("/api/costs?group_by=session"), "{html_op}");
-
-    // Non-operator `/ui/costs` never sees builder-b's session.
-    let ui_a = send(&app, "/ui/costs?group_by=session", Some(BUILDER_A_TOKEN)).await;
-    assert_eq!(ui_a.status(), StatusCode::OK);
-    let html_a = body_text(ui_a).await;
-    assert!(html_a.contains("sess-alpha"), "{html_a}");
-    assert!(!html_a.contains("sess-beta"), "{html_a}");
+    // Legacy classic `/ui/costs?group_by=session` redirects 302 to React `/ui/app/costs?group_by=session`
+    // (preserving query parameters and `Vary: HX-Request`) for both operator and non-operator callers.
+    for token in [OPERATOR_TOKEN, BUILDER_A_TOKEN] {
+        let ui_resp = send(&app, "/ui/costs?group_by=session", Some(token)).await;
+        assert_eq!(ui_resp.status(), StatusCode::FOUND);
+        assert_eq!(ui_resp.headers()[header::LOCATION], "/ui/app/costs?group_by=session");
+        assert_eq!(ui_resp.headers()[header::VARY], "HX-Request");
+    }
 }
