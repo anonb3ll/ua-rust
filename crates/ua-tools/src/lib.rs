@@ -602,6 +602,10 @@ pub fn schema_parts() -> Vec<Part> {
     // Files indexed without the parts that have a syntax error
     // (`code.v7.partial`, `docs/code-intelligence.md`, task #3459). One column.
     parts.push(families::code::V7_SCHEMA.into());
+    // Per-run review-on-finish opt-in, explicit verified reviewer, and exact
+    // pending-review run/generation binding (`dispatch.v8.review_on_finish`,
+    // task #3468 A4). Additive nullable/defaulted columns only.
+    parts.push(ua_store::task_review::TASK_REVIEW_PART.into());
     parts
 }
 

@@ -52,6 +52,19 @@ export interface Task {
   waiting_on: string | null;
 }
 
+export interface PendingReviewRun {
+  run_id: string;
+  agent: string;
+  state: string;
+  evidence_ref: string | null;
+  reviewer_label: string | null;
+  attempt: number;
+  fence: number;
+  ended_at: string | null;
+  task_run_index: number;
+  task_run_count: number;
+}
+
 /** Full task row returned by `platform_object_get({ kind: "task", id })`. */
 export interface TaskRecord {
   id: number;
@@ -76,6 +89,9 @@ export interface TaskRecord {
   updated_at: string;
   completed_at: string | null;
   untrusted: boolean | number;
+  waiting_review_run_id?: string | null;
+  review_generation?: number | null;
+  pending_review_run?: PendingReviewRun | null;
 }
 
 export interface TaskObjectResponse {

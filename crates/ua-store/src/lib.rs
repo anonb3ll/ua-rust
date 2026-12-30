@@ -69,6 +69,7 @@ pub mod sync_guard;
 pub mod task_comments;
 pub mod task_dependencies;
 pub mod task_reads;
+pub mod task_review;
 pub mod tool_calls;
 pub mod tool_outputs;
 pub mod workflows;

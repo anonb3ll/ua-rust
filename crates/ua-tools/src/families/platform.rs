@@ -647,6 +647,26 @@ fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaR
         // Without the reference ids either (slice I5b).
         "task" => org_row(c, "SELECT * FROM tasks WHERE id = ?1 AND org_id = ?2", id, &caller.org_id)?.map(|mut t| {
             drop_reference_ids("tasks", &mut t);
+            if t.get("status").and_then(Value::as_str) == Some("waiting_review")
+                && let Some(run_id) = t.get("waiting_review_run_id").and_then(Value::as_str)
+                && let Ok(Some(pr)) = ua_store::task_review::pending_review_run(c, &caller.org_id, run_id)
+            {
+                t.insert(
+                    "pending_review_run".into(),
+                    json!({
+                        "run_id": pr.run_id,
+                        "agent": pr.agent_label,
+                        "state": pr.state,
+                        "evidence_ref": pr.evidence_ref,
+                        "reviewer_label": pr.reviewer_label,
+                        "attempt": pr.attempt,
+                        "fence": pr.fence,
+                        "ended_at": pr.ended_at,
+                        "task_run_index": pr.task_run_index,
+                        "task_run_count": pr.task_run_count,
+                    }),
+                );
+            }
             Value::Object(t)
         }),
         "run" => runs::read_one(hub, caller, c, id)?,

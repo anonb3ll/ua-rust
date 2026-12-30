@@ -33,7 +33,34 @@ export interface NeedsYouRow {
   minutes?: number | null;
   created_at: string;
   link: string;
+  status?: string | null;
+  evidence_ref?: string | null;
+  waiting_review_run_id?: string | null;
+  review_generation?: number | null;
+  reviewer_label?: string | null;
+  task_run_index?: number | null;
+  task_run_count?: number | null;
   question?: Question;
+}
+
+export interface TaskReviewAcceptResult {
+  ok: boolean;
+  task_id: number;
+  run_id: string;
+  status: string;
+  review_generation: number;
+  completed_at: string;
+}
+
+export interface TaskReviewSendBackResult {
+  ok: boolean;
+  task_id: number;
+  run_id: string;
+  status: string;
+  review_generation: number;
+  next_owner: string;
+  comment_id: number;
+  message_id: string;
 }
 
 export interface NeedsYouSource {
@@ -86,4 +113,27 @@ export function answerQuestion(vars: { id: string; option?: string; text?: strin
   const text = vars.text?.trim();
   if (text) params.text = text;
   return callTool<AnswerResult>("coordination_manage", { action: "question_answer", params });
+}
+
+export function acceptTaskReview(vars: {
+  task_id: number;
+  run_id: string;
+  review_generation: number;
+}): Promise<TaskReviewAcceptResult> {
+  return callTool<TaskReviewAcceptResult>("coordination_manage", {
+    action: "task_review_accept",
+    params: vars,
+  });
+}
+
+export function sendBackTaskReview(vars: {
+  task_id: number;
+  run_id: string;
+  review_generation: number;
+  note: string;
+}): Promise<TaskReviewSendBackResult> {
+  return callTool<TaskReviewSendBackResult>("coordination_manage", {
+    action: "task_review_send_back",
+    params: vars,
+  });
 }

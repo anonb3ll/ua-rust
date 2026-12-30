@@ -4,6 +4,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { dispatchStop } from "./dispatchStop";
 import {
   asText,
+  formatTaskRunCount,
   isTruthy,
   parseRunsSearch,
   parseTaskId,
@@ -188,6 +189,11 @@ export function RunsPage({
                             <Link to="/work" search={{ task: taskId }}>
                               #{taskId}
                             </Link>
+                          )}
+                          {formatTaskRunCount(r.task_run_index, r.task_run_count) && (
+                            <span className="ml-1.5 text-xs text-muted">
+                              ({formatTaskRunCount(r.task_run_index, r.task_run_count)})
+                            </span>
                           )}
                         </td>
                         <td className="px-3 py-2 text-muted">

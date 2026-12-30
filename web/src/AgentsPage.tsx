@@ -892,6 +892,7 @@ function AgentStartPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () =
         agent: agent.label,
         node: nodeInfo.node,
         backend: selectedBackend,
+        review_on_finish: true,
       };
       const trimmedPrompt = customPrompt.trim();
       if (trimmedPrompt) args.prompt = trimmedPrompt;

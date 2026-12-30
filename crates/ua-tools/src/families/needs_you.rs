@@ -155,20 +155,62 @@ fn question_rows(c: &Connection, org: &str, limit: i64) -> UaResult<Source> {
 }
 
 fn task_rows(c: &Connection, caller: &Caller, limit: i64) -> UaResult<Source> {
+    // Resolve the caller's verified active `users.id` once so both Control
+    // Center person sessions (`person_user_id`) and bearer-token humans
+    // (`ActorKind::Human`) match `reviewer_user_id` strictly by immutable
+    // user id rather than mutable `tasks.next_owner`.
+    let caller_uid: Option<String> = if let Some(uid) = ua_org::authz::person_user_id(caller) {
+        Some(uid.to_string())
+    } else if ua_org::authz::person(caller) {
+        ua_store::people::membership_by_name(c, &caller.org_id, &caller.label)?
+            .filter(|m| m.user_active && m.org_active)
+            .map(|m| m.user_id)
+    } else {
+        None
+    };
     let mine: Vec<_> = ua_store::task_reads::unfinished_with_owner_or_operator_lane(c, &caller.org_id)?
         .into_iter()
-        .filter(|t| t.operator_only || t.next_owner.as_deref() == Some(caller.label.as_str()))
+        .filter(|t| {
+            // `#3468` A4: when a task is in `waiting_review` for an explicit
+            // verified reviewer (`reviewer_user_id`), surface it ONLY to that
+            // recorded reviewer — never to the worker or another human.
+            if t.status == "waiting_review" && t.reviewer_user_id.is_some() {
+                return caller_uid.is_some() && t.reviewer_user_id == caller_uid;
+            }
+            t.operator_only || t.next_owner.as_deref() == Some(caller.label.as_str())
+        })
         .collect();
     let total = mine.len() as i64;
-    let rows = mine
+    let slice: Vec<_> = mine.into_iter().take(limit as usize).collect();
+    let review_run_ids: Vec<&str> = slice
+        .iter()
+        .filter(|t| t.status == "waiting_review")
+        .filter_map(|t| t.waiting_review_run_id.as_deref())
+        .collect();
+    let run_counts = ua_store::task_review::task_run_counts(c, &caller.org_id, &review_run_ids)?;
+    let rows = slice
         .into_iter()
-        .take(limit as usize)
         .map(|t| {
+            let is_pending_review = t.status == "waiting_review" && t.waiting_review_run_id.is_some();
+            let (task_run_index, task_run_count) = if is_pending_review {
+                t.waiting_review_run_id
+                    .as_deref()
+                    .and_then(|rid| run_counts.get(rid).copied())
+                    .map(|(i, n)| (Some(i), Some(n)))
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+            let effective_evidence = if is_pending_review {
+                t.pending_run_evidence_ref.as_deref().or(t.evidence_ref.as_deref())
+            } else {
+                t.evidence_ref.as_deref()
+            };
             let mut v = json!({
                 "kind": "task",
                 "id": t.id,
                 "title": t.title,
-                "from": null,
+                "from": if is_pending_review { t.pending_run_agent } else { None },
                 "why": t.waiting_on,
                 "recommendation": null,
                 "blocks": null,
@@ -178,6 +220,12 @@ fn task_rows(c: &Connection, caller: &Caller, limit: i64) -> UaResult<Source> {
                 "status": t.status,
                 "next_owner": t.next_owner,
                 "operator_only": t.operator_only,
+                "evidence_ref": effective_evidence,
+                "waiting_review_run_id": if is_pending_review { t.waiting_review_run_id } else { None },
+                "review_generation": if is_pending_review { Some(t.review_generation) } else { None },
+                "reviewer_label": if is_pending_review { t.reviewer_label } else { None },
+                "task_run_index": task_run_index,
+                "task_run_count": task_run_count,
             });
             mark_untrusted(&mut v, "task", None);
             v

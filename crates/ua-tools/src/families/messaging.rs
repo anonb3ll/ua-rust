@@ -305,6 +305,8 @@ pub const COORDINATION_ACTIONS: &[&str] = &[
     "task_hold",
     "task_hold_get",
     "task_holds",
+    "task_review_accept",
+    "task_review_send_back",
     "task_workflow_get",
     "task_workflow_set",
     "team_list",
@@ -494,7 +496,7 @@ pub(super) fn require_mailbox(caller: &ua_core::Caller) -> UaResult<()> {
 
 /// The caller as the mailbox sees it.
 #[derive(Debug, Clone)]
-struct Viewer {
+pub(crate) struct Viewer {
     /// Verified label; `None` for an unverified or in-process caller.
     identity: Option<String>,
     /// May read every mailbox: unverified local callers, humans and the
@@ -558,6 +560,32 @@ impl Viewer {
             identity,
             unrestricted,
             own_local,
+            local_label: ctx.caller.label.clone(),
+            humans: cfg.human_identities.clone(),
+            org: ctx.caller.org_id.clone(),
+        })
+    }
+    /// Construct a [`Viewer`] for a verified person caller (`ActorKind::Human`
+    /// or `ActorKind::Person`) used strictly by atomic review decisions
+    /// (`#3468` `task_review_send_back`) after active-membership verification.
+    /// Does not weaken `require_mailbox` for ordinary mailbox tools.
+    fn for_verified_person(ctx: &ToolCtx) -> UaResult<Self> {
+        if !ua_org::authz::person(&ctx.caller) {
+            return Err(UaError::denied(
+                "human_required",
+                "only a verified person may send a task-review message",
+            ));
+        }
+        let identity = Some(ctx.caller.label.clone());
+        let cfg = ctx.hub.cfg();
+        let (pair_kind, pair_id) = ctx.caller.actor_pair(&ctx.caller.label);
+        Ok(Self {
+            sender_pair: (pair_kind, pair_id.map(str::to_string)),
+            agent_principal_id: None,
+            sender_kind: Some("person"),
+            identity,
+            unrestricted: may_read_all_mail(cfg, &ctx.caller),
+            own_local: None,
             local_label: ctx.caller.label.clone(),
             humans: cfg.human_identities.clone(),
             org: ctx.caller.org_id.clone(),
@@ -1961,6 +1989,24 @@ fn mailbox_event(
 /// given, else label mail. `message_id` is the service's client id: a retry
 /// under it returns the first result. The result's `message_id` is the hub's.
 #[allow(clippy::too_many_arguments)]
+/// Resolve [`Viewer`] for a verified person caller (`ActorKind::Human` or
+/// `ActorKind::Person`) so `#3468` atomic Send back can deliver person-sent
+/// `request` messages inside an existing write transaction.
+pub(crate) fn viewer_for_verified_person(ctx: &ToolCtx) -> UaResult<Viewer> {
+    Viewer::for_verified_person(ctx)
+}
+
+/// Deliver a message using a pre-resolved [`Viewer`] inside an existing
+/// [`WriteTx`].
+pub(crate) fn send_with_viewer_in_tx(
+    tx: &mut WriteTx<'_>,
+    viewer: &Viewer,
+    args: SendArgs,
+    minimize_body: bool,
+) -> UaResult<Value> {
+    send(tx, viewer, args, None, minimize_body)
+}
+
 pub(crate) fn send_system(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -2199,6 +2245,12 @@ async fn coordination_manage(ctx: ToolCtx, a: CoordinationArgs) -> UaResult<Valu
         "task_holds" => governance::task_holds(ctx, action_params(action, params)?).await,
         "task_hold_get" => governance::task_hold_get(ctx, action_params(action, params)?).await,
         "task_claim_release" => governance::task_claim_release(ctx, action_params(action, params)?).await,
+        "task_review_accept" => {
+            super::tasks::review::task_review_accept(ctx, action_params(action, params)?).await
+        }
+        "task_review_send_back" => {
+            super::tasks::review::task_review_send_back(ctx, action_params(action, params)?).await
+        }
         "project_repo_bind" => governance::project_repo_bind(ctx, action_params(action, params)?).await,
         "project_repo_unbind" => governance::project_repo_unbind(ctx, action_params(action, params)?).await,
         "project_repo_get" => governance::project_repo_get(ctx, action_params(action, params)?).await,

@@ -415,7 +415,7 @@ fn opt_text(v: Option<String>) -> Sql {
     v.map(Sql::Text).unwrap_or(Sql::Null)
 }
 
-fn require_completion(tx: &rusqlite::Connection, org: &str, id: i64, notes: &str) -> UaResult<()> {
+pub(crate) fn require_completion(tx: &rusqlite::Connection, org: &str, id: i64, notes: &str) -> UaResult<()> {
     if has_marker(notes, PROJECT_SPEC_MARKER) {
         let r = rollup(tx, org, id)?;
         if r["complete"] != json!(true) {

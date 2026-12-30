@@ -695,6 +695,18 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int), ("actor", Actor)],
     ),
     export("agent.task.completed", &[("task_id", Int), ("actor", Actor)]),
+    export(
+        "agent.task.review_sent_back",
+        &[
+            ("task_id", Int),
+            ("run_id", Id),
+            ("review_generation", Int),
+            ("recipient", Label),
+            ("comment_id", Int),
+            ("message_id", Id),
+            ("actor", Actor),
+        ],
+    ),
     // Who was assigned a task and who took it (`ua-tools/src/families/delegation.rs`,
     // `ua-tools/src/families/tasks/write.rs`): ids, agent labels, a lease and a claim counter.
     // No row holds the assignment text (`task_spec`), and the other delegation events

@@ -487,11 +487,25 @@ fn attach_links(c: &Connection, org: &str, rows: &mut [Value]) -> UaResult<()> {
     let mut item_ids = ids_of(rows, "node");
     item_ids.extend(items_by_session.values().flatten().map(|(id, _)| id.clone()));
     let node_events = events_by(c, node_queue::CHANNEL, "item_id", &item_ids)?;
+    let dispatch_ids = ids_of(rows, "dispatch");
+    let dispatch_id_refs: Vec<&str> = dispatch_ids.iter().map(String::as_str).collect();
+    let run_counts = ua_store::task_review::task_run_counts(c, org, &dispatch_id_refs)?;
+    let review_cfgs = ua_store::task_review::run_review_configs(c, org, &dispatch_id_refs)?;
 
     for row in rows.iter_mut() {
         let id = row["run_id"].as_str().unwrap_or_default().to_string();
         let ulids: Vec<String> = match row["kind"].as_str() {
-            Some("dispatch") => transitions.get(&id).cloned().unwrap_or_default(),
+            Some("dispatch") => {
+                if let Some(&(idx, count)) = run_counts.get(&id) {
+                    row["task_run_index"] = json!(idx);
+                    row["task_run_count"] = json!(count);
+                }
+                if let Some(cfg) = review_cfgs.get(&id) {
+                    row["review_on_finish"] = json!(cfg.review_on_finish);
+                    row["reviewer_label"] = json!(cfg.reviewer_label);
+                }
+                transitions.get(&id).cloned().unwrap_or_default()
+            }
             Some("workflow") => finished.get(&id).cloned().unwrap_or_default(),
             Some("node") => node_events.get(&id).cloned().unwrap_or_default(),
             Some("session") => {

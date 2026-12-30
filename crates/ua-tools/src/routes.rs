@@ -267,6 +267,8 @@ pub const MANAGERS: &[Manager] = &[
             ("task_hold", Own),
             ("task_hold_get", Own),
             ("task_holds", Own),
+            ("task_review_accept", Own),
+            ("task_review_send_back", Own),
             ("task_workflow_get", Own),
             ("task_workflow_set", Own),
             ("team_list", Refused),

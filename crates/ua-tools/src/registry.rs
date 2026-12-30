@@ -724,6 +724,12 @@ fn current_call_depth() -> usize {
     CALL_DEPTH.try_with(|d| *d).unwrap_or(0)
 }
 
+/// True when executing inside a nested tool call (`depth > 1`, since a direct
+/// top-level handler runs with `CALL_DEPTH == 1`).
+pub(crate) fn is_nested_call() -> bool {
+    current_call_depth() > 1
+}
+
 /// Scope `CALL_DEPTH` (`depth + 1`) around a tool handler, preserving the
 /// ephemeral `#3467` direct-browser self-approval capability at `depth == 0`
 /// (so both direct `approval_resolve` and `coordination_manage(action="needs_you")`

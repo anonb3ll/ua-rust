@@ -5,6 +5,7 @@ import { dispatchStop } from "./dispatchStop";
 import {
   asText,
   formatDetailFields,
+  formatTaskRunCount,
   isTruthy,
   isValidRunId,
   parseTaskId,
@@ -98,6 +99,7 @@ function RunDetailBody({ run }: { run: RunRow }) {
       : null;
   const delegationId = asText(run.delegation_id) || asText(delegationObj?.id);
   const taskId = parseTaskId(run.task_id);
+  const runCountLabel = formatTaskRunCount(run.task_run_index, run.task_run_count);
   const fields = formatDetailFields(run);
 
   return (
@@ -108,6 +110,7 @@ function RunDetailBody({ run }: { run: RunRow }) {
       <p className="mt-2 flex flex-wrap items-center gap-1.5 text-sm">
         <span className="chip">{kind}</span>
         <span className="chip">{status}</span>
+        {runCountLabel && <span className="chip">{runCountLabel}</span>}
         {stop && (
           <span className={stop.confirmed ? "chip chip-ok" : "chip chip-warn"}>{stop.label}</span>
         )}

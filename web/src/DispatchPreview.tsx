@@ -33,6 +33,9 @@ export function DispatchPreview({ approval }: { approval: DispatchApproval }) {
   const bytes = new TextEncoder().encode(prompt).length;
   if (prompt_source === "task" && p.prompt_bytes !== bytes) return null;
 
+  const reviewOnFinish = p.review_on_finish === true;
+  const reviewerLabel = present(p.reviewer_label) ? p.reviewer_label.trim() : null;
+
   return (
     <section aria-label="Node dispatch" className="min-w-0 rounded-md border border-line p-4 text-sm">
       <h2 className="font-semibold">Node dispatch</h2>
@@ -51,6 +54,14 @@ export function DispatchPreview({ approval }: { approval: DispatchApproval }) {
         <dd className="font-mono whitespace-pre-wrap">{node_cwd}</dd>
         <dt>Time limit</dt>
         <dd>{node_timeout_s} s</dd>
+        {reviewOnFinish && (
+          <>
+            <dt>On finish</dt>
+            <dd>
+              Waits for review{reviewerLabel ? ` by ${reviewerLabel}` : ""} (accept or send back)
+            </dd>
+          </>
+        )}
       </dl>
       <h3 className="mt-4 font-medium">
         {prompt_source === "task" ? "Prompt from task" : "Supplied prompt"}
