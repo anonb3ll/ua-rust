@@ -11,6 +11,7 @@
 //! serving lock on the database first.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,9 @@ pub const ORGANIZATION_LIMITED: &str = "organization_limited";
 /// hub cannot enforce them.
 pub const ORGANIZATION_LIMITS_UNAVAILABLE: &str = "organization_limits_unavailable";
 
-/// Tokens are counted in thousandths so a refill never loses a fraction.
-const MILLI: u64 = 1_000;
+/// One token, counted in billionths: a rate of one per second is one unit per
+/// nanosecond, so a refill is exact whatever the time between two calls.
+const TOKEN: u64 = 1_000_000_000;
 
 /// The largest rate, burst or slot count a ceiling may name.
 pub const MAX_CEILING: u32 = 1_000_000;
@@ -210,8 +212,9 @@ impl Clock for SystemClock {
 
 #[derive(Default)]
 struct Bucket {
-    request_milli: u64,
-    write_milli: u64,
+    /// Requests and writes left, in units of 1/[`TOKEN`].
+    requests: u64,
+    write_tokens: u64,
     refilled_at: Duration,
     calls: u32,
     writes: u32,
@@ -223,21 +226,24 @@ impl Bucket {
     /// clamps to a burst that a reload lowered.
     fn refill(&mut self, now: Duration, c: &Ceilings) {
         let elapsed = now.saturating_sub(self.refilled_at);
-        self.refilled_at = now;
-        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        // Never back: time already credited must not be credited again.
+        self.refilled_at = self.refilled_at.max(now);
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         let add = |have: u64, per_second: u32, burst: u32| {
-            // MILLI tokens per token and 1,000 ms per second cancel out.
-            have.saturating_add(ms.saturating_mul(u64::from(per_second))).min(u64::from(burst) * MILLI)
+            // TOKEN units per token and as many nanoseconds per second cancel out.
+            have.saturating_add(ns.saturating_mul(u64::from(per_second))).min(u64::from(burst) * TOKEN)
         };
-        self.request_milli = add(self.request_milli, c.requests_per_second, c.request_burst);
-        self.write_milli = add(self.write_milli, c.writes_per_second, c.write_burst);
+        self.requests = add(self.requests, c.requests_per_second, c.request_burst);
+        self.write_tokens = add(self.write_tokens, c.writes_per_second, c.write_burst);
     }
 }
 
-/// Whole seconds until one token is available, rounded up, at least 1.
-fn seconds_until_token(have_milli: u64, per_second: u32) -> u64 {
-    let short = MILLI.saturating_sub(have_milli);
-    short.div_ceil(u64::from(per_second) * MILLI).max(1)
+/// Whole seconds until one token is available, rounded up, at least 1. No
+/// rate is below one a second, so this is 1 for every budget, and a call that
+/// is short of two waits no longer than for one.
+fn seconds_until_token(have: u64, per_second: u32) -> u64 {
+    let short = TOKEN.saturating_sub(have);
+    short.div_ceil(u64::from(per_second) * TOKEN).max(1)
 }
 
 struct State {
@@ -268,9 +274,9 @@ pub struct Controller {
     inner: Arc<Inner>,
 }
 
-/// What a permit was issued for. The operation is kept for `Debug` only: one
-/// request holds one permit, and the calls its caller makes inside it ride on
-/// that permit whatever they are named (see [`Permit::covers`]).
+/// What a permit was issued for. The operation does not decide what it
+/// covers: one request holds one permit, and the calls its caller makes inside
+/// it ride on that permit whatever they are named (see [`Permit::covers`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Binding {
     org_id: String,
@@ -287,6 +293,8 @@ struct Binding {
 pub struct Permit {
     inner: Arc<Inner>,
     binding: Binding,
+    /// The slot is back, by [`Permit::release`] or by the drop.
+    released: AtomicBool,
 }
 
 impl std::fmt::Debug for Permit {
@@ -297,6 +305,17 @@ impl std::fmt::Debug for Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Permit {
+    /// Return the slot now, whoever still shares the permit, which covers
+    /// nothing from here on: for work that is done and only waits.
+    pub(crate) fn release(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let mut state = self.inner.lock();
         if let Some(bucket) = state.buckets.get_mut(&self.binding.org_id) {
             bucket.calls = bucket.calls.saturating_sub(1);
@@ -305,15 +324,20 @@ impl Drop for Permit {
             }
         }
     }
-}
 
-impl Permit {
+    /// Whether this permit was issued for `operation`, and not for a request
+    /// that `operation` is a part of.
+    pub(crate) fn is_for(&self, operation: &str) -> bool {
+        self.binding.operation == operation
+    }
+
     /// Whether a call by `caller` inside the work this permit was taken for
     /// needs no permit of its own: `controller` issued it, to the same
-    /// organization, label and verified principal, and it holds at least as
-    /// much. A read permit never covers a write.
+    /// organization, label and verified principal, it holds at least as much
+    /// and its slot is not released. A read permit never covers a write.
     pub fn covers(&self, controller: &Controller, caller: &Caller, work: Work) -> bool {
         Arc::ptr_eq(&self.inner, &controller.inner)
+            && !self.released.load(Ordering::SeqCst)
             && self.binding.org_id == caller.org_id
             && self.binding.label == caller.label
             && self.binding.principal == principal_of(caller)
@@ -376,8 +400,9 @@ impl Controller {
     /// the matching slots, or refuse without debiting anything. Never
     /// waits. The organization comes from the verified caller only.
     pub fn try_acquire(&self, caller: &Caller, operation: &str, work: Work) -> Result<Permit, Refusal> {
-        let now = self.inner.clock.now();
         let mut guard = self.inner.lock();
+        // Read under the lock, so refills see time in the order they run.
+        let now = self.inner.clock.now();
         let state = &mut *guard;
         let ceilings = state.settings.effective(&caller.org_id);
         if !state.buckets.contains_key(&caller.org_id) {
@@ -392,13 +417,10 @@ impl Controller {
         };
         bucket.refill(now, &ceilings);
         let write = work == Work::Write;
-        let refusal = if bucket.request_milli < MILLI {
-            Some((
-                Resource::Requests,
-                seconds_until_token(bucket.request_milli, ceilings.requests_per_second),
-            ))
-        } else if write && bucket.write_milli < MILLI {
-            Some((Resource::Writes, seconds_until_token(bucket.write_milli, ceilings.writes_per_second)))
+        let refusal = if bucket.requests < TOKEN {
+            Some((Resource::Requests, seconds_until_token(bucket.requests, ceilings.requests_per_second)))
+        } else if write && bucket.write_tokens < TOKEN {
+            Some((Resource::Writes, seconds_until_token(bucket.write_tokens, ceilings.writes_per_second)))
         } else if bucket.calls >= ceilings.in_flight {
             Some((Resource::InFlight, 1))
         } else if write && bucket.writes >= ceilings.writes_in_flight {
@@ -411,10 +433,10 @@ impl Controller {
             *count = count.saturating_add(1);
             return Err(Refusal { resource, retry_after_seconds });
         }
-        bucket.request_milli -= MILLI;
+        bucket.requests -= TOKEN;
         bucket.calls += 1;
         if write {
-            bucket.write_milli -= MILLI;
+            bucket.write_tokens -= TOKEN;
             bucket.writes += 1;
         }
         Ok(Permit {
@@ -426,6 +448,7 @@ impl Controller {
                 operation: operation.to_string(),
                 work,
             },
+            released: AtomicBool::new(false),
         })
     }
 
@@ -448,22 +471,28 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{OnceLock, Weak};
     use ua_core::ActorKind;
     use ua_core::identity::Transport;
 
+    /// Microseconds, moved only by a test.
     #[derive(Default)]
     struct FakeClock(AtomicU64);
 
     impl FakeClock {
         fn advance_ms(&self, ms: u64) {
-            self.0.fetch_add(ms, Ordering::SeqCst);
+            self.advance_us(ms * 1_000);
+        }
+
+        fn advance_us(&self, us: u64) {
+            self.0.fetch_add(us, Ordering::SeqCst);
         }
     }
 
     impl Clock for FakeClock {
         fn now(&self) -> Duration {
-            Duration::from_millis(self.0.load(Ordering::SeqCst))
+            Duration::from_micros(self.0.load(Ordering::SeqCst))
         }
     }
 
@@ -490,7 +519,7 @@ mod tests {
 
     fn controller(settings: Settings) -> (Controller, Arc<FakeClock>) {
         // A clock far from its origin: a bucket must still start empty.
-        let clock = Arc::new(FakeClock(AtomicU64::new(86_400_000)));
+        let clock = Arc::new(FakeClock(AtomicU64::new(86_400_000_000)));
         (Controller::with_clock(settings, clock.clone()).unwrap(), clock)
     }
 
@@ -677,7 +706,103 @@ mod tests {
         clock.advance_ms(999);
         assert_eq!(refused(&c, &a, Work::Read).retry_after_seconds, 1);
         assert_eq!(seconds_until_token(0, 1), 1);
-        assert_eq!(seconds_until_token(999, 4), 1);
+        assert_eq!(seconds_until_token(TOKEN - 1, 4), 1);
+    }
+
+    #[test]
+    fn a_write_short_of_both_budgets_succeeds_after_the_stated_wait() {
+        let own = Ceilings { writes_per_second: 1, ..TRIAL };
+        let (c, clock) =
+            controller(Settings { ceiling: TRIAL, organizations: BTreeMap::from([("org-a".into(), own)]) });
+        let a = caller("org-a", "builder");
+        clock.advance_ms(10_000);
+        for work in [Work::Write, Work::Read] {
+            for _ in 0..4 {
+                drop(c.try_acquire(&a, "task_add", work).unwrap());
+            }
+        }
+        let refusal = refused(&c, &a, Work::Write);
+        assert_eq!(refusal.resource, Resource::Requests);
+        clock.advance_ms(refusal.retry_after_seconds * 1_000);
+        drop(c.try_acquire(&a, "task_add", Work::Write).unwrap());
+    }
+
+    #[test]
+    fn steps_shorter_than_a_millisecond_deliver_the_whole_rate() {
+        for (work, per_second) in [(Work::Read, 4), (Work::Write, 3)] {
+            let (c, clock) = trial();
+            let a = caller("org-a", "builder");
+            let (mut elapsed_us, mut admitted) = (0, 0_u64);
+            while elapsed_us < 10_000_000 {
+                clock.advance_us(300);
+                elapsed_us += 300;
+                admitted += u64::from(c.try_acquire(&a, "task_list", work).is_ok());
+            }
+            let want = per_second * 10;
+            assert!(admitted.abs_diff(want) <= 1, "{work:?}: {admitted} admitted, {want} accrued");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_credits_nothing_twice() {
+        let (c, clock) = trial();
+        let a = caller("org-a", "builder");
+        clock.advance_ms(250);
+        drop(c.try_acquire(&a, "task_list", Work::Read).unwrap());
+        let mark = || c.inner.lock().buckets["org-a"].refilled_at;
+        let (at, latest) = (clock.0.load(Ordering::SeqCst), mark());
+        clock.0.store(at - 250_000, Ordering::SeqCst);
+        assert_eq!(refused(&c, &a, Work::Read).resource, Resource::Requests);
+        assert_eq!(mark(), latest, "the mark moved back");
+        // The same quarter second again is not new time.
+        clock.0.store(at, Ordering::SeqCst);
+        assert_eq!(refused(&c, &a, Work::Read).resource, Resource::Requests);
+        clock.advance_ms(250);
+        drop(c.try_acquire(&a, "task_list", Work::Read).unwrap());
+    }
+
+    /// A clock that knows whether the controller was locked when it was read.
+    #[derive(Default)]
+    struct Watching {
+        inner: OnceLock<Weak<Inner>>,
+        unlocked_reads: AtomicU64,
+    }
+
+    impl Clock for Watching {
+        fn now(&self) -> Duration {
+            if let Some(inner) = self.inner.get().and_then(Weak::upgrade)
+                && inner.state.try_lock().is_ok()
+            {
+                self.unlocked_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            Duration::from_secs(1)
+        }
+    }
+
+    #[test]
+    fn the_clock_is_read_under_the_lock() {
+        let clock = Arc::new(Watching::default());
+        let settings = Settings { ceiling: TRIAL, organizations: BTreeMap::new() };
+        let c = Controller::with_clock(settings, clock.clone()).unwrap();
+        clock.inner.set(Arc::downgrade(&c.inner)).unwrap();
+        let _ = refused(&c, &caller("org-a", "builder"), Work::Read);
+        assert_eq!(clock.unlocked_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_released_permit_returns_its_slot_once_and_covers_nothing() {
+        let (c, clock) = trial();
+        let a = caller("org-a", "builder");
+        clock.advance_ms(10_000);
+        let _other = c.try_acquire(&a, "task_add", Work::Write).unwrap();
+        let permit = Arc::new(c.try_acquire(&a, "node_claim", Work::Write).unwrap());
+        assert!(permit.is_for("node_claim") && !permit.is_for("workflow_run"));
+        let shared = permit.clone();
+        permit.release();
+        assert!(!shared.covers(&c, &a, Work::Read));
+        shared.release();
+        drop((permit, shared));
+        assert_eq!((c.usage(&a).in_flight, c.usage(&a).writes_in_flight), (1, 1));
     }
 
     #[test]

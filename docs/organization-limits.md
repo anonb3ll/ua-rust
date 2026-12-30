@@ -38,6 +38,7 @@ open approval.
 | Key unset, or the file does not say `enabled: true` | No limits: nothing is counted, refused or added to any output. |
 | Enabled and valid | A call takes one request and one call slot, and a write also one write and one write slot, before anything is stored for it. Otherwise it is refused with `organization_limited`, and nothing is written. |
 | Enabled and invalid, unreadable or missing, before any valid version was loaded | Every call except the controls is refused with `organization_limits_unavailable`. |
+| Enabled and valid, in a process that cannot prove it holds the serve lock (see below) | The same, whatever was in force before, a valid `enabled: false` included. |
 | Changed to something invalid later | What the last valid file said stays in force, limits or none, and the hub logs the fault. |
 
 An empty file is invalid; `enabled: false` is how to turn limits off. Write a
@@ -50,8 +51,8 @@ a running call. Budgets start empty when `ua serve` starts.
 Limits need one serving process per database. Only the process holding the
 database's [serve lock](operations.md#one-ua-serve-per-database) counts.
 `ua call` and `ua mcp` run in a process of their own, outside the budgets, so
-do not give an organization's callers a shell with the hub's database. On a
-platform without that lock, enabled limits count as invalid.
+do not give an organization's callers a shell with the hub's database. A
+platform without that lock gives no proof.
 
 ### What is charged
 
@@ -64,27 +65,31 @@ its own behalf is not charged.
 Calls the same caller makes inside a request share its budget entry, unless a
 write is nested in a read. A call the profile or policy then refuses has still
 spent its request; only the slot comes back. A call that searches memory is a
-write, because it records what it served. Unknown tools and arguments a tool
-would not accept are charged as writes, and so is every action of a manager
-tool that is not known to only read.
+write, because it records what it served. A tool that does not exist is
+answered as not found and costs nothing. Arguments a tool would not accept are
+charged as a write, and so is every action of a manager tool that is not known
+to only read, an unknown one included.
 
 | Request | Charged as |
 | --- | --- |
 | A tool call over HTTP or MCP, or a route that makes one | That call: a read or a write |
 | `/api/tasks`, `/api/board`, `/api/nodes`, a `/ui` page | One read, however many calls it makes. A refused one records nothing |
 | A `/ui` action, `POST /api/inbox/session`, a memory search page, the agents page (it closes stale sessions) | One write |
-| `POST /api/approvals/request` | The call it asks for, held while the approval is filed |
+| `POST /api/approvals/request` | One write, held while the approval is filed. Asking for one of the [controls](#what-is-never-charged) costs nothing: the caps on open and hourly requests bound it |
 | An event stream | One read for its setup. It holds nothing while it delivers, and its authorization re-checks are free |
 | MCP `tools/call` | Its call. A task it creates keeps the slot until the work ends; for `dispatch_task` that is the end of the launch, not of the run |
 | MCP `tasks/get` | One read. It also expires or settles that one task, which needs no write budget |
 | MCP `tasks/update` | One write, carried into the resumed work. A refused one leaves the task waiting for input |
-| `node_claim` | One write for each look at the queue, and nothing while it waits |
-| Health, sign-in, OAuth, webhooks, static files, tool lists, MCP `tasks/cancel` | Nothing |
+| `node_claim` | One write, which covers its approval check and its first look at the queue, and one more for each later look. It holds no slot while it waits |
+| Health, sign-in, OAuth, webhooks, static files, tool lists, MCP `initialize` and `tasks/cancel` | Nothing |
 
-A claim that finds the budget used up keeps waiting for it, within the wait
-the runner asked for. If the wait ends while it is still refused, the answer
-is `organization_limited` and not an empty claim, so a runner can tell "no
-work" from "not allowed to look".
+A claim with no budget for its first look is refused at once, like any other
+write: no approval is spent and nothing is stored. One that runs out while it
+waits keeps trying, within the wait the runner asked for. If the wait ends
+while it is still refused, the answer is `organization_limited` and not an
+empty claim, so a runner can tell "no work" from "not allowed to look". That
+call did look before, so it is recorded; a `claim_op` stays open, and asking
+again under the same id continues it.
 
 `crates/ua-server/tests/it/route_guard.rs` lists every route and MCP method with
 how it reaches the budget; a new one without its row fails the test.
@@ -100,7 +105,8 @@ reason as its text.
 {"error":"organization_limited","resource":"requests","retry_after_seconds":2}
 ```
 
-`resource` is `requests`, `writes`, `in_flight` or `writes_in_flight`. While
+`resource` is `requests`, `writes`, `in_flight`, `writes_in_flight` or, for an
+organization past the 100,000 one process tracks, `organizations`. While
 limits are enabled and invalid the status is 503 with
 `{"error":"organization_limits_unavailable"}` and no `Retry-After`.
 

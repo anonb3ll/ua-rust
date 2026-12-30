@@ -83,7 +83,12 @@ const ROUTES: &[Row] = &[
     ("node_api.rs", "POST /api/node/register", Registry, ONE_CALL),
     ("node_api.rs", "POST /api/node/heartbeat", Registry, ONE_CALL),
     ("node_api.rs", "POST /api/node/dispatch", Registry, ONE_CALL),
-    ("node_api.rs", "POST /api/node/claim", Registry, "one governed call, which admits each attempt itself"),
+    (
+        "node_api.rs",
+        "POST /api/node/claim",
+        Registry,
+        "one governed call; a longer wait admits each later look itself",
+    ),
     ("node_api.rs", "POST /api/node/receipt", Registry, ONE_CALL),
     ("node_api.rs", "POST /api/node/events", Registry, ONE_CALL),
     ("node_api.rs", "POST /api/node/followups", Registry, ONE_CALL),
@@ -193,7 +198,12 @@ const ROUTES: &[Row] = &[
 const MCP_METHODS: &[(&str, &str, Class, &str)] = &[
     ("get_info", "server information", Local, "what the server supports"),
     ("supported_protocol_versions", "protocol versions", Local, "what the server supports"),
-    ("initialize", "initialize", Local, "version negotiation"),
+    (
+        "initialize",
+        "initialize",
+        Local,
+        "version negotiation; the session layer keeps one entry in its bounded sessions file, and no row",
+    ),
     ("discover", "server/discover", Local, "what the server supports"),
     ("list_tools", "tools/list", Local, "the tool list, from the registry's table"),
     ("call_tool", "tools/call", RequestPermit, "held across the handle, the task row and the call"),

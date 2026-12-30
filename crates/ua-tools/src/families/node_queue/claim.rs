@@ -627,7 +627,10 @@ pub struct ClaimArgs {
     pub claim_op: Option<Value>,
 }
 
-/// Run `fut` holding this attempt's permit, if limits are on.
+/// The tool, as its permits name it.
+const CLAIM: &str = "node_claim";
+
+/// Run `fut` holding this attempt's own permit, if it has one.
 async fn held<F: Future>(permit: &Option<Arc<Permit>>, fut: F) -> F::Output {
     match permit {
         Some(permit) => ua_store::hold::scope(permit.clone(), fut).await,
@@ -636,23 +639,13 @@ async fn held<F: Future>(permit: &Option<Arc<Permit>>, fut: F) -> F::Output {
 }
 
 async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
-    let take = || admission::acquire(&ctx.hub.org_limits(), &ctx.caller, "node_claim", Work::Write);
-    let checked = || {
-        let agent = device_agent(&ctx.caller)?;
-        let wait = match a.wait_s {
-            None => 0.0,
-            Some(w) if w.is_finite() => w.clamp(0.0, CLAIM_MAX_WAIT_S),
-            Some(_) => return Err(UaError::invalid("wait_s must be a number")),
-        };
-        let op = a.claim_op.as_ref().filter(|v| !v.is_null()).map(parse_op).transpose()?;
-        Ok((agent, wait, op))
+    let agent = device_agent(&ctx.caller)?;
+    let wait = match a.wait_s {
+        None => 0.0,
+        Some(w) if w.is_finite() => w.clamp(0.0, CLAIM_MAX_WAIT_S),
+        Some(_) => return Err(UaError::invalid("wait_s must be a number")),
     };
-    // A claim that could never run is charged as one that does: the refusal
-    // is recorded.
-    let (agent, wait, op) = match checked() {
-        Ok(checked) => checked,
-        Err(e) => return take().and(Err(e)),
-    };
+    let op = a.claim_op.as_ref().filter(|v| !v.is_null()).map(parse_op).transpose()?;
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let mut first = true;
     loop {
@@ -696,16 +689,23 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             }
         }
         // One write of the organization's budget per attempt, never held while
-        // waiting. A refused attempt has touched nothing: it is made again
-        // while the wait lasts, and only then is the refusal the answer.
-        let permit = match take() {
-            Ok(permit) => permit,
-            Err(e) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let retry = e.details().and_then(|d| d["retry_after_seconds"].as_u64());
-                let Some(retry) = retry.filter(|_| !left.is_zero()) else { return Err(e) };
-                tokio::time::sleep(Duration::from_secs(retry).max(CLAIM_POLL).min(left)).await;
-                continue;
+        // waiting. The first attempt runs on the call's own permit, given back
+        // below; each later one takes its own. A refused attempt has touched
+        // nothing and is made again while the wait lasts. After it the refusal
+        // is the answer, not an empty claim: no last look was taken, so a
+        // `claim_op` is still open and the same id picks it up again.
+        let permit = if first {
+            None
+        } else {
+            match admission::acquire(&ctx.hub.org_limits(), &ctx.caller, CLAIM, Work::Write) {
+                Ok(permit) => permit,
+                Err(e) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let retry = e.details().and_then(|d| d["retry_after_seconds"].as_u64());
+                    let Some(retry) = retry.filter(|_| !left.is_zero()) else { return Err(e) };
+                    tokio::time::sleep(Duration::from_secs(retry).max(CLAIM_POLL).min(left)).await;
+                    continue;
+                }
             }
         };
         first = false;
@@ -741,6 +741,7 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             return Ok(v);
         }
         drop(permit);
+        admission::release(CLAIM);
         tokio::time::sleep(CLAIM_POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
     }
 }
@@ -748,7 +749,7 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
-            "node_claim",
+            CLAIM,
             "Device plane: your node claims its oldest runnable work item, waiting up to wait_s (max 30) for one. \
              The claim adds one to the item's attempt and sets a lease of timeout_s + 300 seconds, renewed by \
              node_heartbeat(running=item_id). With claim_op the claim is durable: asking again under the same id \

@@ -1928,37 +1928,39 @@ impl Registry {
     /// written.
     ///
     /// `Ok(None)` when limits are off, for the hub itself, and for a call
-    /// that is an exempt control, takes its budget in its own handler, or
-    /// names no tool (the call itself then answers, uncharged).
+    /// that is an exempt control or names no tool (the call itself then
+    /// answers, uncharged).
     pub async fn org_permit(
         &self,
         hub: &Hub,
         caller: &Caller,
         spend: Spend<'_>,
     ) -> UaResult<Option<Arc<Permit>>> {
-        if matches!(hub.org_limits(), Limits::Off) || admission::hub_internal(caller) {
+        let limits = hub.org_limits();
+        if matches!(limits, Limits::Off) || admission::hub_internal(caller) {
             return Ok(None);
         }
-        match spend {
-            Spend::Work { operation, work } => {
-                // Whether an auditor may write is each call's to refuse.
-                require_caller_org(hub, caller, true).await?;
-                admission::acquire(&hub.org_limits(), caller, operation, work)
-            }
+        let (operation, work, read_only) = match spend {
+            // Whether an auditor may write is each call's to refuse.
+            Spend::Work { operation, work } => (operation.to_string(), work, true),
             Spend::Call { name, args } => {
                 let Some(def) = self.tools.get(name) else { return Ok(None) };
-                if !matches!(admission::classify(self, name, args).1, Admission::Charged(_)) {
-                    return Ok(None);
+                match admission::classify(self, name, args) {
+                    (_, Admission::Control) => return Ok(None),
+                    (operation, Admission::Charged(work)) => (operation, work, def.read_only),
                 }
-                require_caller_org(hub, caller, def.read_only).await?;
-                self.org_permit_for(hub, caller, name, args, false)
             }
-        }
+        };
+        require_caller_org(hub, caller, read_only).await?;
+        admission::acquire(&limits, caller, &operation, work)
     }
 
-    /// With `filing`, the call is not made but an approval for it is filed,
-    /// which is a write whatever the call itself would be.
-    fn org_permit_for(
+    /// The permit of a call about to be admitted. With `filing`, the call is
+    /// not made but an approval for it is filed, which is a write even for a
+    /// call that only reads. An exempt control takes no permit either way:
+    /// asking for one must work with every budget spent, and the caps on open
+    /// and hourly requests bound what is filed.
+    fn call_permit(
         &self,
         hub: &Hub,
         caller: &Caller,
@@ -1972,10 +1974,6 @@ impl Registry {
         }
         match admission::classify(self, name, args) {
             (_, Admission::Control) => Ok(None),
-            (_, Admission::SelfAdmitting) if !filing => Ok(None),
-            (operation, Admission::SelfAdmitting) => {
-                admission::acquire(&limits, caller, &operation, Work::Write)
-            }
             (operation, Admission::Charged(work)) => {
                 let work = if filing { Work::Write } else { work };
                 admission::acquire(&limits, caller, &operation, work)
@@ -2018,7 +2016,7 @@ impl Registry {
         // written for this call. A refusal leaves no row and no event. A call
         // the profile or policy refuses further down has spent its request:
         // refusing it is work, and only its slot comes back.
-        let permit = self.org_permit_for(hub, caller, name, &args, !reserve)?;
+        let permit = self.call_permit(hub, caller, name, &args, !reserve)?;
         permitted(permit.as_ref(), self.admit_held(hub, caller, name, args, reserve, span, permit.clone()))
             .await
     }
@@ -2650,9 +2648,6 @@ async fn record_call<T>(
 ) {
     let outcome = match result {
         Ok(_) => "ok",
-        Err(e) if admission::refused_by_handler(tool.action_tool.unwrap_or(tool.tool), e) => {
-            return release_reservation(reservation).await;
-        }
         Err(e) => e.code(),
     };
     record_call_outcome(hub, caller, tool, started_at, elapsed, outcome, reservation, page).await;

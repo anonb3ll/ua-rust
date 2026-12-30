@@ -960,65 +960,180 @@ async fn only_the_single_serving_process_enforces_limits() {
 }
 
 // ---------------------------------------------------------------------------
-// Claims, which admit themselves.
+// Claims, which wait.
 
-/// A claim waits for the budget as it waits for work: a refused attempt
-/// changes nothing, holds nothing, and is made again until the wait is over.
-#[tokio::test]
-async fn a_refused_claim_changes_nothing_and_the_item_is_claimed_after_the_refill() {
-    let h = setup_with(Some(&limits(2, 1)), |_, cfg| cfg.approval_tools.clear());
-    let (me, op) = (dev(), human());
-    h.advance(9);
+/// Register `node-a` to the claiming agent, for one write.
+async fn register(h: &Harness) {
     let facts = json!({
         "backends": ["codex"],
         "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work", "exists": true }],
     });
-    h.ok(&me, "node_register", json!({ "node": "node-a", "facts": facts })).await;
+    h.ok(&dev(), "node_register", json!({ "node": "node-a", "facts": facts })).await;
+}
+
+/// Queue one item for `node-a`, for two writes. The item's id.
+async fn queue_item(h: &Harness) -> Value {
     let lead = caller("lead-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
     let work = json!({ "node": "node-a", "backend": "codex", "prompt": "x", "cwd": "/srv/work/repo" });
     let id = pending(&h.err(&lead, "node_dispatch", work.clone()).await);
-    h.ok(&op, "approval_resolve", json!({ "id": id, "decision": "approve" })).await;
-    let item = h.ok(&lead, "node_dispatch", work).await["item_id"].clone();
-    h.drain(&me).await;
+    h.ok(&human(), "approval_resolve", json!({ "id": id, "decision": "approve" })).await;
+    h.ok(&lead, "node_dispatch", work).await["item_id"].clone()
+}
 
-    let op_id = "0123456789abcdef0123456789abcdef";
-    let issued = ua_core::time::now_ms() / 1000;
-    let claim = |wait: f64| {
-        let claim_op = json!({ "id": op_id, "mode": "claim", "issued_at": issued });
-        json!({ "node": "node-a", "wait_s": wait, "claim_op": claim_op })
-    };
+/// A claim of `node-a` under one operation id, the same whenever it is asked.
+fn claim(wait_s: f64) -> Value {
+    static ISSUED: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| ua_core::time::now_ms() / 1000);
+    let claim_op = json!({ "id": "0123456789abcdef0123456789abcdef", "mode": "claim", "issued_at": *ISSUED });
+    json!({ "node": "node-a", "wait_s": wait_s, "claim_op": claim_op })
+}
+
+/// `column` of every row of `table` that `keep` keeps, in order.
+fn column(h: &Harness, table: &str, column: &str, keep: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let rows = h.database()[table].clone();
+    rows.as_array().unwrap().iter().filter(|r| keep(r)).map(|r| r[column].clone()).collect()
+}
+
+fn claim_ops(h: &Harness) -> Vec<Value> {
+    column(h, "node_claim_ops", "state", |_| true)
+}
+
+/// Wait, in real time, until `done`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The first look is part of the call: without a budget for it nothing
+/// happens, however long the claim would have waited.
+#[tokio::test]
+async fn a_claim_with_no_budget_changes_nothing_and_does_not_wait() {
+    let h = setup_with(Some(&limits(2, 1)), |_, cfg| cfg.approval_tools.clear());
+    let me = dev();
+    h.advance(9);
+    register(&h).await;
+    let item = queue_item(&h).await;
+    h.drain(&me).await;
     let before = h.database();
-    for wait in [0.0, 1.2] {
-        let e = h.err(&me, "node_claim", claim(wait)).await;
-        assert_eq!(e.reason_code(), LIMITED, "never an empty answer: {e:?}");
+    for wait in [0.0, 20.0] {
+        let refused = tokio::time::timeout(Duration::from_secs(5), h.err(&me, "node_claim", claim(wait)));
+        assert_eq!(refused.await.expect("the claim waited").reason_code(), LIMITED);
         assert_eq!(h.database(), before, "a refused claim wrote something");
     }
-
-    let waiting = {
-        let (hub, reg, me, args) = (h.hub.clone(), h.reg.clone(), me.clone(), claim(20.0));
-        tokio::spawn(async move { reg.call(&hub, &me, "node_claim", args).await })
-    };
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(h.running(&me), (0, 0), "a waiting claim holds a slot");
-    assert_eq!(h.database(), before);
     h.advance(1);
-    let got = waiting.await.unwrap().unwrap();
+    let got = h.ok(&me, "node_claim", claim(0.0)).await;
     assert_eq!(got["item"]["item_id"], item, "{got}");
     assert_eq!(h.running(&me), (0, 0));
-    assert_eq!(h.drain(&me).await, 0, "the attempt that claimed was charged");
+    assert_eq!(h.drain(&me).await, 0, "one look, one request");
 
     // Nothing left to claim: only the first look and the last are writes.
     h.advance(9);
-    assert_eq!(
-        h.ok(&me, "node_claim", json!({ "node": "node-a", "wait_s": 2.5 })).await["item"],
-        Value::Null
-    );
+    let empty = h.ok(&me, "node_claim", json!({ "node": "node-a", "wait_s": 2.5 })).await;
+    assert_eq!(empty["item"], Value::Null);
     assert_eq!(h.drain(&me).await, 7);
     // One that could never run is charged and recorded like any bad call.
     h.advance(2);
     let bad = json!({ "node": "node-a", "claim_op": { "id": "x" } });
     assert_eq!(h.err(&me, "node_claim", bad).await.code(), "invalid_argument");
     assert_eq!(h.drain(&me).await, 1);
+}
+
+/// The budget comes before the approval gate, so an approved claim is never
+/// used up by a refusal.
+#[tokio::test]
+async fn a_gated_claim_is_refused_before_it_files_or_spends_an_approval() {
+    let h = setup_with(Some(&limits(2, 1)), |_, cfg| {
+        cfg.approval_tools = vec!["node_dispatch".into(), "node_claim".into()];
+    });
+    let (me, op) = (dev(), human());
+    h.advance(9);
+    register(&h).await;
+    let item = queue_item(&h).await;
+
+    h.drain(&me).await;
+    let before = h.database();
+    assert_eq!(h.err(&me, "node_claim", claim(0.0)).await.reason_code(), LIMITED);
+    assert_eq!(h.database(), before, "a refused claim filed something");
+
+    h.advance(1);
+    let id = pending(&h.err(&me, "node_claim", claim(0.0)).await);
+    h.ok(&op, "approval_resolve", json!({ "id": id, "decision": "approve" })).await;
+    h.drain(&me).await;
+    let approved = h.database();
+    for _ in 0..2 {
+        assert_eq!(h.err(&me, "node_claim", claim(0.0)).await.reason_code(), LIMITED);
+        assert_eq!(h.database(), approved, "a refused claim touched its approval");
+    }
+
+    h.advance(1);
+    let got = h.ok(&me, "node_claim", claim(0.0)).await;
+    assert_eq!(got["item"]["item_id"], item, "the approval was not usable: {got}");
+    h.advance(1);
+    assert_ne!(pending(&h.err(&me, "node_claim", claim(0.0)).await), id, "the approval was not spent");
+}
+
+/// A claim whose budget runs out while it waits holds no slot, and goes on
+/// when there is budget again.
+#[tokio::test]
+async fn a_waiting_claim_holds_nothing_and_pays_for_each_later_look() {
+    let h = setup_with(Some(&limits(2, 1)), |_, cfg| cfg.approval_tools.clear());
+    let me = dev();
+    h.advance(2);
+    register(&h).await;
+    let waiting = {
+        let (hub, reg, me) = (h.hub.clone(), h.reg.clone(), me.clone());
+        tokio::spawn(async move { reg.call(&hub, &me, "node_claim", claim(25.0)).await })
+    };
+    until("the first look", || !claim_ops(&h).is_empty()).await;
+    h.settles(&me, (0, 0)).await;
+    assert_eq!(h.drain(&me).await, 0, "the first look is the call's own write");
+    let refused = || h.hub.org_limits_usage(&me).unwrap().refused["requests"];
+    let drained = refused();
+
+    // Just enough to queue an item, which the claim then has no budget for.
+    h.advance(2);
+    let item = queue_item(&h).await;
+    until("a refused look", || refused() > drained).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(h.running(&me), (0, 0), "a waiting claim holds a slot");
+    h.advance(1);
+    let got = waiting.await.unwrap().unwrap();
+    assert_eq!(got["item"]["item_id"], item, "{got}");
+    assert_eq!(h.running(&me), (0, 0));
+    assert_eq!(h.drain(&me).await, 0, "the look that claimed was charged");
+}
+
+/// A claim refused after it had looked did run: it is recorded, it counts for
+/// the caller's rate limit, and its operation stays open for the same id.
+#[tokio::test]
+async fn a_claim_refused_at_the_end_of_its_wait_is_recorded_and_can_be_repeated() {
+    let policy = "rules:\n  - {name: claims, type: rate_limit, tool: node_claim, max_calls: 3, window_seconds: 3600}\n";
+    let h = setup_with(Some(&limits(2, 1)), |dir, cfg| {
+        use_policy(dir, cfg, policy);
+        cfg.approval_tools.clear();
+    });
+    let me = dev();
+    h.advance(2);
+    register(&h).await;
+    let e = h.err(&me, "node_claim", claim(0.5)).await;
+    assert_eq!(e.reason_code(), LIMITED, "never an empty answer: {e:?}");
+    let recorded = || column(&h, "tool_calls", "outcome", |r| r["tool"] == "node_claim");
+    assert_eq!(recorded(), ["denied"], "the first look left no record");
+    assert_eq!(claim_ops(&h), ["pending"]);
+    assert_eq!(h.running(&me), (0, 0));
+
+    h.advance(5);
+    let item = queue_item(&h).await;
+    for _ in 0..2 {
+        let got = h.ok(&me, "node_claim", claim(0.0)).await;
+        assert_eq!(got["item"]["item_id"], item, "{got}");
+        assert_eq!(claim_ops(&h).len(), 1);
+    }
+    assert_eq!(h.err(&me, "node_claim", claim(0.0)).await.reason_code(), Some("rate_limited"));
 }
 
 // ---------------------------------------------------------------------------
