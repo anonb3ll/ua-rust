@@ -188,12 +188,12 @@ pub fn resolve_for_loaded(
 }
 
 /// Read and validate `cfg.policy_file` fresh from disk (bypassing the mtime
-/// cache) and return its canonical `doc_sha`. Fails closed with
+/// cache) and return its parsed [`policy::Policy`]. Fails closed with
 /// `policy_unavailable` if a configured policy file is missing, unreadable, or
 /// invalid.
-fn read_live_file_digest(cfg: &Config) -> UaResult<String> {
+fn read_live_file_policy(cfg: &Config) -> UaResult<Option<policy::Policy>> {
     let Some(path) = cfg.policy_file.as_deref() else {
-        return Ok(builtin_default_sha256());
+        return Ok(None);
     };
     let text = std::fs::read_to_string(path).map_err(|e| {
         let msg = if e.kind() == std::io::ErrorKind::NotFound {
@@ -206,7 +206,29 @@ fn read_live_file_digest(cfg: &Config) -> UaResult<String> {
     let parsed = policy::parse_policy(&text).map_err(|e| {
         UaError::denied("policy_unavailable", format!("policy gate failed closed: invalid policy file: {e}"))
     })?;
-    Ok(parsed.document_sha256)
+    Ok(Some(parsed))
+}
+
+/// Read and validate `cfg.policy_file` fresh from disk (bypassing the mtime
+/// cache) and return its canonical `doc_sha`. Fails closed with
+/// `policy_unavailable` if a configured policy file is missing, unreadable, or
+/// invalid.
+fn read_live_file_digest(cfg: &Config) -> UaResult<String> {
+    match read_live_file_policy(cfg)? {
+        Some(parsed) => Ok(parsed.document_sha256),
+        None => Ok(builtin_default_sha256()),
+    }
+}
+
+/// Return the separation-of-duties tools declared by the live policy file
+/// (fresh from disk, failing closed with `policy_unavailable` if a configured
+/// policy file is missing, unreadable, or invalid). Returns an empty list when
+/// `cfg.policy_file` is unset (built-in default policy).
+pub fn live_policy_sod_tools(cfg: &Config) -> UaResult<Vec<String>> {
+    match read_live_file_policy(cfg)? {
+        Some(parsed) => Ok(parsed.sod_tools),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Resolve the live [`PolicySnapshot`] by re-reading `cfg.policy_file` fresh

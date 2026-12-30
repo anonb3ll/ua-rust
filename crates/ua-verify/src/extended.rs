@@ -403,6 +403,165 @@ pub fn requested_approval_id_and_source(payload: &Value) -> Option<(i64, &'stati
     raw.parse().ok().map(|aid| (aid, REQUESTED_ID_BY_REF_ID))
 }
 
+/// The one tool covered by the `#3467` default-organization hub-owner
+/// browser-session self-approval exception.
+const OWNER_DISPATCH_SELF_APPROVE_TOOL: &str = "dispatch_task";
+
+/// Collect every `approval_id` associated with a reusable (non-one-shot)
+/// approval pass in the bundle's hash-verified events:
+/// - any `source_approval_id` of an `agent.approval.pass_granted` event, or
+/// - any `approval_id` of an `agent.approval.consumed` event carrying a
+///   `pass_id` or a `pass_scope` other than `"once"`.
+pub(crate) fn reusable_approval_ids(events: &[Event]) -> BTreeSet<i64> {
+    let mut ids = BTreeSet::new();
+    for ev in events {
+        if !ev.hash_verified() {
+            continue;
+        }
+        match ev.channel.as_str() {
+            "agent.approval.pass_granted" => {
+                if let Ok(p) = parse_strict_json(&ev.payload)
+                    && let Some(aid) = p.get("source_approval_id").and_then(Value::as_i64)
+                {
+                    ids.insert(aid);
+                }
+            }
+            "agent.approval.consumed" => {
+                if let Ok(p) = parse_strict_json(&ev.payload) {
+                    let has_pass_id = p.get("pass_id").is_some_and(|v| !v.is_null());
+                    let non_once_scope =
+                        p.get("pass_scope").and_then(Value::as_str).is_some_and(|s| s != "once");
+                    if (has_pass_id || non_once_scope)
+                        && let Some(aid) = p.get("approval_id").and_then(Value::as_i64)
+                    {
+                        ids.insert(aid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// Fail-closed check of a single bundled `PolicyRevision`: returns `true` only
+/// when the revision carries a valid JSON `document` whose canonical SHA-256
+/// matches `document_sha256` and neither `extract_sod_tools_from_doc` nor
+/// `pol.sod_tools` names `dispatch_task`.
+fn policy_revision_allows_dispatch_self_approval(pol: &PolicyRevision) -> bool {
+    if pol.sod_tools.iter().any(|t| t == OWNER_DISPATCH_SELF_APPROVE_TOOL) {
+        return false;
+    }
+    let Some(doc_str) = pol.document.as_deref() else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(doc_str) else {
+        return false;
+    };
+    let recomputed = sha256_hex(to_hub_canonical_string(&parsed).as_bytes());
+    if !recomputed.eq_ignore_ascii_case(&pol.document_sha256) {
+        return false;
+    }
+    !extract_sod_tools_from_doc(&parsed).iter().any(|t| t == OWNER_DISPATCH_SELF_APPROVE_TOOL)
+}
+
+/// Whether a requester-approved (`same == true`) `agent.approval.resolved`
+/// event qualifies for the narrow `#3467` exception in the offline verifier.
+///
+/// Accepts **only** when all five hold:
+/// 1. resolved event payload carries `self_approved: true`,
+/// 2. event (and receipt / bundle, when scoped) is in organization `"default"`,
+/// 3. tool is exactly `"dispatch_task"`,
+/// 4. approval is one-shot (no reusable pass grant or non-`once` scope),
+/// 5. bundled policy document in force names no separation-of-duties rule for
+///    `"dispatch_task"` (failing closed when a referenced or in-force policy
+///    revision lacks a verifiable document or names `"dispatch_task"`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn owner_dispatch_self_approval_permitted(
+    ev: &Event,
+    ev_idx: usize,
+    payload: &Value,
+    raw_aid: i64,
+    receipt: Option<&Receipt>,
+    bundle_org_id: Option<&str>,
+    reusable_ids: &BTreeSet<i64>,
+    policy_revisions: &[PolicyRevision],
+    timeline: &PolicyTimeline,
+) -> bool {
+    if payload.get("self_approved") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    if ev.org_id != DEFAULT_ORG
+        || receipt.is_some_and(|r| r.org_id != DEFAULT_ORG)
+        || bundle_org_id.is_some_and(|o| o != DEFAULT_ORG)
+    {
+        return false;
+    }
+    if payload.get("tool").and_then(Value::as_str) != Some(OWNER_DISPATCH_SELF_APPROVE_TOOL)
+        || receipt.is_some_and(|r| r.tool != OWNER_DISPATCH_SELF_APPROVE_TOOL)
+    {
+        return false;
+    }
+    if reusable_ids.contains(&raw_aid)
+        || payload.get("pass_scope").and_then(Value::as_str).is_some_and(|s| s != "once")
+    {
+        return false;
+    }
+
+    let policy_by_rev: HashMap<i64, &PolicyRevision> =
+        policy_revisions.iter().filter(|p| p.kind == "policy").map(|p| (p.revision, p)).collect();
+    let mut checked_any = false;
+
+    if let Some(pr) = payload.get("policy_revision").and_then(Value::as_i64) {
+        checked_any = true;
+        let Some(pol) = policy_by_rev.get(&pr) else {
+            return false;
+        };
+        if !policy_revision_allows_dispatch_self_approval(pol) {
+            return false;
+        }
+    }
+    if let Some(sha) = payload.get("policy_document_sha256").and_then(Value::as_str) {
+        for pol in policy_by_rev.values() {
+            if pol.document_sha256.eq_ignore_ascii_case(sha) {
+                checked_any = true;
+                if !policy_revision_allows_dispatch_self_approval(pol) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some((rev, _)) = timeline.in_force_at(Some(ev_idx), &ev.created_at) {
+        checked_any = true;
+        let Some(pol) = policy_by_rev.get(&rev) else {
+            return false;
+        };
+        if !policy_revision_allows_dispatch_self_approval(pol) {
+            return false;
+        }
+    }
+    if !checked_any {
+        // No revision was explicitly cited or placed by the timeline; if the
+        // bundle still carries any policy revision at or before this event,
+        // verify it fail-closed.
+        for pol in policy_by_rev.values() {
+            if cmp_ts(&pol.created_at, &ev.created_at) != std::cmp::Ordering::Greater
+                && !policy_revision_allows_dispatch_self_approval(pol)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Canonical wording required by `#3467` whenever a default-org `dispatch_task`
+/// approval was resolved by its own requester: a bundle cannot prove hub-owner
+/// identity on its own, so the verifier reports it as a hub statement rather
+/// than independent approval.
+pub(crate) const OWNER_SELF_APPROVED_PHRASE: &str =
+    "approved by its requester (hub owner, as recorded by the hub)";
+
 /// The hash-verified approval history in a bundle's unredacted rows.
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalHistory {
@@ -1944,7 +2103,9 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
         }
     }
 
+    let reusable_ids = reusable_approval_ids(events);
     let mut approves = 0usize;
+    let mut owner_self_approves = 0usize;
     let mut approves_bound = 0usize;
     let mut approves_by_pair = 0usize;
     let mut pair_missing_resolver = 0usize;
@@ -1985,20 +2146,34 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
                 },
             };
             if same {
-                let aid = receipt.map_or(*raw_aid, |r| r.approval_id);
-                verdict.separation_of_duties = Claim::new(
-                    Status::Refused,
-                    format!("approval {aid}: an approve was resolved by its requester"),
-                );
-                verdict.set_refuse(
-                    "receipt_sod_violation",
-                    format!(
-                        "approval {aid} was approved by its own requester {:?} (separation of duties)",
-                        resolver.unwrap_or("[redacted-label]")
-                    ),
-                    Some(json!({ "approval_id": aid, "field": "resolver" })),
-                );
-                return Err(());
+                if owner_dispatch_self_approval_permitted(
+                    &events[*idx],
+                    *idx,
+                    p,
+                    *raw_aid,
+                    receipt,
+                    bundle_org_id,
+                    &reusable_ids,
+                    policy_revisions,
+                    timeline,
+                ) {
+                    owner_self_approves += 1;
+                } else {
+                    let aid = receipt.map_or(*raw_aid, |r| r.approval_id);
+                    verdict.separation_of_duties = Claim::new(
+                        Status::Refused,
+                        format!("approval {aid}: an approve was resolved by its requester"),
+                    );
+                    verdict.set_refuse(
+                        "receipt_sod_violation",
+                        format!(
+                            "approval {aid} was approved by its own requester {:?} (separation of duties)",
+                            resolver.unwrap_or("[redacted-label]")
+                        ),
+                        Some(json!({ "approval_id": aid, "field": "resolver" })),
+                    );
+                    return Err(());
+                }
             }
             let ev_time = &events[*idx].created_at;
             let in_force = timeline.in_force_at(Some(*idx), ev_time);
@@ -2119,6 +2294,36 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
         Claim::new(Status::NotApplicable, "no approvals of this organization are in an org bundle")
     } else if approves == 0 {
         Claim::new(Status::NotApplicable, "no approve resolution in clear in this bundle")
+    } else if owner_self_approves > 0 {
+        let independent = approves - owner_self_approves;
+        let mut msg = if independent == 0 {
+            format!(
+                "{approves} approve resolution(s): {owner_self_approves} dispatch_task approval(s) \
+                 {OWNER_SELF_APPROVED_PHRASE}; hub-owner identity cannot be proven from the bundle alone"
+            )
+        } else {
+            format!(
+                "{approves} approve resolution(s): {independent} independent, {owner_self_approves} \
+                 dispatch_task approval(s) {OWNER_SELF_APPROVED_PHRASE}; hub-owner identity cannot be \
+                 proven from the bundle alone"
+            )
+        };
+        let mut caveats: Vec<String> = Vec::new();
+        if approves_bound < approves {
+            caveats.push(format!("{} with a label or the policy unbound", approves - approves_bound));
+        }
+        if withheld_default > 0 {
+            caveats.push(format!(
+                "{withheld_default} pre-migration approval(s) in this window still reference the default \
+                 organization's ledger ({CLASS_APPROVALS_IN_DEFAULT_LEDGER})"
+            ));
+        }
+        caveats.extend(asserted_notes.into_iter().map(str::to_string));
+        if !caveats.is_empty() {
+            msg.push_str("; ");
+            msg.push_str(&caveats.join("; "));
+        }
+        Claim::new(Status::HubAsserted, msg)
     } else if withheld_default == 0
         && approves_bound == approves
         && approves_by_pair == approves

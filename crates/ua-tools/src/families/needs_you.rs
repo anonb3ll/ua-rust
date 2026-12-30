@@ -41,13 +41,18 @@ pub(crate) async fn needs_you(ctx: ToolCtx, a: NeedsYouArgs) -> UaResult<Value> 
     }
     let resolves = ctx.allows_tool("approval_resolve");
     let (caller, cfg) = (ctx.caller.clone(), ctx.hub.cfg().clone());
+    let ui_fence = crate::people::current_ui_session();
     ctx.hub
         .db()
         .read_async(move |c| {
             let read = [
                 (
                     "approvals",
-                    if resolves { approval_rows(c, &cfg, &caller, limit) } else { Ok((Vec::new(), 0)) },
+                    if resolves {
+                        approval_rows(c, &cfg, &caller, ui_fence.as_ref(), limit)
+                    } else {
+                        Ok((Vec::new(), 0))
+                    },
                 ),
                 ("questions", question_rows(c, &caller.org_id, limit)),
                 ("tasks", task_rows(c, &caller, limit)),
@@ -92,8 +97,14 @@ fn order(row: &Value) -> (u8, i64) {
     (group, at.map_or(i64::MAX, |t| t.as_millisecond()))
 }
 
-fn approval_rows(c: &Connection, cfg: &Config, caller: &Caller, limit: i64) -> UaResult<Source> {
-    let mine = approvals::resolvable_by(c, cfg, caller)?;
+fn approval_rows(
+    c: &Connection,
+    cfg: &Config,
+    caller: &Caller,
+    ui_fence: Option<&crate::people::UiSessionFence>,
+    limit: i64,
+) -> UaResult<Source> {
+    let mine = approvals::resolvable_by(c, cfg, caller, ui_fence)?;
     let total = mine.len() as i64;
     let rows = mine
         .into_iter()

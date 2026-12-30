@@ -384,3 +384,404 @@ async fn non_owner_role_self_approval_is_still_refused() {
     let approved = h.ok(&b_member, "approval_resolve", json!({ "id": other, "decision": "approve" })).await;
     assert_eq!(approved["approval"]["status"], "approved", "{approved}");
 }
+
+/// `#3467` Part 1 pure hub-side test matrix:
+/// - accepted only when `approval_owner_dispatch_self_approve_enabled = true`,
+///   default org, tool `dispatch_task`, one-shot, same user pair, all four
+///   `UiSessionFence` checks pass, and live policy names no SoD rule for
+///   `dispatch_task` (records `self_approved: true`, retry consumes and starts
+///   run);
+/// - each fence condition removed one at a time (missing fence, wrong org,
+///   mismatched user, not hub owner, revoked session, bumped membership
+///   generation) -> `self_approval`;
+/// - live policy naming `dispatch_task` in `sod_tools` or a `require_approval`
+///   rule with `separation_of_duties: true` -> `self_approval`;
+/// - config key off disables at park (`owner_dispatch_self_approve_disabled`,
+///   zero row parked), at resolve (`self_approval`), and at consume
+///   (`self_approval`);
+/// - `self_approved` never appears on other tools (`task_add`, `dispatch_resume`)
+///   or an agent sharing the owner's label;
+/// - `pass_scope = "session"` stays refused (`self_approval`).
+#[tokio::test]
+async fn owner_dispatch_self_approval_hub_matrix() {
+    use ua_core::config::HarnessConfig;
+    use ua_tools::people::{UiSessionFence, scope_ui_session};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().join("wt-3467");
+    std::fs::create_dir_all(&wt).unwrap();
+
+    let make_cfg = |enabled: bool, policy_file: Option<std::path::PathBuf>| {
+        let mut cfg = Config::for_home(dir.path().join("home"));
+        cfg.enforce_auth = true;
+        cfg.human_identities = vec!["operator".into()];
+        cfg.approval_tools = vec!["plan_delete".into()];
+        cfg.approval_reusable_passes_enabled = true;
+        cfg.approval_owner_dispatch_self_approve_enabled = enabled;
+        cfg.policy_file = policy_file;
+        cfg.harnesses.insert(
+            "echo".into(),
+            HarnessConfig {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                timeout_s: 20,
+                ..HarnessConfig::default()
+            },
+        );
+        cfg
+    };
+
+    let hub_on = Hub::in_memory(make_cfg(true, None)).unwrap();
+    ua_tools::people::bootstrap(&hub_on).unwrap();
+    let reg = builtin_registry();
+
+    // Look up bootstrapped hub owner user_id + generation and seed a live browser session,
+    // plus a second default-org non-owner person with their own live browser session.
+    let (owner_uid, owner_gen, non_owner_uid): (String, i64, String) = hub_on
+        .db()
+        .write(|tx| {
+            let uid: String = tx.query_row(
+                "SELECT user_id FROM org_memberships WHERE org_id = 'default' AND name = 'operator'",
+                [],
+                |r| r.get(0),
+            )?;
+            let generation = ua_tools::people::membership_generation(tx, DEFAULT_ORG, &uid)?.unwrap();
+            tx.execute(
+                "INSERT INTO ui_sessions (org_id, id_hash, label, csrf, method, created_at, expires_at, user_id) \
+                 VALUES ('default', 'hash-owner-live', 'operator', 'csrf-1', 'login_link', \
+                 '2026-01-01T00:00:00+00:00', '2099-01-01T00:00:00+00:00', ?1)",
+                [&uid],
+            )?;
+            let other_uid = "u-default-member".to_string();
+            tx.execute(
+                "INSERT INTO users (id, status, bootstrap, created_at) \
+                 VALUES (?1, 'active', 0, '2026-01-01T00:00:00+00:00')",
+                [&other_uid],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('default', ?1, 'member-1', 'org_admin', 'operator', '2026-01-01T00:00:00+00:00')",
+                [&other_uid],
+            )?;
+            tx.execute(
+                "INSERT INTO ui_sessions (org_id, id_hash, label, csrf, method, created_at, expires_at, user_id) \
+                 VALUES ('default', 'hash-member-live', 'member-1', 'csrf-2', 'login_link', \
+                 '2026-01-01T00:00:00+00:00', '2099-01-01T00:00:00+00:00', ?1)",
+                [&other_uid],
+            )?;
+            Ok((uid, generation, other_uid))
+        })
+        .unwrap();
+
+    let owner = Caller {
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        transport: Transport::Http,
+        ..person(DEFAULT_ORG, "operator", &owner_uid)
+    };
+    let non_owner = Caller {
+        profile: Profile::Operator,
+        enforce_profile: false,
+        transport: Transport::Http,
+        ..person(DEFAULT_ORG, "member-1", &non_owner_uid)
+    };
+    let owner_fence = UiSessionFence {
+        id_hash: "hash-owner-live".into(),
+        generation: owner_gen,
+        user_id: owner_uid.clone(),
+        org_id: DEFAULT_ORG.into(),
+        narrow_approval_resolve: false,
+    };
+
+    async fn make_task(reg: &Registry, hub: &Hub, owner: &Caller, wt: &std::path::Path, title: &str) -> i64 {
+        let tid = reg.call(hub, owner, "task_add", json!({ "title": title })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                    rusqlite::params![wt.display().to_string(), tid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        tid
+    }
+
+    // 1. Config OFF at park: hub owner with browser fence is refused BEFORE parking (0 rows).
+    let hub_off = Hub::new(make_cfg(false, None), hub_on.db().clone());
+    let tid_off = make_task(&reg, &hub_on, &owner, &wt, "Config off at park").await;
+    let before_rows: i64 =
+        hub_off.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+    let park_off_err = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(
+            &hub_off,
+            &owner,
+            "dispatch_task",
+            json!({ "task_id": tid_off, "agent": "builder-1", "harness": "echo" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&park_off_err), "owner_dispatch_self_approve_disabled", "{park_off_err:?}");
+    let after_rows: i64 =
+        hub_off.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(before_rows, after_rows, "config-off park refusal must create zero approval rows");
+
+    // 2. Park with config ON -> test each removed fence condition and guardrail one at a time.
+    let tid_matrix = make_task(&reg, &hub_on, &owner, &wt, "Matrix dispatch").await;
+    let dispatch_args = json!({ "task_id": tid_matrix, "agent": "builder-1", "harness": "echo" });
+    let UaError::ApprovalRequired { approval_id: aid_matrix, .. } =
+        reg.call(&hub_on, &owner, "dispatch_task", dispatch_args.clone()).await.unwrap_err()
+    else {
+        panic!("expected dispatch_task to park an approval");
+    };
+
+    // 2a. Missing fence (e.g. bearer / CLI / OAuth) -> self_approval.
+    let e = reg
+        .call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "missing fence: {e:?}");
+
+    // 2b. Wrong org on fence -> self_approval.
+    let wrong_org_fence = UiSessionFence { org_id: ORG_B.into(), ..owner_fence.clone() };
+    let e = scope_ui_session(
+        Some(wrong_org_fence),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "wrong org fence: {e:?}");
+
+    // 2c. Mismatched user on fence -> self_approval.
+    let wrong_user_fence = UiSessionFence { user_id: non_owner_uid.clone(), ..owner_fence.clone() };
+    let e = scope_ui_session(
+        Some(wrong_user_fence),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "mismatched user fence: {e:?}");
+
+    // 2d. Non-owner person in `default` with their own live browser session -> refused (self_approval / not_human).
+    let non_owner_fence = UiSessionFence {
+        id_hash: "hash-member-live".into(),
+        generation: 1,
+        user_id: non_owner_uid.clone(),
+        org_id: DEFAULT_ORG.into(),
+        narrow_approval_resolve: false,
+    };
+    let tid_non_owner = make_task(&reg, &hub_on, &owner, &wt, "Non owner dispatch").await;
+    let aid_non_owner = match hub_on
+        .db()
+        .write(|tx| {
+            approvals::gate(
+                tx,
+                hub_on.cfg(),
+                &non_owner,
+                "dispatch_task",
+                &json!({ "task_id": tid_non_owner, "agent": "builder-1" }),
+            )
+        })
+        .unwrap()
+    {
+        GateOutcome::Pending { approval_id } => approval_id,
+        other => panic!("expected non-owner dispatch_task to park: {other:?}"),
+    };
+    let e = scope_ui_session(
+        Some(non_owner_fence),
+        reg.call(
+            &hub_on,
+            &non_owner,
+            "approval_resolve",
+            json!({ "id": aid_non_owner, "decision": "approve" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(reason(&e).as_str(), "self_approval" | "not_human"),
+        "non-owner must never self-approve in default: {e:?}"
+    );
+
+    // 2e. Config key OFF at resolve (same pending approval parked while ON) -> self_approval.
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_off, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "config off at resolve: {e:?}");
+
+    // 2f. Policy naming `dispatch_task` in `sod_tools` -> self_approval.
+    let sod_list_path = dir.path().join("policy-sod-list.yaml");
+    std::fs::write(
+        &sod_list_path,
+        "version: 1\nsod_tools:\n  - dispatch_task\nrules:\n  - name: allow_resolve\n    type: tool\n    tool: approval_resolve\n    action: allow\n",
+    )
+    .unwrap();
+    let hub_sod_list = Hub::new(make_cfg(true, Some(sod_list_path)), hub_on.db().clone());
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(
+            &hub_sod_list,
+            &owner,
+            "approval_resolve",
+            json!({ "id": aid_matrix, "decision": "approve" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "policy sod_tools: {e:?}");
+
+    // 2g. Policy naming `dispatch_task` in a `require_approval` rule with `separation_of_duties: true` -> self_approval.
+    let sod_rule_path = dir.path().join("policy-sod-rule.yaml");
+    std::fs::write(
+        &sod_rule_path,
+        "version: 1\nrules:\n  - name: sod_dispatch\n    type: tool\n    tool: dispatch_task\n    action: require_approval\n    separation_of_duties: true\n",
+    )
+    .unwrap();
+    let hub_sod_rule = Hub::new(make_cfg(true, Some(sod_rule_path)), hub_on.db().clone());
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(
+            &hub_sod_rule,
+            &owner,
+            "approval_resolve",
+            json!({ "id": aid_matrix, "decision": "approve" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "policy separation_of_duties rule: {e:?}");
+
+    // 2h. `pass_scope = "session"` stays refused (`self_approval`) even with all conditions met.
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(
+            &hub_on,
+            &owner,
+            "approval_resolve",
+            json!({ "id": aid_matrix, "decision": "approve", "pass_scope": "session" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "reusable session pass self-grant: {e:?}");
+
+    // 2i. Other tools (e.g. `plan_delete`) still refuse `self_approval` even with all fence conditions.
+    let other_tool_aid = match hub_on
+        .db()
+        .write(|tx| approvals::gate(tx, hub_on.cfg(), &owner, "plan_delete", &json!({ "id": 1 })))
+        .unwrap()
+    {
+        GateOutcome::Pending { approval_id } => approval_id,
+        other => panic!("expected pending for plan_delete: {other:?}"),
+    };
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": other_tool_aid, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "other tool must not self-approve: {e:?}");
+
+    // 2j. Agent sharing the owner's label (`requested_by_kind = 'agent'`) -> self_approval.
+    let spoof_agent = agent(DEFAULT_ORG, "operator");
+    let spoof_aid = match hub_on
+        .db()
+        .write(|tx| {
+            approvals::gate(
+                tx,
+                hub_on.cfg(),
+                &spoof_agent,
+                "dispatch_task",
+                &json!({ "task_id": tid_matrix, "agent": "operator" }),
+            )
+        })
+        .unwrap()
+    {
+        GateOutcome::Pending { approval_id } => approval_id,
+        other => panic!("expected pending for agent-labeled operator: {other:?}"),
+    };
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": spoof_aid, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "agent-requested row must not self-approve: {e:?}");
+
+    // 2k. Revoked session -> self_approval; bumped membership generation -> self_approval.
+    let stale_gen_fence = UiSessionFence { generation: owner_gen + 99, ..owner_fence.clone() };
+    let e = scope_ui_session(
+        Some(stale_gen_fence),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "stale membership generation: {e:?}");
+
+    hub_on
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE ui_sessions SET revoked_at = '2026-01-02T00:00:00+00:00' WHERE id_hash = 'hash-owner-live'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let e = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "revoked browser session: {e:?}");
+
+    // Restore live session for the accepted path.
+    hub_on
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE ui_sessions SET revoked_at = NULL WHERE id_hash = 'hash-owner-live'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 3. Accepted path: all conditions met -> approves with `self_approved: true`!
+    let approved = scope_ui_session(
+        Some(owner_fence.clone()),
+        reg.call(&hub_on, &owner, "approval_resolve", json!({ "id": aid_matrix, "decision": "approve" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved["approval"]["status"], "approved", "{approved}");
+
+    let resolved_payload: Value = hub_on
+        .db()
+        .read(|c| {
+            let raw: String = c.query_row(
+                "SELECT payload FROM event_log WHERE channel = 'agent.approval.resolved' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw).unwrap())
+        })
+        .unwrap();
+    assert_eq!(resolved_payload["tool"], "dispatch_task", "{resolved_payload}");
+    assert_eq!(resolved_payload["self_approved"], json!(true), "{resolved_payload}");
+    assert_eq!(resolved_payload["resolver_is_requester"], json!(true), "{resolved_payload}");
+
+    // 3b. Kill switch flipped OFF between resolve and retry -> consume refused (`self_approval`).
+    let e = reg.call(&hub_off, &owner, "dispatch_task", dispatch_args.clone()).await.unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "config off at consume must refuse: {e:?}");
+
+    // 3c. With config ON, identical retry consumes the pass and mints the run.
+    let started = reg.call(&hub_on, &owner, "dispatch_task", dispatch_args).await.unwrap();
+    assert_eq!(started["ok"], true, "{started}");
+    assert!(started["run_id"].as_str().is_some(), "{started}");
+}

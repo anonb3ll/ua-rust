@@ -60,9 +60,14 @@ MCP and the JSON API, as the request's caller with transport `ui`. Profiles,
 policy, the approval gate and the ledger therefore apply to the UI unchanged.
 A write that the gate parks redirects back with a notice naming the pending
 approval. A tool the caller's profile does not allow shows as an error in
-that section rather than failing the page. Approve, deny and revoke run
-`approval_resolve`, which agent profiles do not expose and which refuses
-self-approval, so an agent token cannot clear its own gate through the UI.
+that section rather than failing the page. Approve, deny and revoke run `approval_resolve`, which agent profiles do not
+expose and which refuses self-approval, so an agent token cannot clear its
+own gate through the UI. When `approval_owner_dispatch_self_approve_enabled`
+is enabled (default `false`), a verified hub owner in `default` signed into
+a live browser session (`UiSessionFence`) may approve their own one-shot
+`dispatch_task` approval provided the live policy names no separation-of-duties
+rule for `dispatch_task` (recorded as `self_approved: true`; decision-side
+browser proof only; every other tool and credential keeps `self_approval`).
 
 A page is composed from several reads (the Work board makes six
 `task_list` calls). For a **verified human's browser session** (the session

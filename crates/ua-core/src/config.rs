@@ -223,6 +223,10 @@ pub struct Config {
     /// Off by default; even when true, each organization must also opt tools in
     /// via `org_settings_update(approval_reusable_pass_tools = [...])`.
     pub approval_reusable_passes_enabled: bool,
+    /// Opt-in hub switch allowing a verified hub owner in the `default`
+    /// organization to self-approve their own one-shot `dispatch_task` request
+    /// from a live Control Center browser session (`#3467`, default `false`).
+    pub approval_owner_dispatch_self_approve_enabled: bool,
     /// Maximum duration (hours, hard ceiling 8.0, default 8.0) of a reusable approval pass.
     pub approval_reusable_pass_max_hours: f64,
     /// Default use cap (default 10, 1..=100) when an approver grants a reusable pass
@@ -1212,6 +1216,7 @@ impl Default for Config {
             approval_tools: Vec::new(),
             approval_pass_ttl_hours: 24.0,
             approval_reusable_passes_enabled: false,
+            approval_owner_dispatch_self_approve_enabled: false,
             approval_reusable_pass_max_hours: 8.0,
             approval_reusable_pass_default_max_uses: 10,
             policy_file: None,

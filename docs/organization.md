@@ -1032,7 +1032,16 @@ token issuance off until these proofs pass.
   HTTP, UI, CLI, Slack all resolve through it). Every existing resolver rule
   holds (`not_human`, `self_approval`, `resolver_mismatch`, Slack's
   `can_approve`). In `default`, approving and a human's deny or revoke keep
-  the verified-human rule. In any other organization, a decision by someone
+  the verified-human rule, with one opt-in exception (`#3467`,
+  `approval_owner_dispatch_self_approve_enabled = true`, default `false`,
+  checked at park, resolve and consume): a verified hub owner with a live
+  Control Center browser session (`UiSessionFence`) may approve their own
+  pending one-shot `dispatch_task` request (same `user` principal pair) when
+  the live policy document names no separation-of-duties rule for
+  `dispatch_task`, recorded as `self_approved: true` on the resolved event.
+  Decision-side browser proof is enforced; the request side is not proven to
+  come from a browser, and every other tool, non-browser credential or
+  reusable pass keeps `self_approval`. In any other organization, a decision by someone
   other than the requester is made by its own people through their membership
   role (`#3102`): a verified person session with a user principal, an active
   membership in the organization, and a role in the organization's

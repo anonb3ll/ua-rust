@@ -2477,7 +2477,12 @@ call; it is never carried on the caller and never hub authority.
   roles only, `auditor` refused, changed only by an `org_owner` through
   `org_settings_update`). An `org_owner` may resolve its own request in its
   own organization (`self_approved: true` on the event). `default` keeps the
-  verified-human rule.
+  verified-human rule and its `self_approval` refusal, apart from the opt-in
+  `approval_owner_dispatch_self_approve_enabled` exception (`#3467`, default
+  `false`) for a verified hub owner's live Control Center browser session
+  (`UiSessionFence`) resolving its own one-shot `dispatch_task` request when
+  no policy separation-of-duties rule names `dispatch_task` (also recorded
+  as `self_approved: true`; decision-side browser proof only).
   `a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`
   in `crates/ua-org/tests/it/humans.rs` pins this behavior.
 

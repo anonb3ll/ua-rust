@@ -49,10 +49,19 @@ pub const MAX_CALLS: i64 = 1000;
 pub const BIND_KEYS: [&str; 4] = ["company", "agent", "project", "task"];
 /// Keys the top level of the file may use. Keep in step with
 /// [`parse_policy_value`]: any other key fails the load.
-const POLICY_KEYS: [&str; 8] =
-    ["version", "enabled", "preset", "default_action", "rules", "profile_defaults", "budgets", "sync_guard"];
+const POLICY_KEYS: [&str; 9] = [
+    "version",
+    "enabled",
+    "preset",
+    "default_action",
+    "rules",
+    "profile_defaults",
+    "budgets",
+    "sync_guard",
+    "sod_tools",
+];
 /// Keys a rule may use. Keep in step with `parse_rule`.
-const RULE_KEYS: [&str; 15] = [
+const RULE_KEYS: [&str; 18] = [
     "name",
     "description",
     "type",
@@ -68,6 +77,9 @@ const RULE_KEYS: [&str; 15] = [
     "bands",
     "require_episode",
     "bind",
+    "separation_of_duties",
+    "require_distinct_approver",
+    "different_approver",
 ];
 /// Most unknown keys reported, and the longest one shown in full.
 const MAX_UNKNOWN_KEYS: usize = 20;
@@ -310,6 +322,12 @@ pub struct Policy {
     pub budgets: Vec<ua_cost::BudgetRule>,
     /// Optional sync fail-safe threshold overrides (`docs/policy.md`, task #3119).
     pub sync_guard: Option<SyncGuardPolicy>,
+    /// Tools named by an explicit separation-of-duties declaration in the
+    /// policy document (`sod_tools` or a `require_approval` rule with
+    /// `separation_of_duties` / `require_distinct_approver` /
+    /// `different_approver: true`), extracted identically to
+    /// `ua_store::evidence_bundle::extract_sod_tools_from_doc`.
+    pub sod_tools: Vec<String>,
     /// Canonical SHA-256 (`config_revisions::doc_sha`) of the parsed policy
     /// mapping (`#3416`, `#3397` S1).
     pub document_sha256: String,
@@ -335,6 +353,7 @@ impl Default for Policy {
             profile_defaults: BTreeMap::new(),
             budgets: Vec::new(),
             sync_guard: None,
+            sod_tools: Vec::new(),
             document_sha256: crate::policy_binding::builtin_default_sha256(),
         }
     }
@@ -577,6 +596,19 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
         }
     }
     let rules = preset_rules.into_iter().chain(rules).collect::<Vec<_>>();
+    match map.get("sod_tools") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let ok = item.as_str().is_some_and(|s| !s.trim().is_empty());
+                if !ok {
+                    return Err(format!("policy 'sod_tools' entries must be non-empty strings, got {item}"));
+                }
+            }
+        }
+        Some(_) => return Err("policy 'sod_tools' must be a list of tool names".into()),
+    }
+    let sod_tools = ua_store::evidence_bundle::extract_sod_tools_from_doc(data);
     let budgets = ua_cost::parse_budgets_value(map.get("budgets"))?;
     let sync_guard = parse_sync_guard_value(map.get("sync_guard"))?;
     Ok(Policy {
@@ -588,6 +620,7 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
         profile_defaults,
         budgets,
         sync_guard,
+        sod_tools,
         document_sha256,
     })
 }
@@ -857,6 +890,14 @@ fn parse_rule(item: &Value) -> Result<PolicyRule, String> {
             return Err(format!("policy rule {name:?}: 'require_episode' must be true or false, got {v}"));
         }
     };
+    for sod_key in ["separation_of_duties", "require_distinct_approver", "different_approver"] {
+        match r.get(sod_key) {
+            None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+            Some(v) => {
+                return Err(format!("policy rule {name:?}: '{sod_key}' must be true or false, got {v}"));
+            }
+        }
+    }
     let bind = parse_bind(&name, r.get("bind"))?;
     let rule = PolicyRule {
         description: str_of("description", ""),

@@ -109,6 +109,23 @@ Because the tool gates itself, adding `dispatch_task` to `approval_tools` or
 to a policy `require_approval` rule adds a second approval of the raw
 arguments.
 
+**Opt-in hub-owner self-approval (`#3467`, default off).** By default,
+`approval_resolve` in `default` requires a human approver distinct from the
+requester (`self_approval`). Setting
+`approval_owner_dispatch_self_approve_enabled = true` enables a narrow
+exception for one-shot `dispatch_task` approvals only: a verified hub owner
+in `default` with a live Control Center browser session (`UiSessionFence`)
+may approve their own pending `dispatch_task` request (matching `user`
+principal pair) when the live policy document names no separation-of-duties
+rule for `dispatch_task` (`sod_tools` or a `require_approval` rule with
+`separation_of_duties` / `require_distinct_approver` / `different_approver:
+true`), recorded as `self_approved: true`. Decision-side browser proof is
+enforced; the request side is not proven to come from a browser. The config
+switch is checked at park (refusing browser-session hub-owner starts before
+parking when off), resolve, and pass consumption. `dispatch_resume`,
+`dispatch_retry_cancellation`, reusable passes (`pass_scope = "session"`),
+and non-browser credentials keep the `self_approval` refusal.
+
 ## The run credential
 
 A harness with `pass_agent_token = true` gets a hub credential in

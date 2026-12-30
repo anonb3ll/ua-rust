@@ -16409,3 +16409,374 @@ fn v4_merkle_real_exporter_growth_with_old_pin_and_v3_pin_warning() {
         v_v3_pinned.warnings
     );
 }
+
+/// `#3467` Part 1 offline verifier test matrix across both v3 and v4 bundles
+/// and both Core (`VerifyOptions::core()`) and Extended
+/// (`VerifyOptions::extended(None)`):
+/// - accepted ONLY when `self_approved: true` + org `"default"` + tool
+///   `"dispatch_task"` + one-shot + bundled policy names no SoD rule for
+///   `"dispatch_task"`, reporting `"approved by its requester (hub owner, as
+///   recorded by the hub)"` (`HubAsserted` in Extended, never `Verified`);
+/// - removing each condition one at a time -> `receipt_sod_violation` in both
+///   Core and Extended (for both v3 and v4):
+///   1. `self_approved` absent (or `false`),
+///   2. org != `"default"`,
+///   3. tool != `"dispatch_task"` (`dispatch_resume`),
+///   4. non-one-shot (`agent.approval.pass_granted` or `consumed` with
+///      `pass_scope = "session"`),
+///   5. bundled policy names `"dispatch_task"` in `sod_tools`,
+///   6. bundled policy names `"dispatch_task"` in a `require_approval` rule
+///      with `separation_of_duties: true`,
+///   7. bundled policy revision missing its `document` (fail-closed).
+#[test]
+fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
+    use ua_store::evidence_bundle::BundleExportFormat;
+
+    const PHRASE: &str = "approved by its requester (hub owner, as recorded by the hub)";
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+
+    struct Case {
+        name: &'static str,
+        org_id: &'static str,
+        tool: &'static str,
+        self_approved: Option<bool>,
+        policy_doc: Option<Value>,
+        strip_policy_doc_in_bundle: bool,
+        add_pass_granted: bool,
+        add_session_consumed: bool,
+        expect_ok: bool,
+    }
+
+    let clean_policy = json!({
+        "version": 1,
+        "rules": [{ "name": "rate_dispatch", "type": "rate_limit", "tool": "dispatch_task", "action": "allow" }]
+    });
+    let sod_list_policy = json!({
+        "version": 1,
+        "sod_tools": ["dispatch_task"],
+        "rules": []
+    });
+    let sod_rule_policy = json!({
+        "version": 1,
+        "rules": [{
+            "name": "sod_dispatch",
+            "type": "tool",
+            "tool": "dispatch_task",
+            "action": "require_approval",
+            "separation_of_duties": true
+        }]
+    });
+
+    let cases = [
+        Case {
+            name: "accepted_default_dispatch_task_one_shot_no_sod",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: true,
+        },
+        Case {
+            name: "refuse_missing_self_approved",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: None,
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_self_approved_false",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(false),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_non_default_org",
+            org_id: "org-b",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_wrong_tool",
+            org_id: "default",
+            tool: "dispatch_resume",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_reusable_pass_granted",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: true,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_reusable_pass_consumed",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy.clone()),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: true,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_tools_list",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_list_policy),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_policy_sod_rule",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(sod_rule_policy),
+            strip_policy_doc_in_bundle: false,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+        Case {
+            name: "refuse_missing_policy_document",
+            org_id: "default",
+            tool: "dispatch_task",
+            self_approved: Some(true),
+            policy_doc: Some(clean_policy),
+            strip_policy_doc_in_bundle: true,
+            add_pass_granted: false,
+            add_session_consumed: false,
+            expect_ok: false,
+        },
+    ];
+
+    for case in &cases {
+        let (_d, db) = open_test_db();
+        let payload_obj = json!({ "task_id": 7, "agent": "builder-1" });
+        let canon = ua_core::canonical::to_string(&payload_obj);
+        let digest = sha256_hex(canon.as_bytes());
+        let cp_id = format!("cp-{}", case.name);
+        db.write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            if case.org_id != "default" {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES (?1, ?1, 'Org B', '2026-11-20T00:00:00Z')",
+                    [case.org_id],
+                )?;
+            }
+            let mut pol_sha: Option<String> = None;
+            if let Some(doc) = &case.policy_doc {
+                let doc_canon = ua_core::canonical::to_string(doc);
+                let doc_sha = sha256_hex(doc_canon.as_bytes());
+                pol_sha = Some(doc_sha.clone());
+                let stored_doc = if case.strip_policy_doc_in_bundle { "" } else { doc_canon.as_str() };
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                     VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+                    params![stored_doc, doc_sha],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.config.revision",
+                        json!({
+                            "schema": 1,
+                            "kind": "policy",
+                            "revision": 1,
+                            "action": "commit",
+                            "document_sha256": doc_sha,
+                            "raw_sha256": doc_sha,
+                            "approval_id": null,
+                            "diff": ""
+                        }),
+                    )
+                    .by("operator"),
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (10, ?1, ?2, ?3, 'operator', 'approved', 'operator', 'http', \
+                 '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                params![case.org_id, case.tool, canon],
+            )?;
+            let mut req_ev = json!({
+                "approval_id": 10,
+                "tool": case.tool,
+                "requested_by": "operator",
+                "requested_by_kind": "user",
+                "requested_by_id": "u-owner-1",
+                "payload_sha256": digest,
+            });
+            let mut res_ev = json!({
+                "approval_id": 10,
+                "tool": case.tool,
+                "decision": "approve",
+                "resolved_by": "operator",
+                "resolved_by_kind": "user",
+                "resolved_by_id": "u-owner-1",
+                "resolver_is_requester": true,
+                "transport": "http",
+                "payload_sha256": digest,
+                "expires_at": "2026-11-21T00:05:00Z",
+            });
+            if let Some(sa) = case.self_approved {
+                res_ev["self_approved"] = json!(sa);
+            }
+            if let Some(sha) = pol_sha {
+                req_ev["policy_revision"] = json!(1);
+                req_ev["policy_document_sha256"] = json!(sha);
+                req_ev["policy_binding_mode"] = json!("config_revision");
+                res_ev["policy_revision"] = json!(1);
+                res_ev["policy_document_sha256"] = json!(sha);
+                res_ev["policy_binding_mode"] = json!("config_revision");
+            }
+            ledger::append(tx, EventInput::new(case.org_id, "agent.approval.requested", req_ev).by("operator"))?;
+            ledger::append(tx, EventInput::new(case.org_id, "agent.approval.resolved", res_ev).by("operator"))?;
+            if case.add_pass_granted {
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        case.org_id,
+                        "agent.approval.pass_granted",
+                        json!({
+                            "pass_id": 1,
+                            "source_approval_id": 10,
+                            "tool": case.tool,
+                            "scope_kind": "session",
+                            "requester_kind": "user",
+                            "requester_id": "u-owner-1",
+                            "approved_by": "operator",
+                            "max_uses": 5,
+                            "expires_at": "2026-11-21T00:05:00Z"
+                        }),
+                    )
+                    .by("operator"),
+                )?;
+            }
+            if case.add_session_consumed {
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        case.org_id,
+                        "agent.approval.consumed",
+                        json!({
+                            "approval_id": 10,
+                            "pass_id": 1,
+                            "pass_scope": "session",
+                            "tool": case.tool,
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("operator"),
+                )?;
+            }
+            write_hub_cp_at_head(tx, &cp_id, &sk, FIXTURE_KEY_ID)?;
+            Ok(())
+        })
+        .unwrap();
+
+        for (fmt_label, fmt) in [("v3", BundleExportFormat::V3), ("v4", BundleExportFormat::V4)] {
+            let out = tempdir().unwrap();
+            let mut opts = export_opts(&cp_id);
+            opts.format = fmt;
+            db.read(|c| export_bundle(c, out.path(), &opts)).unwrap();
+            match fmt {
+                BundleExportFormat::V3 => sign_bundle_offline(out.path(), &sk),
+                BundleExportFormat::V4 => sign_v4_bundle_dir(out.path(), FIXTURE_KEY_SEED),
+                _ => unreachable!(),
+            }
+
+            let v_core = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::core(),
+            );
+            let v_ext = ua_verify::verify_bundle_with_options(
+                out.path(),
+                &ua_trust,
+                &ua_verify::VerifyOptions::extended(None),
+            );
+
+            if case.expect_ok {
+                assert!(v_core.ok, "{} ({fmt_label} core): {v_core:?}", case.name);
+                assert!(
+                    v_core.separation_of_duties.basis.contains(PHRASE),
+                    "{} ({fmt_label} core) must report hub-owner self-approval phrase: {:?}",
+                    case.name,
+                    v_core.separation_of_duties
+                );
+                assert!(
+                    !v_core.separation_of_duties.basis.contains("none resolved by its requester"),
+                    "{} ({fmt_label} core) must not claim independent approval: {:?}",
+                    case.name,
+                    v_core.separation_of_duties
+                );
+
+                assert!(v_ext.ok, "{} ({fmt_label} extended): {v_ext:?}", case.name);
+                assert_eq!(
+                    v_ext.separation_of_duties.status,
+                    ua_verify::Status::HubAsserted,
+                    "{} ({fmt_label} extended) must never grade self-approval as Verified: {:?}",
+                    case.name,
+                    v_ext.separation_of_duties
+                );
+                assert!(
+                    v_ext.separation_of_duties.basis.contains(PHRASE),
+                    "{} ({fmt_label} extended) must report hub-owner self-approval phrase: {:?}",
+                    case.name,
+                    v_ext.separation_of_duties
+                );
+            } else {
+                assert_eq!(
+                    (v_core.exit_code, v_core.reason.as_deref()),
+                    (1, Some("receipt_sod_violation")),
+                    "{} ({fmt_label} core): {v_core:?}",
+                    case.name
+                );
+                assert_eq!(
+                    (v_ext.exit_code, v_ext.reason.as_deref()),
+                    (1, Some("receipt_sod_violation")),
+                    "{} ({fmt_label} extended): {v_ext:?}",
+                    case.name
+                );
+            }
+        }
+    }
+}

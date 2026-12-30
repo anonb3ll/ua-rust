@@ -596,14 +596,26 @@ a different principal acted.
 **Egress.** Both pairs are on the export allow-list
 (`crates/ua-store/src/evidence_bundle/export_schema.rs`), as a principal-kind
 enum and an opaque id. `self_approved: Bool` is allow-listed on
-`agent.approval.resolved` too (#3102): present only when an `org_owner`
-resolved its own request in its own non-default organization, absent
-otherwise. That is not cosmetic: the exporter stubs any row carrying an
-unlisted key, so a pair left off the list would turn both approval events
-into hash-only stubs and take every receipt with them. A `self_approved`
-receipt still carries `resolver_is_requester: true`; how the SoD check reads
-that fact when approval events move to the row's organization is tracked on
-#3106. The field check accepts
+`agent.approval.resolved` too (#3102, #3467): present when an `org_owner`
+resolved its own request in its own non-default organization, or when a
+verified hub owner in `default` resolved its own one-shot `dispatch_task`
+request from a live Control Center browser session with
+`approval_owner_dispatch_self_approve_enabled = true` and no policy
+separation-of-duties rule for `dispatch_task`, and absent otherwise. That is
+not cosmetic: the exporter stubs any row carrying an unlisted key, so a pair
+left off the list would turn both approval events into hash-only stubs and
+take every receipt with them. A `self_approved` receipt still carries
+`resolver_is_requester: true`. The offline verifier (`ua-verify`, both Core
+and Extended) accepts a requester-approved receipt only when all five hold:
+`self_approved: true`, organization `"default"`, tool `"dispatch_task"`,
+one-shot (no reusable pass grant or non-`once` scope), and the bundled policy
+document names no separation-of-duties rule for `dispatch_task`; every other
+requester-approved receipt remains `receipt_sod_violation`. Because a bundle
+cannot prove hub-owner identity on its own, the verifier never grades such a
+claim as independently verified and reports it as `approved by its requester
+(hub owner, as recorded by the hub)` (`HubAsserted` in Extended). Older
+verifiers refuse bundles containing such a receipt with
+`receipt_sod_violation`. The field check accepts
 `null`, so a **redacted** pair — another organization's — exports as `null`
 rather than stubbing the row. An **unrecorded** pair is different: the writer
 omits both keys, so it is absent from the payload altogether, and nothing
