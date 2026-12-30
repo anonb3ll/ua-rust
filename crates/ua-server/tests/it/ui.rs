@@ -111,7 +111,7 @@ fn post_json(uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
 
 /// GET a UI page and return the CSRF cookie it sets.
 async fn csrf_cookie(app: &Router, token: Option<&str>) -> String {
-    let resp = send(app, get("/ui/messages", token)).await;
+    let resp = send(app, get("/ui/app", token)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cookie = resp.headers().get(header::SET_COOKIE).expect("csrf cookie").to_str().unwrap().to_string();
     assert!(cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"), "{cookie}");
@@ -208,37 +208,12 @@ async fn every_page_renders_with_its_key_elements() {
         .await
         .unwrap();
 
-    let pages: Vec<(String, Vec<&str>)> = vec![(
-        "/ui/messages".into(),
-        vec![
-            "hello from builder",
-            "unread",
-            "/login",
-            "href=\"/ui/app/work\"",
-            "href=\"/ui/app/plans\"",
-            "href=\"/ui/app/agents\"",
-            "href=\"/ui/app/runs\"",
-            "href=\"/ui/app/routines\"",
-            "href=\"/ui/app/costs\"",
-            "href=\"/ui/app/memory\"",
-            "href=\"/ui/app/kg\"",
-            "href=\"/ui/app/computations\"",
-            "href=\"/ui/app/activity\"",
-            "href=\"/ui/app/sign-ins\"",
-            "OAuth sign-ins",
-        ],
-    )];
-    for (uri, needles) in pages {
-        let resp = send(&app, get(&uri, None)).await;
-        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-        let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().to_string();
-        assert!(csp.contains("script-src 'self'"), "{uri}: {csp}");
-        let html = body_text(resp).await;
-        assert!(html.contains("hx-headers='{\"X-CSRF-Token\":"), "{uri} lacks the csrf header");
-        for n in needles {
-            assert!(html.contains(n), "{uri} lacks {n:?}");
-        }
-    }
+    // React Control Center shell renders with CSP security headers.
+    let resp = send(&app, get("/ui/app", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("script-src 'self'"), "/ui/app: {csp}");
+    assert!(body_text(resp).await.contains("id=\"root\""));
 
     // Legacy classic Work and Task detail routes redirect 302 to React /ui/app/work.
     let resp = send(&app, get("/ui/work?project=demo&priority=high", None)).await;
@@ -270,10 +245,12 @@ async fn every_page_renders_with_its_key_elements() {
     assert_eq!(resp.headers()[header::LOCATION], "/ui/app/activity?channel_prefix=agent.memory.");
     let resp = send(&app, get("/ui/activity/stream", None)).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    // Legacy classic Agents, Runs, Routines, Costs, Knowledge Graph, and Computations routes redirect 302 to React /ui/app.
+    // Legacy classic Agents, Messages, Runs, Routines, Costs, Knowledge Graph, and Computations routes redirect 302 to React /ui/app.
     for (from, to) in [
         ("/ui/agents", "/ui/app/agents"),
         ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
+        ("/ui/messages", "/ui/app/messages"),
+        ("/ui/messages?agent=builder-1&unread=1", "/ui/app/messages?agent=builder-1&unread=1"),
         ("/ui/runs?agent=builder-1", "/ui/app/runs?agent=builder-1"),
         ("/ui/runs/run-1", "/ui/app/runs/run-1"),
         ("/ui/routines", "/ui/app/routines"),
@@ -453,6 +430,8 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
         ("/ui/agents", "/ui/app/agents"),
         ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
+        ("/ui/messages", "/ui/app/messages"),
+        ("/ui/messages?agent=builder-1&unread=1", "/ui/app/messages?agent=builder-1&unread=1"),
         ("/ui/memory", "/ui/app/memory"),
         ("/ui/memory?q=cache&tag=ops", "/ui/app/memory?q=cache&tag=ops"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
@@ -514,6 +493,8 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
         ("/ui/agents", "/ui/app/agents"),
         ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
+        ("/ui/messages", "/ui/app/messages"),
+        ("/ui/messages?agent=builder-1&unread=1", "/ui/app/messages?agent=builder-1&unread=1"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
         ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
         ("/ui/kg", "/ui/app/kg"),
@@ -617,14 +598,19 @@ async fn a_gated_ui_write_parks_and_says_so() {
 #[tokio::test]
 async fn profile_limits_show_as_section_errors() {
     let (app, _state) = app(config());
-    // The operator profile has no message_list or agent_list tool.
-    let html = body_text(send(&app, get("/ui/messages", Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("message_list is not available to your profile"), "{html}");
-    let denied = send(&app, post_json("/api/tools/agent_list", Some(OPERATOR_TOKEN), json!({}))).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    for (from, to) in
-        [("/ui/work", "/ui/app/work"), ("/ui/plans", "/ui/app/plans"), ("/ui/agents", "/ui/app/agents")]
-    {
+    // The operator profile has neither message_list nor agent_list.
+    for tool in ["message_list", "agent_list"] {
+        let denied =
+            send(&app, post_json(&format!("/api/tools/{tool}"), Some(OPERATOR_TOKEN), json!({}))).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{tool}");
+        assert_eq!(body_json(denied).await["reason_code"], "profile_denied", "{tool}");
+    }
+    for (from, to) in [
+        ("/ui/work", "/ui/app/work"),
+        ("/ui/plans", "/ui/app/plans"),
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/messages", "/ui/app/messages"),
+    ] {
         let resp = send(&app, get(from, Some(OPERATOR_TOKEN))).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
         assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
@@ -1211,7 +1197,7 @@ fn hidden_input(html: &str, name: &str) -> Option<String> {
 async fn sign_out_is_a_post_form_with_the_session_csrf_token() {
     let hub = common::TestHub::new(common::config());
     let cookie = hub.sign_in("operator").await;
-    let page = hub.send(common::get("/ui/messages", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/login/passkeys", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     let html = common::text_body(page).await;
 
@@ -1487,24 +1473,16 @@ async fn a_switched_session_sees_only_its_organizations_inbox() {
     assert!(common::location(&page).starts_with("/login?next="));
 }
 
-/// The CSRF token a rendered page puts in `hx-headers` on `<body>`.
-fn hx_header_token(html: &str) -> Option<String> {
-    let key = "\"X-CSRF-Token\": \"";
-    let at = html.find("hx-headers=")?;
-    let start = at + html[at..].find(key)? + key.len();
-    Some(html[start..start + html[start..].find('"')?].to_string())
-}
-
 fn task_count(state: &AppState) -> i64 {
     state.hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?)).unwrap()
 }
 
 /// A signed-in browser (cookie session, no bearer) posting to `/ui`: the
-/// token the page renders, in the htmx header or in a no-JS `_csrf` form
-/// field, is the one `ui::csrf::protect` expects; a wrong or missing token is
-/// refused (#2938). Valid-token pass-through is exercised against a small
-/// `/ui/_csrf_probe` handler wrapped in the identical production middleware
-/// stack now that all classic `/ui` POST forms are retired.
+/// session's CSRF token, in the `X-CSRF-Token` header or in a no-JS `_csrf`
+/// form field, is the one `ui::csrf::protect` expects; a wrong or missing
+/// token is refused (#2938). Valid-token pass-through is exercised against a
+/// small `/ui/_csrf_probe` handler wrapped in the identical production
+/// middleware stack now that all classic `/ui` POST forms are retired.
 #[tokio::test]
 async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     let mut cfg = common::config();
@@ -1514,16 +1492,14 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     let cookie = hub.sign_in("operator").await;
     let session_token = hub.csrf(&cookie).await;
 
-    let page = hub.send(common::get("/ui/messages", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/ui/app", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     // A session needs no `ua_csrf` cookie: its own token is the one checked.
     assert!(
         !page.headers().get_all(header::SET_COOKIE).iter().any(|v| v.as_bytes().starts_with(b"ua_csrf=")),
         "a session page set a ua_csrf cookie"
     );
-    let html = common::text_body(page).await;
-    let hx = hx_header_token(&html).expect("hx-headers carries a CSRF token");
-    assert_eq!(hx, session_token, "the page renders the session's token");
+    let hx = session_token.clone();
 
     let post = |header_token: Option<&str>, body: &str| {
         let mut b = Request::post("/ui/_csrf_probe")

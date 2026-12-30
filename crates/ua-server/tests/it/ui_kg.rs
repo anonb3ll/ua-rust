@@ -103,7 +103,7 @@ fn post_tool(tool: &str, token: &str, args: Value) -> Request<Body> {
 }
 
 async fn csrf_cookie(app: &Router, token: Option<&str>) -> String {
-    let resp = send(app, get("/ui/messages", token)).await;
+    let resp = send(app, get("/ui/app", token)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cookie = resp.headers().get(header::SET_COOKIE).expect("csrf cookie").to_str().unwrap().to_string();
     cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string()

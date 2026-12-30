@@ -341,7 +341,6 @@ async fn limits_that_are_off_change_no_answer() {
             h.post("/api/tools/run_list", json!({ "limit": "x" })).await,
             h.get("/api/board").await,
             h.get("/api/nodes").await,
-            h.get("/ui/messages").await,
             h.get("/api/runs/none").await,
         ] {
             out.push((resp.status(), settled(&text_body(resp).await)));
@@ -359,7 +358,7 @@ async fn limits_that_are_off_change_no_answer() {
     let unset = setup_with(None, false, |_| {});
     let want = answers(&unset).await;
     assert_eq!(want[0].0, StatusCode::OK);
-    assert_eq!(want[6].0, StatusCode::NOT_FOUND);
+    assert_eq!(want[5].0, StatusCode::NOT_FOUND);
     let off = setup("enabled: false\n");
     assert_eq!(answers(&off).await, want);
     assert!(off.hub.org_limits_usage(&builder()).is_none());
@@ -392,17 +391,11 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
     ] {
         assert_limited(resp, "requests").await;
     }
-    for path in ["/ui/messages"] {
-        let resp = h.get(path).await;
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
-        assert!(resp.headers().contains_key(header::RETRY_AFTER), "{path}");
-        assert!(text_body(resp).await.contains("Try again later"), "{path}");
-    }
     assert_eq!(h.count("tool_calls"), calls, "a refusal wrote a row");
 
     // A caller who is not let in never reaches a budget.
     let before = h.hub.org_limits_usage(&builder()).unwrap();
-    for path in ["/api/board", "/ui/messages", "/api/events/stream", "/api/nodes"] {
+    for path in ["/api/board", "/api/events/stream", "/api/nodes"] {
         let resp = h.send(get(path, None, None)).await;
         assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
         assert_ne!(resp.status(), StatusCode::OK, "{path}");
@@ -459,7 +452,6 @@ async fn limits_that_cannot_be_enforced_are_a_503() {
         assert!(!resp.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(text_body(resp).await, format!(r#"{{"error":"{ORGANIZATION_LIMITS_UNAVAILABLE}"}}"#));
     }
-    assert_eq!(h.get("/ui/messages").await.status(), StatusCode::SERVICE_UNAVAILABLE);
     let refused = h.tool("task_list", json!({})).await;
     assert_eq!(refused["result"]["structuredContent"]["error"], ORGANIZATION_LIMITS_UNAVAILABLE, "{refused}");
     // The operator can still look and decide.
@@ -479,12 +471,7 @@ async fn a_request_of_many_calls_is_charged_once() {
     h.advance(3);
     h.post("/api/tools/task_add", json!({ "title": "demo" })).await;
     h.drain().await;
-    for path in [
-        "/api/tasks?completed_after=2026-01-01",
-        "/api/board?include_cancelled=1",
-        "/api/nodes",
-        "/ui/messages",
-    ] {
+    for path in ["/api/tasks?completed_after=2026-01-01", "/api/board?include_cancelled=1", "/api/nodes"] {
         h.advance(1);
         let resp = h.get(path).await;
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
@@ -521,6 +508,8 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/plans/none",
         "/ui/delegations/1",
         "/ui/agents",
+        "/ui/messages",
+        "/ui/messages?agent=builder-1&unread=1",
         "/ui/memory",
         "/ui/memory?q=cache",
         "/ui/memory/1",
@@ -863,7 +852,7 @@ async fn an_unknown_or_suspended_organization_gets_no_budget_from_an_adapter() {
         for spend in [
             Spend::Call { name: "task_list", args: &args },
             Spend::Call { name: "task_add", args: &args },
-            Spend::Work { operation: "/ui/messages", work: Work::Read },
+            Spend::Work { operation: "/api/board", work: Work::Read },
             Spend::Work { operation: "tasks/get", work: Work::Read },
             Spend::Work { operation: "workflow_run", work: Work::Write },
         ] {

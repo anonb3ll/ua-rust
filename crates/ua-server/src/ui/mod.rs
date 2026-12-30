@@ -12,7 +12,6 @@
 
 pub mod csrf;
 
-mod coord;
 mod spa;
 
 use std::collections::HashMap;
@@ -54,7 +53,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/plans/{id}", get(redirect_plan_detail))
         .route("/ui/delegations/{id}", get(redirect_delegation_detail))
         .route("/ui/agents", get(redirect_agents))
-        .route("/ui/messages", get(coord::messages))
+        .route("/ui/messages", get(redirect_messages))
         .route("/ui/runs", get(redirect_runs))
         .route("/ui/runs/{id}", get(redirect_run_detail))
         .route("/ui/routines", get(redirect_routines))
@@ -186,6 +185,14 @@ async fn redirect_agents(headers: HeaderMap, uri: Uri) -> Response {
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/agents?{q}"),
         _ => "/ui/app/agents".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_messages(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/messages?{q}"),
+        _ => "/ui/app/messages".to_string(),
     };
     redirect_to_app(&headers, loc)
 }

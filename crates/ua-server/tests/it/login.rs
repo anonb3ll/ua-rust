@@ -324,7 +324,7 @@ async fn sign_out_works_from_every_page_over_plain_http() {
     cfg.public_url = Some("http://hub.example.com:8765".into());
     cfg.ui_cookie_secure = false;
     let hub = TestHub::new(cfg);
-    for path in ["/login/passkeys", "/ui/messages"] {
+    for path in ["/login/passkeys"] {
         let cookie = hub.sign_in("operator").await;
         let page = hub.send(get(path, Some(&cookie), None)).await;
         assert_eq!(page.status(), 200, "{path}");
@@ -957,7 +957,7 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
     // Tenant access: reads of its own organization still work.
     let (status, v) = cookie_call(&hub, &removed, "task_list", json!({})).await;
     assert_eq!(status, 200, "{v}");
-    let page = hub.send(get("/ui/messages", Some(&removed), None)).await;
+    let page = hub.send(get("/ui/app", Some(&removed), None)).await;
     assert_eq!(page.status(), 200);
     let board = hub.send(get("/api/board", Some(&removed), None)).await;
     assert_eq!(board.status(), 200);
