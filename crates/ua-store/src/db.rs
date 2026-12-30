@@ -598,6 +598,21 @@ impl Db {
         oauth: Option<crate::ledger::OAuthCallContext>,
         f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
     ) -> UaResult<T> {
+        let mut body = Body::new(f);
+        self.write_erased(actor, provenance, oauth, &mut |wtx: &mut WriteTx<'_>| body.run(|f| f(wtx)))?;
+        body.value()
+    }
+
+    /// [`Db::write_as`] for a body that returns nothing. Every [`Db::write`]
+    /// and [`Db::write_async`] runs through this one function: what is
+    /// compiled for each caller is only its own body.
+    fn write_erased(
+        &self,
+        actor: Option<crate::ledger::LedgerActor>,
+        provenance: Option<ua_core::CallerProvenance>,
+        oauth: Option<crate::ledger::OAuthCallContext>,
+        f: &mut dyn FnMut(&mut WriteTx<'_>) -> UaResult<()>,
+    ) -> UaResult<()> {
         let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
         let (out, pending) =
             run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, oauth, f);
@@ -812,6 +827,13 @@ impl Db {
     /// Run `f` on a read connection. Blocking: from async code use
     /// [`Db::read_async`].
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> UaResult<T>) -> UaResult<T> {
+        let mut body = Body::new(f);
+        self.read_erased(&mut |conn: &Connection| body.run(|f| f(conn)))?;
+        body.value()
+    }
+
+    /// [`Db::read`] for a body that returns nothing, compiled once.
+    fn read_erased(&self, f: &mut dyn FnMut(&Connection) -> UaResult<()>) -> UaResult<()> {
         // An in-memory database has one connection: read on the writer.
         if self.inner.path.is_none() {
             let conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
@@ -825,6 +847,13 @@ impl Db {
     /// (for example to install a temporary SQLite `progress_handler` deadline).
     /// Blocking: from async code use [`Db::read_mut_async`].
     pub fn read_mut<T>(&self, f: impl FnOnce(&mut Connection) -> UaResult<T>) -> UaResult<T> {
+        let mut body = Body::new(f);
+        self.read_mut_erased(&mut |conn: &mut Connection| body.run(|f| f(conn)))?;
+        body.value()
+    }
+
+    /// [`Db::read_mut`] for a body that returns nothing, compiled once.
+    fn read_mut_erased(&self, f: &mut dyn FnMut(&mut Connection) -> UaResult<()>) -> UaResult<()> {
         if self.inner.path.is_none() {
             let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut conn)));
@@ -989,9 +1018,7 @@ impl Db {
         let actor = crate::ledger::current_actor();
         let provenance = crate::approvals::current_caller_provenance();
         let oauth = crate::ledger::current_oauth_context();
-        crate::hold::spawn_blocking(move || db.write_as(actor, provenance, oauth, f))
-            .await
-            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+        crate::hold::run(move || db.write_as(actor, provenance, oauth, f)).await
     }
 
     /// Async wrapper around [`Db::read`].
@@ -1000,9 +1027,7 @@ impl Db {
         f: impl FnOnce(&Connection) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        crate::hold::spawn_blocking(move || db.read(f))
-            .await
-            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+        crate::hold::run(move || db.read(f)).await
     }
 
     /// Async wrapper around [`Db::read_mut`].
@@ -1011,9 +1036,7 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        crate::hold::spawn_blocking(move || db.read_mut(f))
-            .await
-            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+        crate::hold::run(move || db.read_mut(f)).await
     }
 }
 
@@ -1134,7 +1157,37 @@ pub(crate) fn write_on_connection<T>(
     conn: &mut Connection,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> UaResult<T> {
-    run_write(conn, None, None, None, None, f).0
+    let mut body = Body::new(f);
+    run_write(conn, None, None, None, None, &mut |wtx: &mut WriteTx<'_>| body.run(|f| f(wtx))).0?;
+    body.value()
+}
+
+/// A caller's body and the value it returned, for a core that is compiled
+/// once and so cannot know the value's type: the core runs the body through
+/// a closure that returns nothing, and the caller takes the value afterwards.
+struct Body<F, T> {
+    f: Option<F>,
+    value: Option<T>,
+}
+
+impl<F, T> Body<F, T> {
+    fn new(f: F) -> Self {
+        Self { f: Some(f), value: None }
+    }
+
+    /// Run the body, once, as `call` applies it. A second run is refused:
+    /// a core that asked twice would otherwise repeat a caller's writes.
+    fn run(&mut self, call: impl FnOnce(F) -> UaResult<T>) -> UaResult<()> {
+        let f = self.f.take().ok_or_else(|| UaError::internal("a database body was run twice"))?;
+        self.value = Some(call(f)?);
+        Ok(())
+    }
+
+    /// What the body returned. Only asked after the core reported success,
+    /// which it does only after it ran the body.
+    fn value(self) -> UaResult<T> {
+        self.value.ok_or_else(|| UaError::internal("a database body was never run"))
+    }
 }
 
 fn advance_wal_backoff(st: &mut WalCheckpointState, cfg: WalRestartConfig, in_hard_tier: bool) {
@@ -1156,14 +1209,14 @@ fn run_restart_checkpoint(conn: &Connection, timeout: Duration) -> rusqlite::Res
 /// One write transaction on `conn`: the result of `f` (or of the commit)
 /// and the events to broadcast. When the transaction does not commit, the
 /// surviving events are recorded in a transaction of their own.
-fn run_write<T>(
+fn run_write(
     conn: &mut Connection,
     deadline: Option<&Arc<AtomicU64>>,
     actor: Option<crate::ledger::LedgerActor>,
     provenance: Option<ua_core::CallerProvenance>,
     oauth: Option<crate::ledger::OAuthCallContext>,
-    f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
-) -> (UaResult<T>, Vec<Event>) {
+    f: &mut dyn FnMut(&mut WriteTx<'_>) -> UaResult<()>,
+) -> (UaResult<()>, Vec<Event>) {
     let (failure, surviving) = {
         let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
             Ok(tx) => tx,
@@ -1189,8 +1242,8 @@ fn run_write<T>(
             (UaError::internal(reason), surviving)
         } else {
             match out {
-                Ok(v) => match tx.commit() {
-                    Ok(()) => return (Ok(v), pending),
+                Ok(()) => match tx.commit() {
+                    Ok(()) => return (Ok(()), pending),
                     Err(e) => (UaError::from(e), surviving),
                 },
                 // Dropping the transaction rolls it back.
@@ -2450,5 +2503,144 @@ mod tests {
             completed_between >= 20,
             "other reads must keep completing between backed-off pauses, got {completed_between} ({stats:?})"
         );
+    }
+
+    fn rows(db: &Db) -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap()
+    }
+
+    fn insert(tx: &WriteTx<'_>) -> UaResult<()> {
+        tx.execute("INSERT INTO t (v) VALUES ('x')", [])?;
+        Ok(())
+    }
+
+    /// Another connection can start a write: the database's own writer has
+    /// no transaction open.
+    fn no_write_is_open(db: &Db) {
+        let other = Connection::open(db.path().unwrap()).unwrap();
+        other.busy_timeout(Duration::from_millis(200)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").expect("a write transaction was left open");
+    }
+
+    /// Each helper runs the body it is given exactly once and hands back
+    /// what the body returned, whether that is a value or an error.
+    #[tokio::test]
+    async fn every_helper_runs_its_body_once_and_returns_its_result() {
+        use std::sync::atomic::AtomicUsize;
+        let (_dir, db) = file_db();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ran = |runs: &Arc<AtomicUsize>| {
+            let runs = runs.clone();
+            move || runs.fetch_add(1, Ordering::SeqCst)
+        };
+        let refused = || UaError::denied("refused", "no");
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        assert_eq!(db.write(|_| Ok((a(), "w"))).unwrap().1, "w");
+        assert_eq!(db.read(|_| Ok((b(), "r"))).unwrap().1, "r");
+        assert_eq!(db.read_mut(|_| Ok((c(), "m"))).unwrap().1, "m");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        assert_eq!(db.write_async(move |_| Ok((a(), "w"))).await.unwrap().1, "w");
+        assert_eq!(db.read_async(move |_| Ok((b(), "r"))).await.unwrap().1, "r");
+        assert_eq!(db.read_mut_async(move |_| Ok((c(), "m"))).await.unwrap().1, "m");
+        assert_eq!(runs.load(Ordering::SeqCst), 6);
+
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        for e in [
+            db.write(|_| -> UaResult<()> { Err((a(), refused()).1) }).unwrap_err(),
+            db.read(|_| -> UaResult<()> { Err((b(), refused()).1) }).unwrap_err(),
+            db.read_mut(|_| -> UaResult<()> { Err((c(), refused()).1) }).unwrap_err(),
+        ] {
+            assert_eq!(e.reason_code(), Some("refused"), "{e:?}");
+        }
+        let (a, b, c) = (ran(&runs), ran(&runs), ran(&runs));
+        for e in [
+            db.write_async(move |_| -> UaResult<()> { Err((a(), refused()).1) }).await.unwrap_err(),
+            db.read_async(move |_| -> UaResult<()> { Err((b(), refused()).1) }).await.unwrap_err(),
+            db.read_mut_async(move |_| -> UaResult<()> { Err((c(), refused()).1) }).await.unwrap_err(),
+        ] {
+            assert_eq!(e.reason_code(), Some("refused"), "{e:?}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 12);
+    }
+
+    /// The slot a compiled-once core runs a body through never runs it twice.
+    #[test]
+    fn a_body_is_refused_a_second_run() {
+        let mut calls = 0;
+        let mut body = Body::new(|n: i64| -> UaResult<i64> {
+            calls += 1;
+            Ok(n + 1)
+        });
+        body.run(|mut f| f(1)).unwrap();
+        let e = body.run(|mut f| f(5)).unwrap_err();
+        assert_eq!(e.code(), "internal", "{e:?}");
+        assert_eq!(body.value().unwrap(), 2);
+        assert_eq!(calls, 1);
+        let never: Body<fn() -> UaResult<()>, ()> = Body::new(|| Ok(()));
+        assert_eq!(never.value().unwrap_err().code(), "internal");
+    }
+
+    /// A write commits what its body wrote when the body succeeds and
+    /// nothing when it fails, through either helper.
+    #[tokio::test]
+    async fn a_write_commits_on_success_and_rolls_back_on_error() {
+        let (_dir, db) = file_db();
+        db.write(|tx| insert(tx)).unwrap();
+        db.write_async(|tx| insert(tx)).await.unwrap();
+        assert_eq!(rows(&db), 2);
+        let failed = |tx: &mut WriteTx<'_>| -> UaResult<()> {
+            insert(tx)?;
+            Err(UaError::denied("refused", "no"))
+        };
+        assert_eq!(db.write(failed).unwrap_err().reason_code(), Some("refused"));
+        assert_eq!(db.write_async(failed).await.unwrap_err().reason_code(), Some("refused"));
+        assert_eq!(rows(&db), 2, "a failed write left rows");
+    }
+
+    /// A body that panics on a worker rolls its transaction back, and the
+    /// caller gets an internal error that names the failed task.
+    #[tokio::test]
+    async fn a_panic_in_an_async_write_rolls_back_and_is_an_internal_error() {
+        let (_dir, db) = file_db();
+        let e = db
+            .write_async(|tx| -> UaResult<()> {
+                insert(tx)?;
+                panic!("boom")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "internal", "{e:?}");
+        assert!(e.to_string().contains("blocking task failed"), "{e}");
+        assert_eq!(rows(&db), 0, "the panicked write left rows");
+        no_write_is_open(&db);
+        let e = db.read_async(|_| -> UaResult<()> { panic!("boom") }).await.unwrap_err();
+        assert!(e.to_string().contains("blocking task failed"), "{e}");
+        assert_eq!(rows(&db), 0);
+        // The same as for a write that panics on the caller's own thread.
+        let e = db.write_async(|tx| insert(tx)).await.unwrap_err();
+        assert!(e.to_string().contains("writer lock poisoned"), "{e}");
+    }
+
+    /// What a panic in a write body leaves behind: the transaction is rolled
+    /// back, and the writer refuses further writes until the hub restarts.
+    #[test]
+    fn a_panic_in_a_write_rolls_back_and_poisons_the_writer() {
+        let (_dir, db) = file_db();
+        let d = db.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = d.write(|tx| -> UaResult<()> {
+                insert(tx)?;
+                panic!("boom")
+            });
+        }));
+        assert!(r.is_err());
+        assert_eq!(rows(&db), 0, "the panicked write left rows");
+        no_write_is_open(&db);
+        let e = db.write(|tx| insert(tx)).unwrap_err();
+        assert!(e.to_string().contains("writer lock poisoned"), "{e}");
+        assert_eq!(rows(&db), 0);
     }
 }

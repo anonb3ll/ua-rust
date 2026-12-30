@@ -554,9 +554,7 @@ fn skip_eligible(def: &ToolDef, args: &Value, gated: bool, reservation: Option<i
 
 /// Run blocking work (SQLite, filesystem) off the async runtime.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
-    ua_store::hold::spawn_blocking(f)
-        .await
-        .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+    ua_store::hold::run(f).await
 }
 
 /// Extract and remove the generic `full_output` per-call opt-out flag from
