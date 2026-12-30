@@ -894,6 +894,24 @@ fn ua_error_to_mcp(err: UaError) -> ErrorData {
     }
 }
 
+/// Tell [`guard_mcp_session`] that the budget refused this request. Only for
+/// an error that ended the request before any of it ran: a handle minted for
+/// it is then taken back.
+fn note_refusal(ctx: &RequestContext<RoleServer>, e: &UaError) {
+    if limits::is_refusal(e)
+        && let Some(handle) = Mcp2026HandleContext::of(ctx)
+    {
+        handle.set_outcome(HandleResponseOutcome::Refused);
+    }
+}
+
+/// [`ua_error_to_mcp`] for the first governed step of a request, which may be
+/// a refusal by the budget ([`note_refusal`]).
+fn refused_or_failed(ctx: &RequestContext<RoleServer>, e: UaError) -> ErrorData {
+    note_refusal(ctx, &e);
+    ua_error_to_mcp(e)
+}
+
 impl ServerHandler for UaMcp {
     fn get_info(&self) -> ServerConfig {
         let builder = ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts();
@@ -1051,14 +1069,12 @@ impl ServerHandler for UaMcp {
                 let permit = match limits::request(&self.state, &self.caller(&ctx), spend).await {
                     Ok(permit) => permit,
                     Err(e) => {
+                        note_refusal(&ctx, &e);
                         return Ok(self.map_tool_call_result(&ctx, &request.name, None, next_round, Err(e)));
                     }
                 };
                 limits::holding(permit, async {
-                    let handle_ctx = ctx
-                        .extensions
-                        .get::<axum::http::request::Parts>()
-                        .and_then(|p| p.extensions.get::<Mcp2026HandleContext>().cloned());
+                    let handle_ctx = Mcp2026HandleContext::of(&ctx);
 
                     // Explicit opt-in mint on `profile_activate` / `session_start` when
                     // running on MCP 2026-07-28 with `mcp_stateless_handles_enabled = true`
@@ -1218,8 +1234,9 @@ impl ServerHandler for UaMcp {
                 // One read, before the row is loaded. The upkeep of this one
                 // task ([`McpTaskBridge::get_task`]) rides on it.
                 let spend = Spend::Work { operation: "tasks/get", work: Work::Read };
-                let permit =
-                    limits::request(&self.state, &self.caller(&ctx), spend).await.map_err(ua_error_to_mcp)?;
+                let permit = limits::request(&self.state, &self.caller(&ctx), spend)
+                    .await
+                    .map_err(|e| refused_or_failed(&ctx, e))?;
                 limits::holding(permit, self.state.tasks.get_task(&identity, &owner, &request.task_id)).await
             }
             .await;
@@ -1255,7 +1272,9 @@ impl ServerHandler for UaMcp {
                 // The write the resumed workflow needs, before the row is
                 // loaded: a refusal leaves the task waiting for this call.
                 let spend = Spend::Work { operation: "workflow_run", work: Work::Write };
-                let permit = limits::request(&self.state, &caller, spend).await.map_err(ua_error_to_mcp)?;
+                let permit = limits::request(&self.state, &caller, spend)
+                    .await
+                    .map_err(|e| refused_or_failed(&ctx, e))?;
                 let update = self.state.tasks.update_task(
                     &identity,
                     &owner,
@@ -1396,7 +1415,10 @@ impl ServerHandler for UaMcp {
                 }
                 let uri = request.uri;
                 let route = parsed?;
-                let value = self.invoke(&ctx, route.tool, route.args).await.map_err(ua_error_to_mcp)?;
+                let value = self
+                    .invoke(&ctx, route.tool, route.args)
+                    .await
+                    .map_err(|e| refused_or_failed(&ctx, e))?;
                 let text = serde_json::to_string_pretty(&value).map_err(|e| {
                     ErrorData::internal_error(format!("failed to serialize resource: {e}"), None)
                 })?;
@@ -1432,7 +1454,7 @@ impl ServerHandler for UaMcp {
                 let value = self
                     .invoke(&ctx, "skill_registry", json!({ "action": "list", "params": {} }))
                     .await
-                    .map_err(ua_error_to_mcp)?;
+                    .map_err(|e| refused_or_failed(&ctx, e))?;
                 let mut prompts: Vec<Prompt> = value["skills"]
                     .as_array()
                     .into_iter()
@@ -1499,7 +1521,7 @@ impl ServerHandler for UaMcp {
                         json!({ "action": "get", "params": { "name": skill.name, "version": skill.version } }),
                     )
                     .await
-                    .map_err(ua_error_to_mcp)?;
+                    .map_err(|e| refused_or_failed(&ctx, e))?;
                 let content = value["content"].as_str().ok_or_else(|| {
                     ErrorData::internal_error("skill_registry response missing content", None)
                 })?;
@@ -1559,11 +1581,14 @@ enum HandleResponseOutcome {
     Emit(secrecy::zeroize::Zeroizing<String>),
     Revoked,
     Conflict409,
+    /// The organization's budget refused the request before any of it ran.
+    Refused,
 }
 
-/// Per-request bridge between [`guard_mcp_session`] and [`UaMcp::call_tool`]
-/// for opt-in handle minting (`profile_activate` / `session_start`) and
-/// `session_end` handle revocation.
+/// Per-request bridge between [`guard_mcp_session`] and the method handlers:
+/// opt-in handle minting (`profile_activate` / `session_start`), `session_end`
+/// handle revocation, and a refusal by the organization's budget, whose
+/// success status would otherwise keep a handle minted for the request.
 #[derive(Clone)]
 struct Mcp2026HandleContext {
     registry: Arc<McpHandleRegistry>,
@@ -1575,6 +1600,10 @@ struct Mcp2026HandleContext {
 }
 
 impl Mcp2026HandleContext {
+    fn of(ctx: &RequestContext<RoleServer>) -> Option<Self> {
+        ctx.extensions.get::<axum::http::request::Parts>()?.extensions.get::<Self>().cloned()
+    }
+
     fn set_outcome(&self, next: HandleResponseOutcome) {
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
@@ -1839,6 +1868,7 @@ async fn guard_mcp_session(State(guard): State<McpGuardState>, mut req: Request,
             .as_ref()
             .map(Mcp2026HandleContext::take_outcome)
             .unwrap_or(HandleResponseOutcome::Unchanged);
+        let refused = matches!(outcome, HandleResponseOutcome::Refused);
         match outcome {
             HandleResponseOutcome::Conflict409 => {
                 return jsonrpc_status_response(
@@ -1852,13 +1882,17 @@ async fn guard_mcp_session(State(guard): State<McpGuardState>, mut req: Request,
                     attach_handle_header(&mut resp, &raw);
                 }
             }
-            HandleResponseOutcome::Unchanged => {
-                if !resp.status().is_success() {
-                    if let Some(hash) = fresh_mint_for_rollback {
+            HandleResponseOutcome::Unchanged | HandleResponseOutcome::Refused => {
+                let success = resp.status().is_success();
+                match fresh_mint_for_rollback {
+                    Some(hash) if refused || !success => {
                         guard.handle_registry.rollback_fresh_mint(&identity.org_id, &owner, &hash).await;
                     }
-                } else if let Some(raw) = verified_raw_for_echo {
-                    attach_handle_header(&mut resp, &raw);
+                    _ => {
+                        if success && let Some(raw) = verified_raw_for_echo {
+                            attach_handle_header(&mut resp, &raw);
+                        }
+                    }
                 }
             }
         }

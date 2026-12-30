@@ -184,7 +184,18 @@ impl H {
     }
 
     /// One MCP `2026-07-28` request; the JSON-RPC answer.
-    async fn mcp(&self, method: &str, name: &str, mut params: Value) -> Value {
+    async fn mcp(&self, method: &str, name: &str, params: Value) -> Value {
+        self.mcp_with(method, name, params, None).await.0
+    }
+
+    /// The same with an `X-UA-Context-Handle` header, and the one answered.
+    async fn mcp_with(
+        &self,
+        method: &str,
+        name: &str,
+        mut params: Value,
+        handle: Option<&str>,
+    ) -> (Value, Option<String>) {
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {
@@ -194,17 +205,24 @@ impl H {
             "io.modelcontextprotocol/clientInfo": { "name": "limits-test", "version": "0.1" },
         });
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let headers = [
-            ("authorization", &*format!("Bearer {BUILDER}")),
+        let auth = format!("Bearer {BUILDER}");
+        let mut headers = vec![
+            ("authorization", &*auth),
             ("accept", "application/json, text/event-stream"),
             ("mcp-protocol-version", "2026-07-28"),
             ("mcp-method", method),
             ("mcp-name", name),
             ("host", "localhost"),
         ];
-        let text = text_body(self.send(post_json("/mcp", &body, &headers)).await).await;
+        headers.extend(handle.map(|h| ("x-ua-context-handle", h)));
+        let resp = self.send(post_json("/mcp", &body, &headers)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let answered =
+            resp.headers().get("x-ua-context-handle").map(|v| v.to_str().expect("ASCII").to_string());
+        let text = text_body(resp).await;
         let json = text.lines().map(|l| l.trim_start_matches("data:").trim()).find(|l| l.starts_with('{'));
-        serde_json::from_str(json.unwrap_or_else(|| panic!("no JSON-RPC answer: {text}"))).unwrap()
+        let json = json.unwrap_or_else(|| panic!("no JSON-RPC answer: {text}"));
+        (serde_json::from_str(json).unwrap(), answered)
     }
 
     async fn tool(&self, name: &str, args: Value) -> Value {
@@ -607,6 +625,35 @@ async fn filing_an_approval_holds_its_slot_until_the_row_is_written() {
     h.settles((0, 0)).await;
 }
 
+/// An exempt control can be asked for with nothing left, and the caps on open
+/// requests still bound that. A call that is charged cannot.
+#[tokio::test]
+async fn asking_for_a_gated_control_needs_no_budget() {
+    let h = setup_with(Some(&limits(1, 1)), false, |cfg| {
+        cfg.approval_tools = vec!["dispatch_cancel".into(), "task_delete".into()];
+    });
+    let file = |tool: &'static str, payload: Value| {
+        h.post("/api/approvals/request", json!({ "tool": tool, "payload": payload }))
+    };
+    assert_limited(file("task_delete", json!({ "id": 1 })).await, "requests").await;
+    assert_eq!(h.count("approvals"), 0);
+    let used = h.hub.org_limits_usage(&builder());
+    let mut filed = 0;
+    let last = loop {
+        let resp = file("dispatch_cancel", json!({ "run_id": format!("run-{filed}") })).await;
+        if resp.status() != StatusCode::ACCEPTED {
+            break resp;
+        }
+        filed += 1;
+        assert_eq!(h.count("approvals"), filed);
+        assert!(filed <= 20, "nothing bounds the requests");
+    };
+    assert_eq!(filed, 20);
+    let body = text_body(last).await;
+    assert!(!body.contains(ORGANIZATION_LIMITED), "{body}");
+    assert_eq!(h.hub.org_limits_usage(&builder()), used, "a control was charged or refused");
+}
+
 // ---------------------------------------------------------------------------
 // MCP.
 
@@ -633,6 +680,23 @@ async fn an_mcp_call_is_charged_once_and_a_refusal_mints_nothing() {
         let refused = h.mcp(method, name, params).await;
         assert_limited_fields(&refused["error"]["data"], "requests");
     }
+    // A request that asks for a handle itself has it minted ahead of its
+    // budget; a refusal takes it back, whatever the method.
+    let call = |tool: &str, args: Value| json!({ "name": tool, "arguments": args });
+    for (method, name, params) in [
+        ("tools/call", "task_list", call("task_list", json!({}))),
+        ("tools/call", "session_start", call("session_start", json!({ "kind": "agent" }))),
+        ("tasks/get", "task-none", json!({ "taskId": "task-none" })),
+        ("tasks/update", "task-none", json!({ "taskId": "task-none", "inputResponses": {} })),
+        ("resources/read", "ua://tasks/open", json!({ "uri": "ua://tasks/open" })),
+        ("prompts/list", "", json!({})),
+        ("prompts/get", "skill:demo@1", json!({ "name": "skill:demo@1" })),
+    ] {
+        let (refused, handle) = h.mcp_with(method, name, params, Some("new")).await;
+        assert!(refused.to_string().contains(ORGANIZATION_LIMITED), "{method}: {refused}");
+        assert_eq!(handle, None, "{method} answered with a handle");
+        assert_eq!(h.count("mcp_context_handles"), 0, "{method} left a handle");
+    }
     assert_eq!(h.count("mcp_context_handles"), 0);
     assert_eq!(h.count("agent_sessions"), 0);
     assert_eq!(h.count("mcp_tasks"), 0);
@@ -645,6 +709,29 @@ async fn an_mcp_call_is_charged_once_and_a_refusal_mints_nothing() {
     assert_eq!((h.count("mcp_context_handles"), h.count("agent_sessions")), (1, 1));
     assert_eq!(h.running(), (0, 0));
     assert_eq!(h.drain().await, 0);
+}
+
+/// A refusal takes back only what its own request minted.
+#[tokio::test]
+async fn a_refusal_leaves_a_handle_the_caller_already_has() {
+    let h = setup(&limits(1, 1));
+    let list = |handle: String| {
+        let params = json!({ "name": "task_list", "arguments": {} });
+        let h = &h;
+        async move { h.mcp_with("tools/call", "task_list", params, Some(&handle)).await }
+    };
+    h.advance(1);
+    let (_, minted) = list("new".into()).await;
+    let minted = minted.expect("an admitted request keeps its handle");
+    for handle in ["new".to_string(), minted.clone()] {
+        let (refused, answered) = list(handle).await;
+        assert_limited_fields(&refused["result"]["structuredContent"], "requests");
+        assert_eq!(answered.as_ref(), Some(&minted));
+        assert_eq!(h.count("mcp_context_handles"), 1);
+    }
+    h.advance(1);
+    let (admitted, _) = list(minted).await;
+    assert_eq!(admitted["result"]["isError"], false, "{admitted}");
 }
 
 #[tokio::test]
