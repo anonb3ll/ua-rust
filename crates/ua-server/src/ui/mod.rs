@@ -1,13 +1,10 @@
 //! Server-rendered Control Center at `/ui`.
 //!
-//! Pages are askama templates (`templates/ui/`), interactivity is htmx with
-//! its SSE extension, and the static files are embedded with memory-serve.
-//! Every read and write goes through [`ua_tools::Registry::call`] with the
-//! request's caller (transport `ui`), so profiles, policy, the approval gate
-//! and the ledger apply exactly as they do for MCP. One read has no tool yet
-//! and uses a read-only query: the ledger's highest sequence number (activity
-//! backfill), which checks that the caller's profile allows `event_log_query`
-//! first.
+//! Pages are askama templates (`templates/ui/`), interactivity is htmx, and
+//! the static files are embedded with memory-serve. Every read and write goes
+//! through [`ua_tools::Registry::call`] with the request's caller (transport
+//! `ui`), so profiles, policy, the approval gate and the ledger apply exactly
+//! as they do for MCP.
 //!
 //! State-changing requests need the CSRF token ([`csrf`]). Actions answer
 //! with `303 See Other` back to the page plus a fixed flash code; a refused
@@ -15,7 +12,6 @@
 
 pub mod csrf;
 
-mod activity;
 mod computations;
 mod coord;
 mod costs;
@@ -75,8 +71,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/computations", get(computations::index))
         .route("/ui/computations/{id}", get(computations::detail))
         .route("/ui/computations/{id}/verify", post(computations::verify))
-        .route("/ui/activity", get(activity::page))
-        .route("/ui/activity/stream", get(activity::stream))
+        .route("/ui/activity", get(redirect_activity))
         .nest("/ui/static", assets)
         .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
 }
@@ -204,6 +199,21 @@ async fn redirect_memory_note(headers: HeaderMap, Path(id): Path<String>, uri: U
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/memory/{seg}?{q}"),
         _ => format!("/ui/app/memory/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_activity(headers: HeaderMap, uri: Uri) -> Response {
+    let kept: Vec<&str> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("verify=") && *part != "verify")
+        .collect();
+    let loc = if kept.is_empty() {
+        "/ui/app/activity".to_string()
+    } else {
+        format!("/ui/app/activity?{}", kept.join("&"))
     };
     redirect_to_app(&headers, loc)
 }

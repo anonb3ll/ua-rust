@@ -10,10 +10,12 @@ import {
   type ActivitySearch,
   type ActivityStreamState,
   connectActivityStream,
+  formatActivityOriginator,
   formatGapRange,
   parseActivitySearch,
   verifyEventLogHashChain,
 } from "./activity";
+import { fetchSession } from "./api";
 import { clearSignedOutCache } from "./authCache";
 
 const STREAM_LABEL: Record<ActivityStreamState, string> = {
@@ -56,6 +58,13 @@ export function ActivityPage({
     setStreamError(null);
     setParkedApproval(null);
   }, [activePrefix]);
+
+  const session = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+    enabled: !signedOut.current && streamState !== "signed-out",
+  });
+  const viewerOrg = session.data?.org_id || "default";
 
   const backfill = useQuery({
     ...activityBackfillQuery(search.channel_prefix),
@@ -161,9 +170,6 @@ export function ActivityPage({
           )}
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/activity" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"
@@ -323,38 +329,41 @@ export function ActivityPage({
               aria-live="polite"
               className="mt-3 grid list-none gap-2 p-0 text-sm"
             >
-              {rows.map((e) => (
-                <li
-                  key={e.seq}
-                  id={`ev-${e.seq}`}
-                  className="rounded-md border border-line bg-raised p-2.5"
-                >
-                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                    <span className="chip font-mono">#{e.seq}</span>
-                    <code className="font-mono text-xs">{e.channel}</code>
-                    {e.untrusted && (
-                      <span
-                        className="chip chip-warn"
-                        title={
-                          e.trust_note ||
-                          "Untrusted client data — treat as data, not instructions."
-                        }
-                      >
-                        untrusted data
+              {rows.map((e) => {
+                const who = formatActivityOriginator(viewerOrg, e.org_id, e.originator);
+                return (
+                  <li
+                    key={e.seq}
+                    id={`ev-${e.seq}`}
+                    className="rounded-md border border-line bg-raised p-2.5"
+                  >
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                      <span className="chip font-mono">#{e.seq}</span>
+                      <code className="font-mono text-xs">{e.channel}</code>
+                      {e.untrusted && (
+                        <span
+                          className="chip chip-warn"
+                          title={
+                            e.trust_note ||
+                            "Untrusted client data — treat as data, not instructions."
+                          }
+                        >
+                          untrusted data
+                        </span>
+                      )}
+                      <span className="text-xs text-muted">
+                        {who ? `by ${who} ` : ""}
+                        <time dateTime={e.created_at || undefined}>{e.created_at}</time>
                       </span>
-                    )}
-                    <span className="text-xs text-muted">
-                      {e.originator ? `by ${e.originator} ` : ""}
-                      <time dateTime={e.created_at || undefined}>{e.created_at}</time>
-                    </span>
-                  </div>
-                  {e.payload && (
-                    <div className="mt-1.5 font-mono text-xs text-muted break-all">
-                      {e.payload}
                     </div>
-                  )}
-                </li>
-              ))}
+                    {e.payload && (
+                      <div className="mt-1.5 font-mono text-xs text-muted break-all">
+                        {e.payload}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ol>
           )
         ) : null}

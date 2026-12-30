@@ -1,5 +1,4 @@
-//! Scoped live ledger streams, shared by `/api/events/stream` (JSON) and
-//! `/ui/activity/stream` (rendered rows).
+//! Scoped live ledger streams for `/api/events/stream` (JSON SSE).
 //!
 //! A stream is opened with one governed `event_log_query` call as the
 //! caller, so the profile, policy and decision row apply exactly as they do

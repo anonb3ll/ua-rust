@@ -3,7 +3,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { callTool } from "./api";
 import { asText } from "./runs";
 
-/** Matches the `limit: 50` cap in `crates/ua-server/src/ui/memory.rs`. */
+/** Page size cap for memory list and search requests. */
 export const MEMORY_LIST_LIMIT = 50;
 
 export interface MemorySearch {

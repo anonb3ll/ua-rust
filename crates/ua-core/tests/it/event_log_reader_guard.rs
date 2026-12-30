@@ -105,12 +105,6 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         reason: "reads MAX(seq) as the SSE cursor anchor; emitted rows filter through EventReader",
     },
     AllowedReader {
-        path: "ua-server/src/ui/activity.rs",
-        count: 1,
-        kinds: &[ReaderKind::HubWide],
-        reason: "reads MAX(seq) after ui.may(\"event_log_query\") to bound the event_log_query backfill window",
-    },
-    AllowedReader {
         path: "ua-store/src/attribution.rs",
         count: 3,
         kinds: &[ReaderKind::HubInternal],

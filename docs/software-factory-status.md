@@ -311,8 +311,6 @@ verified from files alone. The handoff receipt is checked by running the
 ## What the scenario does not cover yet
 
 - Harness versions are printed, not scored (see above).
-- The `/ui/activity/stream` view uses the same scope as the API stream and is
-  not driven separately.
 - The agents' `Caller` values are built directly; only the human and the
   outsider's stream request pass through the hub's bearer-token identity
   check.

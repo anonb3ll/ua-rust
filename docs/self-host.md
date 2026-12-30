@@ -284,7 +284,7 @@ The chart supports two complementary backup mechanisms (see `D-2`):
   - `UA_WEBAUTHN_RP_ID=hub.example.com` (`crates/ua-core/src/config.rs:263-264`,
     defaults to the host of `UA_PUBLIC_URL`).
   - Ingress annotations configure SSE-friendly read timeouts (`proxy-read-timeout`,
-    buffering off for `/api/events/stream`, `/ui/activity/stream`, and `/mcp`).
+    buffering off for `/api/events/stream` and `/mcp`).
 - **Custom corporate CA bundle:**
   - `ua-ingress` verifies outbound TLS using `rustls-platform-verifier = "0.7"`
     (`crates/ua-ingress/Cargo.toml:33`, `crates/ua-ingress/src/socket.rs:81`).

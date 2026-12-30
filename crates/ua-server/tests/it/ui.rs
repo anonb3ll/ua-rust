@@ -209,6 +209,7 @@ async fn every_page_renders_with_its_key_elements() {
                 "href=\"/ui/app/work\"",
                 "href=\"/ui/app/plans\"",
                 "href=\"/ui/app/memory\"",
+                "href=\"/ui/app/activity\"",
                 "href=\"/ui/app/sign-ins\"",
                 "OAuth sign-ins",
                 "href=\"/ui/computations\"",
@@ -216,15 +217,6 @@ async fn every_page_renders_with_its_key_elements() {
         ),
         ("/ui/kg/review".into(), vec!["<h1>Knowledge Review Queue</h1>", "Proposed facts", "Draft ontology"]),
         ("/ui/kg/graph".into(), vec!["<h1>Knowledge Graph View</h1>", "kg_path", "k_hop"]),
-        (
-            "/ui/activity".into(),
-            vec!["Verify the hash chain", "sse-connect=\"/ui/activity/stream\"", "agent.task."],
-        ),
-        ("/ui/activity?verify=1".into(), vec!["Ledger hash chain verified"]),
-        (
-            "/ui/activity?channel_prefix=agent.memory.".into(),
-            vec!["agent.memory.saved", "channel_prefix=agent.memory."],
-        ),
     ];
     for (uri, needles) in pages {
         let resp = send(&app, get(&uri, None)).await;
@@ -262,15 +254,18 @@ async fn every_page_renders_with_its_key_elements() {
     let resp = send(&app, get(&format!("/ui/memory/{note}"), None)).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/memory/{note}"));
+    // Legacy classic Activity route redirects 302 (stripping verify) and /ui/activity/stream is retired (404).
+    let resp = send(&app, get("/ui/activity?channel_prefix=agent.memory.&verify=1", None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/activity?channel_prefix=agent.memory.");
+    let resp = send(&app, get("/ui/activity/stream", None)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let resp = send(&app, get("/ui", None)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let resp = send(&app, get("/ui/static/htmx-2.0.11.min.js", None)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let resp = send(&app, get("/ui/static/ui.css", None)).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let resp = send(&app, get("/ui/activity/stream", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/event-stream"));
 }
 
 /// The React page answers at every path its router owns, and each file it
@@ -416,6 +411,9 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/memory?q=cache&tag=ops", "/ui/app/memory?q=cache&tag=ops"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
         ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
+        ("/ui/activity", "/ui/app/activity"),
+        ("/ui/activity?verify=1", "/ui/app/activity"),
+        ("/ui/activity?channel_prefix=agent.task.&verify=1", "/ui/app/activity?channel_prefix=agent.task."),
     ] {
         let resp = send(&app, get(from, None)).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
@@ -438,6 +436,8 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
         ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
+        ("/ui/activity", "/ui/app/activity"),
+        ("/ui/activity?channel_prefix=agent.task.&verify=1", "/ui/app/activity?channel_prefix=agent.task."),
     ] {
         let req = Request::get(from).header("hx-request", "true").body(Body::empty()).unwrap();
         let resp = send(&app, req).await;

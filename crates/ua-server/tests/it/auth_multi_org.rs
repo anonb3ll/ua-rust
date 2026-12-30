@@ -187,37 +187,29 @@ async fn open_anonymous_event_streams_revoke_when_second_org_appears() {
     cfg.enforce_auth = false;
     let h = TestHub::new(cfg);
 
-    // Open both SSE endpoints anonymously while only `default` exists.
+    // Open the SSE endpoint anonymously while only `default` exists.
     let api_resp = h.send(get("/api/events/stream?channel_prefix=test.keep", None, None)).await;
     assert_eq!(api_resp.status(), StatusCode::OK);
     let mut api_body = api_resp.into_body();
 
-    let ui_resp = h.send(get("/ui/activity/stream?channel_prefix=test.keep", None, None)).await;
-    assert_eq!(ui_resp.status(), StatusCode::OK);
-    let mut ui_body = ui_resp.into_body();
-
-    // Confirm both streams deliver events in single-org mode and populate the 1 s per-event cache.
+    // Confirm the stream delivers events in single-org mode and populates the 1 s per-event cache.
     let before = append_event(&h.state.hub, "test.keep");
     read_until_contains(&mut api_body, &format!("id: {before}\n")).await;
-    read_until_contains(&mut ui_body, &format!("id: {before}\n")).await;
     assert!(h.state.auth_policy.is_fresh());
 
-    // Insert a second organization while both streams are open.
+    // Insert a second organization while the stream is open.
     insert_org(&h.state.hub, "org-b", "active");
 
-    // Once the ~1 s per-event cache TTL expires, the next event revokes both streams without
+    // Once the ~1 s per-event cache TTL expires, the next event revokes the stream without
     // delivering the post-TTL event.
     tokio::time::sleep(ua_server::auth::AUTH_POLICY_CACHE_TTL + Duration::from_millis(50)).await;
     let after = append_event(&h.state.hub, "test.keep");
     let forbidden = format!("id: {after}\n");
     expect_auth_revoked(Response::new(api_body), "auth_required_multi_org", Some(&forbidden)).await;
-    expect_auth_revoked(Response::new(ui_body), "auth_required_multi_org", Some(&forbidden)).await;
 
     // New anonymous stream opens are refused with 401.
-    for path in ["/api/events/stream", "/ui/activity/stream"] {
-        let resp = h.send(get(path, None, None)).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
-    }
+    let resp = h.send(get("/api/events/stream", None, None)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
