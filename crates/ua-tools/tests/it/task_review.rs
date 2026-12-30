@@ -100,7 +100,7 @@ impl H {
     fn with_cfg(f: impl FnOnce(&mut Config)) -> Self {
         let home = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(home.path());
-        cfg.human_identities = vec!["operator".into()];
+        cfg.human_identities = vec!["operator".into(), "co-owner".into()];
         f(&mut cfg);
         let hub = Hub::in_memory(cfg).unwrap();
         ua_tools::people::bootstrap(&hub).unwrap();
@@ -136,8 +136,7 @@ impl H {
     }
 
     async fn add_member(&self, name: &str, role: &str) -> String {
-        self.ok(&owner_token(), "org_member_add", json!({ "name": name, "role": role }))
-            .await["user_id"]
+        self.ok(&owner_token(), "org_member_add", json!({ "name": name, "role": role })).await["user_id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -148,7 +147,14 @@ impl H {
     }
 
     fn operator_person(&self) -> Caller {
-        person_session("operator", &self.operator_uid(), Profile::Coordinator, false)
+        Caller {
+            kind: ActorKind::Human,
+            ..person_session("operator", &self.operator_uid(), Profile::Coordinator, false)
+        }
+    }
+
+    fn co_owner(&self) -> Caller {
+        Caller { label: "co-owner".into(), ..owner_token() }
     }
 
     async fn register_node(&self) {
@@ -172,10 +178,12 @@ impl H {
             add_args["notes"] = json!(n);
         }
         let tid = self.ok(&agent("builder-1"), "task_add", add_args).await["id"].as_i64().unwrap();
-        let mut upd = extra_update;
-        upd["id"] = json!(tid);
-        upd["worktree_path"] = json!("/srv/work/widget");
-        self.ok(&agent("builder-1"), "task_update", upd).await;
+        self.sql(&format!("UPDATE tasks SET worktree_path = '/srv/work/widget' WHERE id = {tid};"));
+        if extra_update != json!({}) {
+            let mut upd = extra_update;
+            upd["id"] = json!(tid);
+            self.ok(&agent("builder-1"), "task_update", upd).await;
+        }
         tid
     }
 
@@ -367,10 +375,9 @@ async fn review_on_finish_binds_reviewer_into_approval_and_refuses_invalid_revie
         UaError::ApprovalRequired { approval_id, .. } => approval_id,
         other => panic!("expected ApprovalRequired, got {other:?}"),
     };
-    let payload: Value = serde_json::from_str(
-        &h.scalar_str(&format!("SELECT payload FROM approvals WHERE id = {aid_agent}")),
-    )
-    .unwrap();
+    let payload: Value =
+        serde_json::from_str(&h.scalar_str(&format!("SELECT payload FROM approvals WHERE id = {aid_agent}")))
+            .unwrap();
     assert_eq!(payload["review_on_finish"], true);
     assert_eq!(payload["reviewer_user_id"], op_uid);
     assert_eq!(payload["reviewer_label"], "operator");
@@ -388,10 +395,9 @@ async fn review_on_finish_binds_reviewer_into_approval_and_refuses_invalid_revie
         UaError::ApprovalRequired { approval_id, .. } => approval_id,
         other => panic!("expected ApprovalRequired, got {other:?}"),
     };
-    let payload_h: Value = serde_json::from_str(
-        &h.scalar_str(&format!("SELECT payload FROM approvals WHERE id = {aid_human}")),
-    )
-    .unwrap();
+    let payload_h: Value =
+        serde_json::from_str(&h.scalar_str(&format!("SELECT payload FROM approvals WHERE id = {aid_human}")))
+            .unwrap();
     assert_eq!(payload_h["review_on_finish"], true);
     assert_eq!(payload_h["reviewer_user_id"], op_uid);
     assert_eq!(payload_h["reviewer_label"], "operator");
@@ -407,14 +413,12 @@ async fn a2_assigned_worker_task_enters_waiting_review_visible_only_to_reviewer_
     let op_uid = h.operator_uid();
 
     // Assign task to builder-1 first (A2 flow), then owner starts with review_on_finish=true.
-    let tid = h
-        .routed_task("A2 worker task", None, json!({ "next_owner": "builder-1" }))
-        .await;
+    let tid = h.routed_task("A2 worker task", None, json!({ "next_owner": "builder-1" })).await;
 
     let (run_id, item_id, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -462,11 +466,7 @@ async fn a2_assigned_worker_task_enters_waiting_review_visible_only_to_reviewer_
 
     let bob_queue = h.manage(&bob, "needs_you", json!({})).await.unwrap();
     assert!(
-        !bob_queue["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["kind"] == "task" && r["id"] == tid),
+        !bob_queue["rows"].as_array().unwrap().iter().any(|r| r["kind"] == "task" && r["id"] == tid),
         "another human must not see operator's pending review in needs_you"
     );
 
@@ -490,15 +490,13 @@ async fn bearer_token_human_flow_and_mutated_next_owner_isolation() {
         cfg.human_identities = vec!["operator".into(), "co-owner".into()];
     });
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let co_owner_bearer = Caller { label: "co-owner".into(), ..owner_token() };
 
     let tid = h.routed_task("Bearer human task", None, json!({})).await;
     let (r1, _, _) = h
         .run_to_finished(
             &owner_token(),
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -546,7 +544,7 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
     let (r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -564,10 +562,10 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
     assert!(matches!(e, UaError::InvalidArgument(_)), "{e:?}");
     assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "waiting_review");
 
-    // Atomic Send back by Control Center person session (`ActorKind::Person`).
+    // Atomic Send back by ordinary Control Center person session (`ActorKind::Person` bob).
     let sb = h
         .manage(
-            &op,
+            &bob,
             "task_review_send_back",
             json!({
                 "task_id": tid,
@@ -596,14 +594,14 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
     // Person-attributed task_comment exists.
     assert_eq!(
         h.scalar_i64(&format!(
-            "SELECT COUNT(*) FROM task_comments WHERE task_id = {tid} AND author = 'operator' AND body LIKE '%Please add edge-case coverage.%'"
+            "SELECT COUNT(*) FROM task_comments WHERE task_id = {tid} AND author = 'bob' AND body LIKE '%Please add edge-case coverage.%'"
         )),
         1
     );
     // Person-sent task-bound request message to builder-1 exists in message_index + event_log (`sender_kind = "person"`).
     assert_eq!(
         h.scalar_i64(&format!(
-            "SELECT COUNT(*) FROM message_index WHERE task_id = {tid} AND recipient = 'builder-1' AND act = 'request' AND sender = 'operator'"
+            "SELECT COUNT(*) FROM message_index WHERE task_id = {tid} AND recipient = 'builder-1' AND act = 'request' AND sender = 'bob'"
         )),
         1,
         "expected task-bound request message row in message_index"
@@ -637,7 +635,7 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
     let (r2, item2, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({
                 "task_id": tid, "agent": "builder-1", "node": NODE,
                 "prompt": "address review", "review_on_finish": true
@@ -679,7 +677,10 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
 
     for (action, params) in [
         ("task_review_accept", json!({ "task_id": tid, "run_id": r1, "review_generation": 1 })),
-        ("task_review_send_back", json!({ "task_id": tid, "run_id": r1, "review_generation": 1, "note": "late" })),
+        (
+            "task_review_send_back",
+            json!({ "task_id": tid, "run_id": r1, "review_generation": 1, "note": "late" }),
+        ),
         ("task_review_accept", json!({ "task_id": tid, "run_id": r2, "review_generation": 2 })),
     ] {
         let e = h.manage(&op, action, params).await.unwrap_err();
@@ -692,11 +693,7 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
 
     // Exact R2 Accept succeeds -> done + completed_at + agent.task.completed.
     let acc = h
-        .manage(
-            &op,
-            "task_review_accept",
-            json!({ "task_id": tid, "run_id": r2, "review_generation": 3 }),
-        )
+        .manage(&op, "task_review_accept", json!({ "task_id": tid, "run_id": r2, "review_generation": 3 }))
         .await
         .unwrap();
     assert_eq!(acc["status"], "done");
@@ -717,15 +714,13 @@ async fn send_back_rework_r2_evidence_stale_r1_refusals_and_accept() {
 async fn non_finished_outcomes_with_review_on_finish_do_not_enter_waiting_review() {
     let h = H::new();
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let op = h.operator_person();
 
     let tid = h.routed_task("Failed run task", None, json!({})).await;
     let (_r1, _, _) = h
         .run_to_receipt(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
             "failed",
         )
@@ -740,8 +735,6 @@ async fn non_finished_outcomes_with_review_on_finish_do_not_enter_waiting_review
 async fn project_spec_incomplete_children_block_accept_with_zero_side_effects() {
     let h = H::new();
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let op = h.operator_person();
 
     let parent = h.routed_task("Epic spec", Some("[project-spec]"), json!({})).await;
@@ -754,18 +747,14 @@ async fn project_spec_incomplete_children_block_accept_with_zero_side_effects() 
     let (r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": parent, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
 
     let events_before = h.scalar_i64("SELECT COUNT(*) FROM event_log");
     let e = h
-        .manage(
-            &op,
-            "task_review_accept",
-            json!({ "task_id": parent, "run_id": r1, "review_generation": 1 }),
-        )
+        .manage(&op, "task_review_accept", json!({ "task_id": parent, "run_id": r1, "review_generation": 1 }))
         .await
         .unwrap_err();
     assert!(matches!(e, UaError::InvalidArgument(_)), "{e:?}");
@@ -775,11 +764,7 @@ async fn project_spec_incomplete_children_block_accept_with_zero_side_effects() 
     // Close the child, then accept succeeds cleanly.
     h.ok(&op, "task_update", json!({ "id": child, "status": "done" })).await;
     let acc = h
-        .manage(
-            &op,
-            "task_review_accept",
-            json!({ "task_id": parent, "run_id": r1, "review_generation": 1 }),
-        )
+        .manage(&op, "task_review_accept", json!({ "task_id": parent, "run_id": r1, "review_generation": 1 }))
         .await
         .unwrap();
     assert_eq!(acc["status"], "done");
@@ -789,8 +774,6 @@ async fn project_spec_incomplete_children_block_accept_with_zero_side_effects() 
 async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygiene() {
     let h = H::new();
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let op = h.operator_person();
 
     // 1. Manual waiting_review (no waiting_review_run_id) preserves existing needs_you behavior.
@@ -802,7 +785,8 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
         )
         .await;
     let q = h.manage(&op, "needs_you", json!({})).await.unwrap();
-    let mrow = q["rows"].as_array().unwrap().iter().find(|r| r["kind"] == "task" && r["id"] == manual).unwrap();
+    let mrow =
+        q["rows"].as_array().unwrap().iter().find(|r| r["kind"] == "task" && r["id"] == manual).unwrap();
     assert!(mrow["waiting_review_run_id"].is_null());
 
     // 2. Manual task_update leaving waiting_review hides pending_review_run on reads,
@@ -811,7 +795,7 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
     let (_r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -831,7 +815,7 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
     let (r2, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "prompt": "r2", "review_on_finish": true }),
         )
         .await;
@@ -846,8 +830,6 @@ async fn legacy_manual_waiting_review_and_manual_status_exit_and_redispatch_hygi
 async fn authz_refusals_nested_call_and_cross_org_isolation() {
     let h = H::new();
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let auditor_uid = h.add_member("auditor-2", "auditor").await;
     let auditor = person_session("auditor-2", &auditor_uid, Profile::Coordinator, false);
     let observer_uid = h.add_member("observer-1", "member").await;
@@ -869,7 +851,7 @@ async fn authz_refusals_nested_call_and_cross_org_isolation() {
     let (r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -878,14 +860,28 @@ async fn authz_refusals_nested_call_and_cross_org_isolation() {
     let sb_params = json!({ "task_id": tid, "run_id": r1, "review_generation": 1, "note": "fix" });
 
     // Agent caller refused.
-    assert_eq!(reason(&h.manage(&agent("builder-1"), "task_review_accept", accept_params.clone()).await.unwrap_err()), "human_required");
-    assert_eq!(reason(&h.manage(&agent("builder-1"), "task_review_send_back", sb_params.clone()).await.unwrap_err()), "human_required");
+    assert_eq!(
+        reason(
+            &h.manage(&agent("builder-1"), "task_review_accept", accept_params.clone()).await.unwrap_err()
+        ),
+        "human_required"
+    );
+    assert_eq!(
+        reason(&h.manage(&agent("builder-1"), "task_review_send_back", sb_params.clone()).await.unwrap_err()),
+        "human_required"
+    );
 
     // System caller refused.
-    assert_eq!(reason(&h.manage(&system_caller(), "task_review_accept", accept_params.clone()).await.unwrap_err()), "human_required");
+    assert_eq!(
+        reason(&h.manage(&system_caller(), "task_review_accept", accept_params.clone()).await.unwrap_err()),
+        "human_required"
+    );
 
     // Auditor role refused.
-    assert_eq!(reason(&h.manage(&auditor, "task_review_accept", accept_params.clone()).await.unwrap_err()), "role_read_only");
+    assert_eq!(
+        reason(&h.manage(&auditor, "task_review_accept", accept_params.clone()).await.unwrap_err()),
+        "role_read_only"
+    );
 
     // Verified human lacking task_update profile permission refused.
     let e = h.manage(&observer, "task_review_accept", accept_params.clone()).await.unwrap_err();
@@ -905,19 +901,11 @@ async fn authz_refusals_nested_call_and_cross_org_isolation() {
 
     // Nested tool call (CALL_DEPTH > 1) refused even for verified active hub owner.
     let e = h
-        .err(
-            &op,
-            "nested_review_wrapper",
-            json!({ "action": "task_review_accept", "params": accept_params }),
-        )
+        .err(&op, "nested_review_wrapper", json!({ "action": "task_review_accept", "params": accept_params }))
         .await;
     assert_eq!(reason(&e), "nested_call_refused", "{e:?}");
     let e = h
-        .err(
-            &op,
-            "nested_review_wrapper",
-            json!({ "action": "task_review_send_back", "params": sb_params }),
-        )
+        .err(&op, "nested_review_wrapper", json!({ "action": "task_review_send_back", "params": sb_params }))
         .await;
     assert_eq!(reason(&e), "nested_call_refused", "{e:?}");
 
@@ -938,7 +926,7 @@ async fn concurrent_accept_and_send_back_races_allow_exactly_one_winner() {
     let (r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": t1, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -959,13 +947,21 @@ async fn concurrent_accept_and_send_back_races_allow_exactly_one_winner() {
     let (r2, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": t2, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
     let (s1, s2) = tokio::join!(
-        h.manage(&op, "task_review_send_back", json!({ "task_id": t2, "run_id": r2, "review_generation": 1, "note": "n1" })),
-        h.manage(&bob, "task_review_send_back", json!({ "task_id": t2, "run_id": r2, "review_generation": 1, "note": "n2" })),
+        h.manage(
+            &op,
+            "task_review_send_back",
+            json!({ "task_id": t2, "run_id": r2, "review_generation": 1, "note": "n1" })
+        ),
+        h.manage(
+            &bob,
+            "task_review_send_back",
+            json!({ "task_id": t2, "run_id": r2, "review_generation": 1, "note": "n2" })
+        ),
     );
     assert_eq!([s1.is_ok(), s2.is_ok()].into_iter().filter(|b| *b).count(), 1, "s1={s1:?} s2={s2:?}");
     assert_eq!(h.scalar_i64(&format!("SELECT COUNT(*) FROM task_comments WHERE task_id = {t2}")), 1);
@@ -976,13 +972,17 @@ async fn concurrent_accept_and_send_back_races_allow_exactly_one_winner() {
     let (r3, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": t3, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
     let (c1, c2) = tokio::join!(
         h.manage(&op, "task_review_accept", json!({ "task_id": t3, "run_id": r3, "review_generation": 1 })),
-        h.manage(&bob, "task_review_send_back", json!({ "task_id": t3, "run_id": r3, "review_generation": 1, "note": "n3" })),
+        h.manage(
+            &bob,
+            "task_review_send_back",
+            json!({ "task_id": t3, "run_id": r3, "review_generation": 1, "note": "n3" })
+        ),
     );
     assert_eq!([c1.is_ok(), c2.is_ok()].into_iter().filter(|b| *b).count(), 1, "c1={c1:?} c2={c2:?}");
     if c1.is_ok() {
@@ -1004,8 +1004,6 @@ async fn concurrent_accept_and_send_back_races_allow_exactly_one_winner() {
 async fn waiting_review_keeps_dependents_off_frontier_and_routine_active_until_accept() {
     let h = H::with_cfg(|cfg| cfg.routines_enabled = true);
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let op = h.operator_person();
 
     // Create a real API routine with `concurrency = "skip"` and fire it to produce `parent`.
@@ -1018,22 +1016,21 @@ async fn waiting_review_keeps_dependents_off_frontier_and_routine_active_until_a
         .await["id"]
         .as_i64()
         .unwrap();
-    let fire1 = h
-        .ok(&op, "routine_fire", json!({ "routine_id": routine_id, "idempotency_key": "fire-1" }))
-        .await;
+    let fire1 =
+        h.ok(&op, "routine_fire", json!({ "routine_id": routine_id, "idempotency_key": "fire-1" })).await;
     assert_eq!(fire1["status"], "created");
     let parent = fire1["task_id"].as_i64().unwrap();
-    h.ok(&op, "task_update", json!({ "id": parent, "worktree_path": "/srv/work/widget" })).await;
+    h.sql(&format!("UPDATE tasks SET worktree_path = '/srv/work/widget' WHERE id = {parent};"));
 
     let child = h.ok(&agent("builder-1"), "task_add", json!({ "title": "Downstream dependent" })).await["id"]
         .as_i64()
         .unwrap();
-    h.manage(&op, "dependency_add", json!({ "task_id": child, "depends_on_id": parent })).await.unwrap();
+    h.manage(&op, "dependency_add", json!({ "task_id": child, "depends_on_task_id": parent })).await.unwrap();
 
     let (r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": parent, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -1041,21 +1038,16 @@ async fn waiting_review_keeps_dependents_off_frontier_and_routine_active_until_a
 
     // Dependent `child` stays OFF frontier while `parent` is waiting_review.
     let frontier = h.ok(&op, "task_list", json!({ "frontier": true })).await;
-    let frontier_ids: Vec<i64> = frontier["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["id"].as_i64().unwrap())
-        .collect();
+    let frontier_ids: Vec<i64> =
+        frontier["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
     assert!(
         !frontier_ids.contains(&child),
         "child must stay off frontier while parent is waiting_review: {frontier_ids:?}"
     );
 
     // Firing the routine again while `parent` is in `waiting_review` MUST skip (active task still open).
-    let fire2 = h
-        .ok(&op, "routine_fire", json!({ "routine_id": routine_id, "idempotency_key": "fire-2" }))
-        .await;
+    let fire2 =
+        h.ok(&op, "routine_fire", json!({ "routine_id": routine_id, "idempotency_key": "fire-2" })).await;
     assert_eq!(fire2["status"], "skipped", "routine must skip while active task is waiting_review: {fire2}");
 
     // Once accepted -> `parent` is done -> `child` enters frontier and routine fires a new task.
@@ -1064,17 +1056,12 @@ async fn waiting_review_keeps_dependents_off_frontier_and_routine_active_until_a
         .unwrap();
 
     let frontier_after = h.ok(&op, "task_list", json!({ "frontier": true })).await;
-    let after_ids: Vec<i64> = frontier_after["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["id"].as_i64().unwrap())
-        .collect();
+    let after_ids: Vec<i64> =
+        frontier_after["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
     assert!(after_ids.contains(&child), "child must enter frontier after accept: {after_ids:?}");
 
-    let fire3 = h
-        .ok(&op, "routine_fire", json!({ "routine_id": routine_id, "idempotency_key": "fire-3" }))
-        .await;
+    let fire3 =
+        h.ok(&op, "routine_fire", json!({ "routine_id": routine_id, "idempotency_key": "fire-3" })).await;
     assert_eq!(fire3["status"], "created", "routine must fire after accept marks task done: {fire3}");
     assert_ne!(fire3["task_id"].as_i64().unwrap(), parent);
 }
@@ -1083,8 +1070,6 @@ async fn waiting_review_keeps_dependents_off_frontier_and_routine_active_until_a
 async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
     let h = H::new();
     h.register_node().await;
-    let bob_uid = h.add_member("bob", "org_admin").await;
-    let bob = person_session("bob", &bob_uid, Profile::Coordinator, false);
     let op = h.operator_person();
 
     let tid = h.routed_task("Evidence lineage task", None, json!({})).await;
@@ -1093,7 +1078,7 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
     let (r1, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true }),
         )
         .await;
@@ -1108,25 +1093,36 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
         .hub
         .db()
         .read(move |c| {
-            let (run_id, fence, task_id, agent_label, state, evidence_ref, failure_reason, exit_code, term, source, reported_by, event_ulid, created_at): (
-                String, i64, i64, String, String, Option<String>, Option<String>, Option<i64>, Option<String>, String, String, Option<String>, String
-            ) = c.query_row(
+            let body: Value = c.query_row(
                 "SELECT run_id, fence, task_id, agent_label, state, evidence_ref, failure_reason, exit_code, \
                  termination_outcome, source, reported_by, event_ulid, created_at \
                  FROM dispatch_receipts WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
                 [&r1_for_read],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+                |r| {
+                    Ok(json!({
+                        "run_id": r.get::<_, String>(0)?,
+                        "fence": r.get::<_, i64>(1)?,
+                        "task_id": r.get::<_, i64>(2)?,
+                        "agent_label": r.get::<_, String>(3)?,
+                        "state": r.get::<_, String>(4)?,
+                        "evidence_ref": r.get::<_, Option<String>>(5)?,
+                        "failure_reason": r.get::<_, Option<String>>(6)?,
+                        "exit_code": r.get::<_, Option<i64>>(7)?,
+                        "termination_outcome": r.get::<_, Option<String>>(8)?,
+                        "source": r.get::<_, String>(9)?,
+                        "reported_by": r.get::<_, String>(10)?,
+                        "event_ulid": r.get::<_, Option<String>>(11)?,
+                        "created_at": r.get::<_, String>(12)?,
+                    }))
+                },
             )?;
-            let body = json!({
-                "run_id": run_id, "fence": fence, "task_id": task_id, "agent_label": agent_label,
-                "state": state, "evidence_ref": evidence_ref, "failure_reason": failure_reason,
-                "exit_code": exit_code, "termination_outcome": term, "source": source,
-                "reported_by": reported_by, "event_ulid": event_ulid, "created_at": created_at,
-            });
             Ok(hex::encode(Sha256::digest(ua_core::canonical::to_string(&body).as_bytes())))
         })
         .unwrap();
-    assert_eq!(r1_hash_before, recomputed, "dispatch_receipts hash must stay independent of new review columns");
+    assert_eq!(
+        r1_hash_before, recomputed,
+        "dispatch_receipts hash must stay independent of new review columns"
+    );
 
     // Send back -> R2 finishes -> Accept.
     h.manage(
@@ -1139,7 +1135,7 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
     let (r2, _, _) = h
         .run_to_finished(
             &op,
-            &bob,
+            &h.co_owner(),
             json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "prompt": "v2", "review_on_finish": true }),
         )
         .await;
@@ -1163,11 +1159,10 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
         .db()
         .write(|tx| {
             key_add(tx, key_id, &pk, "operator", None)?;
-            let (seq, hash): (i64, String) = tx.query_row(
-                "SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let (seq, hash): (i64, String) =
+                tx.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             let cp = Checkpoint {
                 checkpoint_id: cp_id.into(),
                 class: CheckpointClass::Hub,
@@ -1198,10 +1193,13 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
         .read(|c| {
             export_bundle(
                 c,
-                cp_id,
                 &bundle_dir,
                 &ExportBundleOptions {
+                    checkpoint_id: cp_id.into(),
                     format: BundleExportFormat::V5,
+                    exported_at: now.clone(),
+                    host: "test-host".into(),
+                    tool_version: "0.2.0".into(),
                     ..ExportBundleOptions::default()
                 },
             )?;
@@ -1211,9 +1209,11 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
 
     // Sign bundle offline and verify with verify_bundle_dir.
     let cp_path = bundle_dir.join("ledger/checkpoint.json");
-    let mut cp_file: BundleCheckpointFile = serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
+    let mut cp_file: BundleCheckpointFile =
+        serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
     let manifest_path = bundle_dir.join("manifest.json");
-    let mut manifest: BundleManifest = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let mut manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     let cp_digest = cp_file.checkpoint.digest();
     cp_file.digest = cp_digest.clone();
     let cp_bytes_raw: [u8; 32] = hex::decode(&cp_digest).unwrap().try_into().unwrap();
@@ -1231,14 +1231,7 @@ async fn dispatch_receipt_hash_and_attempt_trace_v5_survive_rework() {
         std::fs::write(bundle_dir.join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
     }
 
-    let trust = BundleVerifyTrust {
-        anchors: vec![TrustAnchor {
-            key_id: key_id.into(),
-            public_key_hex: pk,
-            valid_from: None,
-            valid_until: None,
-        }],
-    };
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor { key_id: key_id.into(), public_key: pk });
     let report = verify_bundle_dir(&bundle_dir, &trust).unwrap();
     assert!(report.ok, "v5 bundle with rework must verify cleanly: {report:?}");
 }

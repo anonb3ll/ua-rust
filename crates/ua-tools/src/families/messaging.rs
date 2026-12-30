@@ -532,28 +532,28 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    fn of(ctx: &ToolCtx) -> UaResult<Self> {
-        require_mailbox(&ctx.caller)?;
-        let identity = agents::verified(&ctx.caller).map(str::to_string);
+    fn build(
+        ctx: &ToolCtx,
+        identity: Option<String>,
+        own_local: Option<String>,
+        sender_kind: Option<&'static str>,
+        include_agent_principal: bool,
+    ) -> Self {
         let cfg = ctx.hub.cfg();
         // Every mailbox: an operator (a verified human), or a caller without
         // a verified label (auth enforcement off: a message board, read
         // only). A profile grants nothing.
         let unrestricted = may_read_all_mail(cfg, &ctx.caller);
-        let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
-            .then(|| ctx.caller.label.clone());
         let sender_pair = match identity.as_deref().map(|i| ctx.caller.actor_pair(i)) {
             Some((kind, id)) => (kind, id.map(str::to_string)),
             None => (None, None),
         };
-        let agent_principal_id =
-            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string);
-        let sender_kind = if identity.is_some() {
-            if ua_org::authz::person(&ctx.caller) { Some("person") } else { Some("agent") }
+        let agent_principal_id = if include_agent_principal {
+            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string)
         } else {
             None
         };
-        Ok(Self {
+        Self {
             sender_pair,
             agent_principal_id,
             sender_kind,
@@ -563,8 +563,22 @@ impl Viewer {
             local_label: ctx.caller.label.clone(),
             humans: cfg.human_identities.clone(),
             org: ctx.caller.org_id.clone(),
-        })
+        }
     }
+
+    fn of(ctx: &ToolCtx) -> UaResult<Self> {
+        require_mailbox(&ctx.caller)?;
+        let identity = agents::verified(&ctx.caller).map(str::to_string);
+        let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
+            .then(|| ctx.caller.label.clone());
+        let sender_kind = if identity.is_some() {
+            if ua_org::authz::person(&ctx.caller) { Some("person") } else { Some("agent") }
+        } else {
+            None
+        };
+        Ok(Self::build(ctx, identity, own_local, sender_kind, true))
+    }
+
     /// Construct a [`Viewer`] for a verified person caller (`ActorKind::Human`
     /// or `ActorKind::Person`) used strictly by atomic review decisions
     /// (`#3468` `task_review_send_back`) after active-membership verification.
@@ -576,20 +590,7 @@ impl Viewer {
                 "only a verified person may send a task-review message",
             ));
         }
-        let identity = Some(ctx.caller.label.clone());
-        let cfg = ctx.hub.cfg();
-        let (pair_kind, pair_id) = ctx.caller.actor_pair(&ctx.caller.label);
-        Ok(Self {
-            sender_pair: (pair_kind, pair_id.map(str::to_string)),
-            agent_principal_id: None,
-            sender_kind: Some("person"),
-            identity,
-            unrestricted: may_read_all_mail(cfg, &ctx.caller),
-            own_local: None,
-            local_label: ctx.caller.label.clone(),
-            humans: cfg.human_identities.clone(),
-            org: ctx.caller.org_id.clone(),
-        })
+        Ok(Self::build(ctx, Some(ctx.caller.label.clone()), None, Some("person"), false))
     }
 }
 
@@ -1984,11 +1985,6 @@ fn mailbox_event(
 
 // --- tools ----------------------------------------------------------------------
 
-/// Send mail as a hub service (`from`, for example `hub-node`), in the
-/// caller's transaction: to one session of `to_agent` when `to_session` is
-/// given, else label mail. `message_id` is the service's client id: a retry
-/// under it returns the first result. The result's `message_id` is the hub's.
-#[allow(clippy::too_many_arguments)]
 /// Resolve [`Viewer`] for a verified person caller (`ActorKind::Human` or
 /// `ActorKind::Person`) so `#3468` atomic Send back can deliver person-sent
 /// `request` messages inside an existing write transaction.
@@ -2007,6 +2003,11 @@ pub(crate) fn send_with_viewer_in_tx(
     send(tx, viewer, args, None, minimize_body)
 }
 
+/// Send mail as a hub service (`from`, for example `hub-node`), in the
+/// caller's transaction: to one session of `to_agent` when `to_session` is
+/// given, else label mail. `message_id` is the service's client id: a retry
+/// under it returns the first result. The result's `message_id` is the hub's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_system(
     tx: &mut WriteTx<'_>,
     org: &str,

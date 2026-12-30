@@ -108,13 +108,7 @@ pub fn set_run_review_config(
     tx.execute(
         "UPDATE dispatch_runs SET review_on_finish = ?3, reviewer_user_id = ?4, reviewer_label = ?5 \
          WHERE run_id = ?1 AND org_id = ?2",
-        params![
-            run_id,
-            org_id,
-            i64::from(cfg.review_on_finish),
-            cfg.reviewer_user_id,
-            cfg.reviewer_label,
-        ],
+        params![run_id, org_id, i64::from(cfg.review_on_finish), cfg.reviewer_user_id, cfg.reviewer_label,],
     )?;
     Ok(())
 }
@@ -249,9 +243,8 @@ pub fn task_run_counts(
         "SELECT DISTINCT task_id FROM dispatch_runs \
          WHERE org_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
     )?;
-    let task_ids: Vec<i64> = task_stmt
-        .query_map(params![org_id, ids_json], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+    let task_ids: Vec<i64> =
+        task_stmt.query_map(params![org_id, ids_json], |r| r.get(0))?.collect::<Result<_, _>>()?;
     if task_ids.is_empty() {
         return Ok(out);
     }
@@ -260,12 +253,11 @@ pub fn task_run_counts(
     let mut run_stmt = conn.prepare(
         "SELECT task_id, run_id FROM dispatch_runs \
          WHERE org_id = ?1 AND task_id IN (SELECT value FROM json_each(?2)) \
-         ORDER BY task_id ASC, created_at ASC, run_id ASC",
+         ORDER BY task_id ASC, created_at ASC, rowid ASC",
     )?;
     let mut by_task: HashMap<i64, Vec<String>> = HashMap::new();
-    let rows = run_stmt.query_map(params![org_id, tasks_json], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = run_stmt
+        .query_map(params![org_id, tasks_json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (tid, rid) = row?;
         by_task.entry(tid).or_default().push(rid);

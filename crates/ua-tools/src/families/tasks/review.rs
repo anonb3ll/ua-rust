@@ -64,7 +64,10 @@ fn require_review_decider(ctx: &ToolCtx) -> UaResult<()> {
         ));
     }
     if !ua_org::authz::person(&ctx.caller) {
-        return Err(UaError::denied("human_required", "only a verified person may accept or send back a task"));
+        return Err(UaError::denied(
+            "human_required",
+            "only a verified person may accept or send back a task",
+        ));
     }
     if !ctx.allows_tool("task_update")
         || !crate::grant::current().is_none_or(|g| g.allows_tool("task_update"))
@@ -82,10 +85,7 @@ fn require_review_decider(ctx: &ToolCtx) -> UaResult<()> {
 fn verify_active_human_in_org(conn: &rusqlite::Connection, caller: &Caller) -> UaResult<()> {
     if ua_org::authz::person_user_id(caller).is_some() {
         let m = ua_org::authz::caller_membership(conn, caller)?.ok_or_else(|| {
-            UaError::denied(
-                "human_required",
-                "caller holds no active human membership in this organization",
-            )
+            UaError::denied("human_required", "caller holds no active human membership in this organization")
         })?;
         ua_org::authz::role_permits_call(m, false)?;
         return Ok(());
@@ -99,9 +99,8 @@ fn verify_active_human_in_org(conn: &rusqlite::Connection, caller: &Caller) -> U
     if !m.user_active || !m.org_active {
         return Err(UaError::denied("human_required", "caller human membership or organization is inactive"));
     }
-    let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
-        UaError::denied("human_required", "caller human membership has unknown role")
-    })?;
+    let role = ua_org::authz::OrgRole::parse(&m.role)
+        .ok_or_else(|| UaError::denied("human_required", "caller human membership has unknown role"))?;
     ua_org::authz::role_permits_call(
         ua_org::authz::CallerMembership { role, org_active: m.org_active },
         false,
