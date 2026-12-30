@@ -73,9 +73,6 @@ export function ComputationDetailPage({ id }: { id: string }) {
           ← Computations
         </Link>
         <div className="flex items-center gap-3">
-          <a href={`/ui/computations/${encodeURIComponent(trimmed)}`} className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"
