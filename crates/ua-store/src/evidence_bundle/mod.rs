@@ -1011,48 +1011,7 @@ pub fn cmp_ts(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Extract the sorted list of tools requiring separation of duties from a
-/// parsed `config_revisions.document` JSON value.
-///
-/// Separation of duties is read strictly from the policy document rather than
-/// stamped by the exporter:
-/// - Explicit top-level `sod_tools` string array (if present).
-/// - Any rule in `rules` with `action == "require_approval"` and an explicit
-///   separation-of-duties clause (`separation_of_duties: true`,
-///   `require_distinct_approver: true`, or `different_approver: true`).
-pub fn extract_sod_tools_from_doc(doc: &Value) -> Vec<String> {
-    let mut tools = BTreeSet::new();
-    let Some(obj) = doc.as_object() else {
-        return Vec::new();
-    };
-    if let Some(arr) = obj.get("sod_tools").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                tools.insert(s.to_string());
-            }
-        }
-    }
-    if let Some(rules) = obj.get("rules").and_then(Value::as_array) {
-        for rule in rules {
-            let Some(r) = rule.as_object() else { continue };
-            if r.get("action").and_then(Value::as_str) != Some("require_approval") {
-                continue;
-            }
-            let explicit_sod = r
-                .get("separation_of_duties")
-                .and_then(Value::as_bool)
-                .or_else(|| r.get("require_distinct_approver").and_then(Value::as_bool))
-                .or_else(|| r.get("different_approver").and_then(Value::as_bool));
-            if explicit_sod == Some(true)
-                && let Some(tool) =
-                    r.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            {
-                tools.insert(tool.to_string());
-            }
-        }
-    }
-    tools.into_iter().collect()
-}
+pub use ua_verify::extended::{extract_sod_tools_from_doc, sod_pattern_matches_tool, sod_tools_cover};
 
 /// Manifest counts for quick auditing and completeness cross-checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -200,6 +200,7 @@ async fn session_helper_exposes_csrf_and_enforces_it() {
     assert_eq!(v["identity"], "operator");
     assert_eq!(v["kind"], "human");
     assert_eq!(v["auth"], "cookie");
+    assert_eq!(v["owner_dispatch_self_approve_enabled"], false);
     assert_eq!(v["csrf_header"], "X-CSRF-Token");
     let csrf = v["csrf_token"].as_str().unwrap().to_string();
     assert!(csrf.len() >= 32);
@@ -219,6 +220,145 @@ async fn session_helper_exposes_csrf_and_enforces_it() {
     assert_eq!(hub.send(call(vec![("x-csrf-token", "wrong".into())])).await.status(), 403);
     let ok = hub.send(call(vec![("x-csrf-token", csrf.clone())])).await;
     assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn top_level_action_approval_allows_owner_dispatch_self_approve_over_cookie_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().join("wt-login-3467");
+    std::fs::create_dir_all(&wt).unwrap();
+
+    let mut cfg = config();
+    cfg.home = dir.path().join("home");
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.approval_owner_dispatch_self_approve_enabled = true;
+    cfg.harnesses.insert(
+        "echo".into(),
+        ua_core::config::HarnessConfig {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+            timeout_s: 20,
+            ..ua_core::config::HarnessConfig::default()
+        },
+    );
+    let hub = TestHub::new(cfg);
+    let cookie = hub.sign_in("operator").await;
+
+    let sess_resp = hub.send(get("/api/session", Some(&cookie), None)).await;
+    assert_eq!(sess_resp.status(), 200);
+    let sess = json_body(sess_resp).await;
+    assert_eq!(sess["owner_dispatch_self_approve_enabled"], true);
+    let csrf = sess["csrf_token"].as_str().unwrap().to_string();
+    let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+    let created = hub
+        .send(post_json("/api/tools/task_add", &json!({ "title": "HTTP self-approve dispatch" }), &headers))
+        .await;
+    assert_eq!(created.status(), 200);
+    let tid = json_body(created).await["id"].as_i64().unwrap();
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                rusqlite::params![wt.display().to_string(), tid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Park dispatch_task over cookie session.
+    let dispatch_args = json!({ "task_id": tid, "agent": "builder-1", "harness": "echo" });
+    let parked = hub.send(post_json("/api/tools/dispatch_task", &dispatch_args, &headers)).await;
+    assert_eq!(parked.status(), 202);
+    let aid = json_body(parked).await["approval_id"].as_i64().unwrap();
+
+    // 2. Preview endpoint sees live cookie boundary fence -> may_approve = "yes".
+    let detail_resp = hub.send(get(&format!("/api/approvals/{aid}"), Some(&cookie), None)).await;
+    assert_eq!(detail_resp.status(), 200);
+    let detail = json_body(detail_resp).await;
+    assert_eq!(detail["approver"]["may_approve"], "yes", "{detail}");
+
+    // 2b. `coordination_manage(action="needs_you")` (depth-0 tool call) lists
+    // the parked approval over the cookie session when the setting is on.
+    let needs_you_resp = hub
+        .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers))
+        .await;
+    assert_eq!(needs_you_resp.status(), 200);
+    let needs_you = json_body(needs_you_resp).await;
+    let listed = needs_you["rows"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid));
+    assert!(listed, "parked self-approvable dispatch must appear in needs_you: {needs_you}");
+
+    // 3. Top-level POST /api/action/approval succeeds with self_approved: true.
+    let approved = hub
+        .send(post_json(
+            "/api/action/approval",
+            &json!({ "id": aid, "decision": "approve", "reason": "owner start" }),
+            &headers,
+        ))
+        .await;
+    assert_eq!(approved.status(), 200);
+    let approved_body = json_body(approved).await;
+    assert_eq!(approved_body["status"], "approved", "{approved_body}");
+
+    // 4. With the setting off, a parked dispatch_task for the hub owner is
+    // absent from `needs_you` (self-approval is not offered).
+    let mut cfg_off = config();
+    cfg_off.home = dir.path().join("home-off");
+    cfg_off.profiles.insert("operator".into(), "coordinator".into());
+    cfg_off.approval_owner_dispatch_self_approve_enabled = false;
+    cfg_off.harnesses.insert(
+        "echo".into(),
+        ua_core::config::HarnessConfig {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+            timeout_s: 20,
+            ..ua_core::config::HarnessConfig::default()
+        },
+    );
+    let hub_off = TestHub::new(cfg_off);
+    let cookie_off = hub_off.sign_in("operator").await;
+    let csrf_off = hub_off.csrf(&cookie_off).await;
+    let headers_off = [("cookie", cookie_off.as_str()), ("x-csrf-token", csrf_off.as_str())];
+    let created_off = hub_off
+        .send(post_json("/api/tools/task_add", &json!({ "title": "HTTP self-approve off" }), &headers_off))
+        .await;
+    assert_eq!(created_off.status(), 200);
+    let tid_off = json_body(created_off).await["id"].as_i64().unwrap();
+    hub_off
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                rusqlite::params![wt.display().to_string(), tid_off],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let parked_off = hub_off
+        .send(post_json(
+            "/api/tools/dispatch_task",
+            &json!({ "task_id": tid_off, "agent": "builder-1", "harness": "echo" }),
+            &headers_off,
+        ))
+        .await;
+    assert_eq!(parked_off.status(), 202);
+    let aid_off = json_body(parked_off).await["approval_id"].as_i64().unwrap();
+    let needs_you_off_resp = hub_off
+        .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers_off))
+        .await;
+    assert_eq!(needs_you_off_resp.status(), 200);
+    let needs_you_off = json_body(needs_you_off_resp).await;
+    let listed_off = needs_you_off["rows"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid_off));
+    assert!(
+        !listed_off,
+        "parked dispatch must be absent from needs_you when setting is off: {needs_you_off}"
+    );
 }
 
 #[tokio::test]

@@ -77,6 +77,12 @@ pub struct UiSessionFence {
     /// live in `login::live_session` for this verified browser session (zero
     /// extra per-call DB queries; stripped when capturing spawned call scopes).
     pub narrow_approval_resolve: bool,
+    /// Ephemeral `#3467` direct-browser capability for one-shot hub-owner
+    /// `dispatch_task` self-approval in `default`. Granted only at the cookie
+    /// auth boundary (`UiSession::fence`), preserved for direct top-level
+    /// (`depth == 0`) calls, and stripped when capturing `SpawnedCallScope` or
+    /// entering nested tool calls (`depth > 0`).
+    pub direct_owner_dispatch_self_approve: bool,
 }
 
 tokio::task_local! {
@@ -94,6 +100,18 @@ pub async fn scope_ui_session<F: std::future::Future>(fence: Option<UiSessionFen
 /// The Control Center session fence bound to the running request, if any.
 pub fn current_ui_session() -> Option<UiSessionFence> {
     UI_SESSION.try_with(Clone::clone).ok()
+}
+
+/// Run `f` with the ephemeral `#3467` direct-browser self-approval capability
+/// stripped from any active [`UiSessionFence`].
+pub async fn without_direct_owner_dispatch_self_approve<F: std::future::Future>(f: F) -> F::Output {
+    match current_ui_session() {
+        Some(mut fence) if fence.direct_owner_dispatch_self_approve => {
+            fence.direct_owner_dispatch_self_approve = false;
+            UI_SESSION.scope(fence, f).await
+        }
+        _ => f.await,
+    }
 }
 
 /// Re-check a Control Center session inside a credential-issuing write
