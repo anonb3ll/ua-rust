@@ -655,7 +655,7 @@ pub async fn entity(ui: Ui, Path(id): Path<String>, Query(eq): Query<EntityQuery
     let v = match ui.call_read("kg_entity_get", json!({ "id": id })).await {
         Ok(v) => v,
         Err(e) => {
-            let status = crate::api::status_for(&e);
+            let status = crate::limits::status(&e);
             let page = MissingPage {
                 page: ui.page("kg", "Entity unavailable", Some(super::describe("kg_entity_get", &e))),
                 what: format!("entity {id}"),

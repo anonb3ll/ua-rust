@@ -363,7 +363,7 @@ async fn node_receipt(ctx: ToolCtx, a: ReceiptArgs) -> UaResult<Value> {
         .write_async(move |tx| post(tx, hub.cfg(), &org, &agent, &a.node, &id2, &receipt))
         .await??;
     let (hub, org) = (ctx.hub.clone(), ctx.caller.org_id.clone());
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = ua_store::hold::spawn_blocking(move || {
         command::deliver_pending(&hub, command::NoticeScope::Item(&org, &id))
     })
     .await;

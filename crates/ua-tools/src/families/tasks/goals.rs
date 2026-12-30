@@ -53,13 +53,13 @@ struct AddParams {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProjectParams {
+pub(crate) struct ProjectParams {
     project: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GoalIdParams {
+pub(crate) struct GoalIdParams {
     goal_id: i64,
 }
 

@@ -53,11 +53,13 @@ use tokio::time::{Interval, MissedTickBehavior};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, UaResult};
 use ua_store::ledger::Event;
+use ua_tools::Spend;
 use ua_tools::families::events::{EventReader, EventScope};
 use ua_tools::policy::{self, Policy, RuleKind, Verdict};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, resolve_bearer_blocking};
+use crate::limits;
 
 /// Rows one backfill page reads.
 pub const BACKFILL_PAGE: usize = 1000;
@@ -637,12 +639,27 @@ pub async fn open(
     scope: EventScope,
     resume_after: Option<i64>,
 ) -> UaResult<impl Stream<Item = StreamItem> + Send + 'static> {
-    state.registry.call(&state.hub, caller, TOOL, scope.admission_args()).await?;
+    // The whole setup is one request of the organization's budget, and only
+    // the setup: delivery and its re-checks need none.
+    let args = scope.admission_args();
+    let permit = limits::request(state, caller, Spend::Call { name: TOOL, args: &args }).await?;
+    limits::holding(permit, open_held(state, caller, auth, scope, args, resume_after)).await
+}
+
+async fn open_held(
+    state: &AppState,
+    caller: &Caller,
+    auth: StreamAuth,
+    scope: EventScope,
+    args: serde_json::Value,
+    resume_after: Option<i64>,
+) -> UaResult<impl Stream<Item = StreamItem> + Send + use<>> {
+    state.registry.call(&state.hub, caller, TOOL, args).await?;
     // Whether that admission went through an approval, so a re-check can
     // tell a policy that newly requires one. It changing in between refuses.
     let admitted_gated = {
         let (state, caller, scope) = (state.clone(), caller.clone(), scope.clone());
-        tokio::task::spawn_blocking(move || admit(&state, &caller, &scope))
+        ua_store::hold::spawn_blocking(move || admit(&state, &caller, &scope))
             .await
             .map_err(|e| ua_core::UaError::internal(format!("blocking task failed: {e}")))?
             .map_err(|reason| {

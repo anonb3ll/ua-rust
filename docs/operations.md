@@ -510,6 +510,10 @@ the refusal until the old one exits; stop, then start (systemd and the
 compose file already do), and do not run two containers or units on one
 data volume.
 
+[Organization limits](organization-limits.md) (`organization_limits_file`)
+are enforced only by the process that holds the serve lock. `ua call` and
+`ua mcp` beside it run outside every budget.
+
 On a platform without `flock` (not Unix) nothing is locked: a second
 `ua serve` is NOT refused there, and `ua` prints a warning saying so. The
 lock is taken by the `ua` command. A program that embeds `ua-server` and

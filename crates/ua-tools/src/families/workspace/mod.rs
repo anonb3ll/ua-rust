@@ -359,7 +359,7 @@ pub(crate) async fn run_program_contained(
 async fn exited_unreaped(pid: u32) {
     use rustix::process::{Pid, WaitId, WaitIdOptions};
     let Some(pid) = libc::pid_t::try_from(pid).ok().and_then(Pid::from_raw) else { return };
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = ua_store::hold::spawn_blocking(move || {
         loop {
             match rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT) {
                 Err(rustix::io::Errno::INTR) => continue,

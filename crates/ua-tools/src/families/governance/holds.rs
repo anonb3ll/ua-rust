@@ -587,9 +587,21 @@ struct Outcome {
     cancel: bool,
 }
 
+/// The mode a `task_hold` call names; absent means `pause`.
+fn verb(mode: Option<&str>) -> String {
+    mode.map(str::trim).unwrap_or("pause").to_ascii_lowercase()
+}
+
+/// Whether these are `task_hold` arguments that stop work rather than let it
+/// start again. Such a call is never held back by an organization's limits.
+pub(crate) fn hold_stops_work(params: &Value) -> bool {
+    serde_json::from_value::<HoldArgs>(params.clone())
+        .is_ok_and(|a| matches!(verb(a.mode.as_deref()).as_str(), "pause" | "cancel"))
+}
+
 /// `coordination_manage(action="task_hold")`.
 pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
-    let verb = a.mode.as_deref().map(str::trim).unwrap_or("pause").to_ascii_lowercase();
+    let verb = verb(a.mode.as_deref());
     if !MODES.contains(&verb.as_str()) {
         return Err(UaError::invalid(format!("mode must be one of {}", MODES.join(", "))));
     }

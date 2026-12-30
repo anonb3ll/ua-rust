@@ -1143,6 +1143,11 @@ pub struct PauseArgs {
     pub paused: bool,
 }
 
+/// Whether a `routine_pause` call with `args` pauses, rather than resumes.
+pub(crate) fn pauses(args: &Value) -> bool {
+    serde_json::from_value::<PauseArgs>(args.clone()).is_ok_and(|a| a.paused)
+}
+
 async fn routine_pause(ctx: ToolCtx, a: PauseArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     ctx.hub
