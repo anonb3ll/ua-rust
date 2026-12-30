@@ -406,6 +406,15 @@ ua login-link <label>
 expires after `login_link_ttl_secs`. Open it, check that it names your account,
 press Continue, then register a passkey on the page you land on.
 
+WebAuthn passkeys require a domain name (`http://localhost:<port>` on loopback,
+or an `https://` origin), not a numeric IP address such as `http://127.0.0.1:8765`
+or `http://[::1]:8765`. When `public_url` is unset and derives from a numeric
+loopback `bind`, `/login` and `/login/passkeys` omit the passkey ceremony button
+and show how to configure `public_url = "http://localhost:<port>"` (or an
+`https://` origin) and browse to that same origin; consuming a `ua login-link`
+still opens a normal browser session and redirects directly to `/ui` so the
+operator is not stranded at passkey enrollment.
+
 **The session cookie** `ua_session` is encrypted (axum-extra
 `PrivateCookieJar`; the key is generated on first use and kept in the
 `ui_keys` table) and set with `HttpOnly; SameSite=Lax; Path=/` plus `Secure`
