@@ -89,6 +89,19 @@ async fn seed_tool_call(hub: &Hub, org_id: &str, caller_label: &str, tool: &str,
         .unwrap();
 }
 
+/// Puts every task on the hub's fixed clock. `task_add` stamps `created_at`
+/// from the wall clock, which a query as of [`NOW`] stops counting once the
+/// real date is later than `NOW`.
+async fn pin_tasks_to_now(hub: &Hub) {
+    hub.db()
+        .write_async(|tx| {
+            tx.execute("UPDATE tasks SET created_at = ?1", params![NOW])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn execute_get_list_all_six_metrics_and_salted_commitments_hide_salt() {
     let (hub, reg, _dir) = make_hub(true);
@@ -97,6 +110,7 @@ async fn execute_get_list_all_six_metrics_and_salted_commitments_hide_salt() {
 
     // Seed one task and one tool call so metrics return non-trivial counts.
     reg.call(&hub, &dev, "task_add", json!({ "title": "attested-task-1" })).await.unwrap();
+    pin_tasks_to_now(&hub).await;
     seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
 
     let metrics = [
@@ -210,6 +224,7 @@ async fn append_only_watermark_replays_cleanly_while_mutable_mutation_triggers_r
     // 2. Mutable tasks_by_status: inline verify passes in one tx; later mutation triggers result_mismatch.
     let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
     let t = reg.call(&hub, &dev, "task_add", json!({ "title": "mutable-task" })).await.unwrap();
+    pin_tasks_to_now(&hub).await;
     let tid = t["id"].as_i64().unwrap();
     let tk = reg
         .call(
@@ -971,6 +986,7 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
     };
     let coord = caller("operator", ActorKind::Human, Profile::Coordinator, DEFAULT_ORG);
     reg.call(&hub, &coord, "task_add", json!({ "title": "Tamper and cap test" })).await.unwrap();
+    pin_tasks_to_now(&hub).await;
 
     // 1. Execute and verify a receipt (`verified`), then mutate `result_json` AFTER verification.
     let exec =
@@ -1273,6 +1289,7 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     // Seed tasks, tool calls, and cost_events across principals & orgs.
     reg.call(&hub, &b1, "task_add", json!({ "title": "s3a-t1" })).await.unwrap();
     reg.call(&hub, &b1, "task_add", json!({ "title": "s3a-t2" })).await.unwrap();
+    pin_tasks_to_now(&hub).await;
     seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
     seed_tool_call(&hub, DEFAULT_ORG, "builder-2", "task_list", "ok", "2026-12-22T17:05:00+00:00").await;
 
