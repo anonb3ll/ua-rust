@@ -27,7 +27,6 @@ import {
   fetchTaskForAssignCheck,
   type JoinedAgent,
   mintActionKey,
-  normalizeAgentSenderKind,
   partitionAgentMessages,
   sendAgentMessage,
 } from "./agents";
@@ -35,6 +34,7 @@ import { fetchSession } from "./api";
 import {
   asInt,
   formatMessageRecipient,
+  normalizeSenderKind,
   parseCanonicalPositiveInt,
   type SessionRow,
 } from "./coord";
@@ -1633,7 +1633,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
                         const mid = asText(m.message_id).trim();
                         const seq = asInt(m.seq);
                         const fromAgent = asText(m.from_agent);
-                        const senderKind = normalizeAgentSenderKind(m.sender_kind);
+                        const senderKind = normalizeSenderKind(m.sender_kind);
                         const to = formatMessageRecipient(m);
                         const createdAt = asText(m.created_at);
                         const taskId = parseTaskId(m.task_id);

@@ -22,6 +22,8 @@ import {
   COORD_PAGE_SIZE,
   type MessageListResponse,
   type MessageRow,
+  type MessageSenderKind,
+  normalizeSenderKind,
   type PanelResult,
   type SessionListResponse,
   type SessionRow,
@@ -186,12 +188,6 @@ export const agentsKeys = {
 export const AGENT_MESSAGE_ACTS = ["request", "inform", "query"] as const;
 export type AgentMessageAct = (typeof AGENT_MESSAGE_ACTS)[number];
 
-export type AgentMessageSenderKind = "hub" | "agent" | "person";
-
-export function normalizeAgentSenderKind(raw: unknown): AgentMessageSenderKind | null {
-  return raw === "hub" || raw === "agent" || raw === "person" ? raw : null;
-}
-
 export interface AgentMessageDelivery {
   state?: string | null;
   mode?: string | null;
@@ -225,7 +221,6 @@ export interface AgentMessageRow extends MessageRow {
   conversation_id?: string | null;
   reply_to?: string | null;
   from_session?: string | null;
-  sender_kind?: string | null;
   sender_verified?: boolean | null;
   expects_reply?: boolean | number | null;
   acked_at?: string | null;
@@ -269,7 +264,7 @@ export interface DeliveryNotice {
   messageId: string | null;
   seq: number | null;
   conversationId: string | null;
-  senderKind: AgentMessageSenderKind | null;
+  senderKind: MessageSenderKind | null;
   taskId: number | null;
 }
 
@@ -580,7 +575,7 @@ export function describeMessageDelivery(res: MessageSendResponse): DeliveryNotic
     messageId: asText(res.message_id).trim() || null,
     seq: rawSeq > 0 ? rawSeq : null,
     conversationId: asText(res.conversation_id).trim() || null,
-    senderKind: normalizeAgentSenderKind(res.sender_kind),
+    senderKind: normalizeSenderKind(res.sender_kind),
     taskId: parseTaskId(res.task_id),
   };
 }

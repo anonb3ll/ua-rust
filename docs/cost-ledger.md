@@ -658,13 +658,14 @@ always-gated tool `budget_override_request`:
     will be counted twice. `policy.yaml` `rate_limit` and `cooldown` rules on
     `cost_record` do not count inline `task_update(run_usage)` calls (which are
     logged under `task_update`).
-- **Read-only `/api/costs` and `/ui/costs`:**
+- **Read-only `/api/costs` and `/ui/app/costs`:**
   - `GET /api/costs` accepts `group_by` (`org`, `agent`, `task`, `session`,
     `run`, `provider`, `model`, `billing`), `since`, and `until`, routing
     through `Registry::call("cost_rollup", ...)` so profiles, organization
     scoping, and `org` vs `own` visibility apply identically to MCP.
-  - `GET /ui/costs` renders the same `cost_rollup` view in the Control Center
-    with exact micro-USD formatting and a link to `/api/costs`.
+  - `/ui/app/costs` (with legacy `GET /ui/costs` redirecting `302 Found` to it)
+    renders the same `cost_rollup` view in the Control Center with exact
+    micro-USD formatting and a link to `/api/costs`.
 
 ## 9. Metered Billing and Warehouse Export Readiness
 

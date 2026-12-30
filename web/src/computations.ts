@@ -13,7 +13,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { ApiError, callTool } from "./api";
 import { asText, redactValue } from "./runs";
 
-/** Matches `MAX_LIST_CARDS` in `crates/ua-server/src/ui/computations.rs`. */
+/** Maximum number of computation cards fetched per list view. */
 export const MAX_COMPUTATION_CARDS = 25;
 
 export interface ComputationsSearch {
@@ -128,7 +128,7 @@ export function shortHash(s: string): string {
   return Array.from(s).slice(0, 12).join("");
 }
 
-/** Matches `summarize_rows` in `crates/ua-server/src/ui/computations.rs`. */
+/** Summarize attested computation result rows into a compact headline value. */
 export function summarizeComputationRows(rows: unknown): string {
   if (!Array.isArray(rows)) return "";
   if (rows.length === 0) return "0 rows";

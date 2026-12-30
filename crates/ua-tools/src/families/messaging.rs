@@ -521,6 +521,12 @@ struct Viewer {
     /// matches the reader's verified label), used to verify `message_index.recipient_id`
     /// when showing a bound handoff id.
     agent_principal_id: Option<String>,
+    /// Verified provenance written into the `agent.message.<act>` event payload
+    /// (`"hub"`, `"agent"`, or `"person"`; `None` for unverified callers). Kept
+    /// in the event payload rather than `message_index.sender_kind` because
+    /// `message_index`'s `CHECK` and pair triggers admit only principal pairs
+    /// (`'agent' | 'node' | 'user'` with a matching id; task #3443).
+    sender_kind: Option<&'static str>,
 }
 
 impl Viewer {
@@ -540,9 +546,15 @@ impl Viewer {
         };
         let agent_principal_id =
             identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string);
+        let sender_kind = if identity.is_some() {
+            if ua_org::authz::person(&ctx.caller) { Some("person") } else { Some("agent") }
+        } else {
+            None
+        };
         Ok(Self {
             sender_pair,
             agent_principal_id,
+            sender_kind,
             identity,
             unrestricted,
             own_local,
@@ -1231,6 +1243,9 @@ fn send(
         // unverified caller said it was.
         "sender_verified": v.identity.is_some(),
     });
+    if let Some(kind) = v.sender_kind {
+        payload["sender_kind"] = json!(kind);
+    }
     if let Some(h) = &typed {
         payload["handoff"] = h.clone();
     }
@@ -1299,6 +1314,7 @@ fn send(
         "availability": availability,
         "delivery": delivery_json("admitted", &event.created_at, None, &Value::Null, &Value::Null),
         "sender_verified": v.identity.is_some(),
+        "sender_kind": v.sender_kind,
     });
     if let Some(live) = target_live {
         result["target_live"] = json!(live);
@@ -1498,6 +1514,10 @@ fn public_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "admitted"
     };
     let channel: Option<String> = r.get("channel")?;
+    let sender_kind = match payload.get("sender_kind").and_then(Value::as_str) {
+        Some(k @ ("hub" | "agent" | "person")) => json!(k),
+        _ => Value::Null,
+    };
     let mut row = json!({
         "seq": r.get::<_, i64>("event_seq")?,
         "ulid": r.get::<_, String>("event_ulid")?,
@@ -1513,6 +1533,9 @@ fn public_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         // `false`: the sender was not authenticated, so `from_agent` is only
         // a claim. `null`: sent before the hub recorded this.
         "sender_verified": payload.get("sender_verified").cloned().unwrap_or(Value::Null),
+        // Verified provenance recorded in the message payload (`"hub"`,
+        // `"agent"`, `"person"`), or `null` for unverified / pre-change rows.
+        "sender_kind": sender_kind,
         "to_agent": r.get::<_, String>("recipient")?,
         "hop": payload.get("hop").cloned().unwrap_or(Value::Null),
         "body": payload.get("body").cloned().unwrap_or(Value::Null),
@@ -1962,6 +1985,7 @@ pub(crate) fn send_system(
         org: org.into(),
         sender_pair: (None, None),
         agent_principal_id: None,
+        sender_kind: Some("hub"),
     };
     send(
         tx,
@@ -2276,4 +2300,186 @@ pub fn register(r: &mut Registry) {
         .handler_may_gate(crate::HandlerGate::Actions(&["node_command_start", "node_item_restart"]))
         .family("messaging"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Hub, builtin_registry};
+    use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, identity::Transport};
+
+    fn verified_agent(label: &str) -> Caller {
+        Caller {
+            kind: ActorKind::Agent,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            org_id: DEFAULT_ORG.into(),
+            ..Caller::local(label, Transport::Mcp)
+        }
+    }
+
+    /// Full-schema store (all parts including `identity.v1.tools.messaging`,
+    /// `PEOPLE_PART`, and `messaging.v4.mailbox_address`): every hub service
+    /// sender works through `send_system` with `(NULL, NULL)` in
+    /// `message_index.sender_kind`/`sender_id` (passing the `CHECK` and
+    /// `mismatch` triggers), stays visible in `active_message_index`, keeps
+    /// `"sender_kind": "hub"` across retention minimization and `org_payload`
+    /// pruning, and never infers `"hub"` for legacy rows lacking the key.
+    ///
+    /// Note: `"system"` has no current production `send_system` caller (it is
+    /// an audit originator only), and is included here to pin compatibility if
+    /// an internal sender ever uses it.
+    #[tokio::test]
+    async fn send_system_records_hub_sender_kind_across_full_schema_and_retention_pruning() {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.enforce_auth = true;
+        let hub = Hub::in_memory(cfg).unwrap();
+        let reg = builtin_registry();
+        let recipient = verified_agent("builder-1");
+
+        // All four production `send_system` service names plus `"system"`.
+        let senders = ["hub-delegations", "hub-questions", "hub-node", "pr-watch", "system"];
+        for (i, from) in senders.iter().enumerate() {
+            let sent = hub
+                .db()
+                .write(|tx| {
+                    send_system(
+                        tx,
+                        DEFAULT_ORG,
+                        from,
+                        "builder-1",
+                        None,
+                        &format!("sys-full-{i}"),
+                        &format!("notice from {from}"),
+                        None,
+                        false,
+                    )
+                })
+                .unwrap();
+            assert_eq!(sent["sender_kind"], "hub", "{from}: {sent}");
+            assert_eq!(sent["sender_verified"], true, "{from}: {sent}");
+            let mid = sent["message_id"].as_str().unwrap().to_string();
+
+            // `message_index` principal pair stays (NULL, NULL) and row stays active.
+            let (sk, sid, legacy): (Option<String>, Option<String>, i64) = hub
+                .db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT sender_kind, sender_id, legacy_person_address \
+                         FROM message_index WHERE org_id = ?1 AND message_id = ?2",
+                        params![DEFAULT_ORG, mid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!((sk, sid, legacy), (None, None, 0), "{from}");
+        }
+
+        // Retention minimization + `org_payload = NULL` pruning keeps `sender_kind = "hub"`.
+        let min_sent = hub
+            .db()
+            .write(|tx| {
+                send_system(
+                    tx,
+                    DEFAULT_ORG,
+                    "hub-node",
+                    "builder-1",
+                    None,
+                    "sys-min-1",
+                    "minimized body",
+                    None,
+                    true,
+                )
+            })
+            .unwrap();
+        let min_id = min_sent["message_id"].as_str().unwrap().to_string();
+        assert_eq!(min_sent["sender_kind"], "hub");
+
+        let before_prune =
+            reg.call(&hub, &recipient, "message_list", json!({ "message_id": min_id })).await.unwrap();
+        assert_eq!(before_prune["messages"][0]["sender_kind"], "hub", "{before_prune}");
+        assert_eq!(before_prune["messages"][0]["body"], "minimized body");
+
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE message_index SET org_payload = NULL WHERE org_id = ?1 AND message_id = ?2",
+                    params![DEFAULT_ORG, min_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let after_prune =
+            reg.call(&hub, &recipient, "message_list", json!({ "message_id": min_id })).await.unwrap();
+        assert_eq!(
+            after_prune["messages"][0]["sender_kind"], "hub",
+            "sender_kind must survive org_payload pruning via event_log.payload: {after_prune}"
+        );
+        assert_eq!(after_prune["messages"][0]["body"], Value::Null);
+
+        // Pre-change legacy row without `sender_kind` in payload reads as `null`,
+        // even when `from_agent` is `"hub-node"` and `sender_verified` is true.
+        hub.db()
+            .write(|tx| {
+                let ev = ledger::append(
+                    tx,
+                    EventInput::new(
+                        DEFAULT_ORG,
+                        "agent.message.inform",
+                        json!({
+                            "message_id": "legacy-hub-1",
+                            "act": "inform",
+                            "conversation_id": "conv-legacy-1",
+                            "from_agent": "hub-node",
+                            "to_agent": "builder-1",
+                            "body": "legacy body",
+                            "sender_verified": true
+                        }),
+                    )
+                    .by("hub-node"),
+                )?
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO message_index (org_id, message_id, recipient, sender, act, \
+                     conversation_id, expects_reply, event_ulid, event_seq, created_at) \
+                     VALUES (?1, 'legacy-hub-1', 'builder-1', 'hub-node', 'inform', \
+                     'conv-legacy-1', 0, ?2, ?3, ?4)",
+                    params![DEFAULT_ORG, ev.ulid, ev.seq, ev.created_at],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let listed = reg.call(&hub, &recipient, "message_list", json!({ "limit": 50 })).await.unwrap();
+        let rows = listed["messages"].as_array().unwrap();
+        for from in senders {
+            let row = rows
+                .iter()
+                .find(|m| m["from_agent"] == from && m["body"] == format!("notice from {from}"))
+                .unwrap_or_else(|| panic!("missing row for {from}: {rows:?}"));
+            assert_eq!(row["sender_kind"], "hub", "{from}: {row}");
+            assert_eq!(row["sender_verified"], true, "{from}: {row}");
+            assert_eq!(row["trust"]["level"], "untrusted", "{from}: {row}");
+        }
+        let legacy = rows.iter().find(|m| m["message_id"] == "legacy-hub-1").unwrap();
+        assert_eq!(
+            legacy["sender_kind"],
+            Value::Null,
+            "legacy rows without sender_kind must read null, never inferred: {legacy}"
+        );
+
+        let inbox = reg
+            .call(&hub, &recipient, "coordination_manage", json!({ "action": "message_inbox" }))
+            .await
+            .unwrap();
+        let inbox_rows = inbox["messages"].as_array().unwrap();
+        for from in senders {
+            let row = inbox_rows
+                .iter()
+                .find(|m| m["from_agent"] == from && m["body"] == format!("notice from {from}"))
+                .unwrap();
+            assert_eq!(row["sender_kind"], "hub", "inbox {from}: {row}");
+            assert_eq!(row["trust"]["level"], "untrusted", "inbox {from}: {row}");
+        }
+    }
 }
