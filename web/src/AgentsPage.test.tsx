@@ -3008,16 +3008,24 @@ it("explains before the click when the active profile lacks Start, Assign task, 
   const assignBtn = within(actionsSlot).getByRole("button", { name: "Assign task" }) as HTMLButtonElement;
   const messageBtn = within(actionsSlot).getByRole("button", { name: "Message" }) as HTMLButtonElement;
   expect(assignBtn.disabled).toBe(true);
-  expect(messageBtn.disabled).toBe(true);
+  // Message panel remains openable so profiles with message_list can still read mail; only Send is disabled.
+  expect(messageBtn.disabled).toBe(false);
   expect(within(actionsSlot).queryByRole("button", { name: "Start" })).toBeNull();
 
   const startNote = card.querySelector('[data-slot="start-policy-note"]');
   expect(startNote?.textContent).toContain("operator");
   expect(startNote?.textContent).toContain('[profiles] operator = "coordinator"');
 
-  // Clicking disabled buttons fires no write tools.
   fireEvent.click(assignBtn);
   fireEvent.click(messageBtn);
+  const msgPanel = await within(card).findByRole("region", { name: "Messages with builder-1" });
+  const sendBtn = within(msgPanel).getByRole("button", { name: "Send" }) as HTMLButtonElement;
+  expect(sendBtn.disabled).toBe(true);
+  const sendNote = msgPanel.querySelector('[data-slot="message-send-profile-note"]');
+  expect(sendNote?.textContent).toContain("operator");
+  expect(sendNote?.textContent).toContain("message_send");
+  expect(sendNote?.textContent).toContain('[profiles] operator = "coordinator"');
+  fireEvent.click(sendBtn);
   expect(calls.some((t) => ["dispatch_task", "task_add", "task_update", "message_send"].includes(t))).toBe(false);
 });
 

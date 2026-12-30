@@ -490,8 +490,6 @@ function OfflineAgentRow({
               type="button"
               className="btn"
               aria-expanded={openPanel === "message"}
-              disabled={!canMessage}
-              title={messageHint ?? undefined}
               onClick={() => toggle("message")}
             >
               Message
@@ -509,7 +507,12 @@ function OfflineAgentRow({
                 onClose={() => setOpenPanel(null)}
               />
             ) : (
-              <AgentMessagesPanel agent={agent} onClose={() => setOpenPanel(null)} />
+              <AgentMessagesPanel
+                agent={agent}
+                canMessage={canMessage}
+                messageHint={messageHint}
+                onClose={() => setOpenPanel(null)}
+              />
             )}
           </td>
         </tr>
@@ -794,8 +797,7 @@ function AgentCard({
           type="button"
           className={openPanel === "message" ? "btn btn-primary" : "btn"}
           aria-expanded={openPanel === "message"}
-          disabled={startInFlight || !canMessage}
-          title={messageHint ?? undefined}
+          disabled={startInFlight}
           onClick={() => toggle("message")}
         >
           Message
@@ -830,9 +832,14 @@ function AgentCard({
           />
         </div>
       )}
-      {openPanel === "message" && canMessage && (
+      {openPanel === "message" && (
         <div className="mt-3">
-          <AgentMessagesPanel agent={agent} onClose={() => setOpenPanel(null)} />
+          <AgentMessagesPanel
+            agent={agent}
+            canMessage={canMessage}
+            messageHint={messageHint}
+            onClose={() => setOpenPanel(null)}
+          />
         </div>
       )}
       {openPanel === "start" && startAccess.allowed && (
@@ -2937,7 +2944,17 @@ interface ReplyTarget {
   taskId: number | null;
 }
 
-function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
+function AgentMessagesPanel({
+  agent,
+  canMessage,
+  messageHint,
+  onClose,
+}: {
+  agent: JoinedAgent;
+  canMessage: boolean;
+  messageHint: string | null;
+  onClose: () => void;
+}) {
   const client = useQueryClient();
   const sessionQuery = useQuery({
     queryKey: ["session"],
@@ -2986,6 +3003,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
 
   async function handleSend(e: FormEvent) {
     e.preventDefault();
+    if (!canMessage) return;
     setValidationError(null);
     setSendError(null);
     setLastDelivery(null);
@@ -3191,8 +3209,19 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
           </div>
         </details>
 
+        {messageHint && (
+          <p data-slot="message-send-profile-note" className="text-xs text-warn">
+            {messageHint}
+          </p>
+        )}
+
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <button type="submit" className="btn btn-primary" disabled={sending}>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={sending || !canMessage}
+            title={messageHint ?? undefined}
+          >
             {sending ? "Sending…" : replyTarget ? "Send reply" : "Send"}
           </button>
         </div>
@@ -3275,7 +3304,8 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
                         const createdAt = asText(m.created_at);
                         const taskId = parseTaskId(m.task_id);
                         const stateBadge = messageStateBadge(m);
-                        const allowReply = canReplyToAgentMessage(m, agent.label, currentIdentity);
+                        const allowReply =
+                          canMessage && canReplyToAgentMessage(m, agent.label, currentIdentity);
                         return (
                           <li
                             key={mid || `${seq}-${idx}`}
