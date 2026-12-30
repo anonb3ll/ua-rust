@@ -156,7 +156,15 @@ an agent row or an active, unexpired managed token bound to no agent yet, keeps
 working; `ua doctor` lists it under `reserved_labels` so it can be renamed or
 retired. Renaming it closes the name at once, although the agent's token stays
 active: that token speaks as the new label. The rule is for agents: a person's
-name may still start with `hub-`.
+name may still start with `hub-`. To keep person-sent, agent-sent and
+hub-generated mail distinguishable without breaking configured `hub-*` human
+labels, the hub records verified `"sender_kind"` (`"hub"`, `"agent"`, or
+`"person"`, or `null` for unverified and pre-change rows) in the message event
+payload (leaving `message_index.sender_kind`/`sender_id` as `NULL` for
+hub-generated mail) and surfaces it in `message_send`, `message_list`,
+`message_inbox`, `/api/inbox` and the Control Center Messages view. Only the
+hub's internal `send_system` path emits `"hub"`; callers cannot supply
+`sender_kind`.
 
 **What is org-local.** Every tenant-scoped name is unique within
 `(org_id, resource type)`. That covers an agent label, a node name, a workspace
