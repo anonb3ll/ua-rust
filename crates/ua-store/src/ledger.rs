@@ -1380,6 +1380,43 @@ mod tests {
         assert_eq!(channels(&db), ["test.effect"]);
     }
 
+    /// A body that succeeds but whose commit fails is a failed write: the
+    /// caller gets the commit's error, nothing of the write is broadcast, and
+    /// a surviving event is recorded as for any other failure.
+    #[test]
+    fn a_write_whose_commit_fails_broadcasts_only_what_survives() {
+        let db = Db::open_in_memory(&[SCHEMA]).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE test_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE test_child (
+                     parent INTEGER REFERENCES test_parent (id) DEFERRABLE INITIALLY DEFERRED
+                 );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let on: i64 = db.read(|c| Ok(c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(on, 1, "the commit below fails only where foreign keys are enforced");
+        let mut rx = db.subscribe();
+        let err = db
+            .write(|tx| {
+                append(tx, EventInput::new(ua_core::DEFAULT_ORG, "test.effect", json!({})))?;
+                append_surviving(tx, EventInput::new(ua_core::DEFAULT_ORG, "test.refused", json!({})))?;
+                tx.execute("INSERT INTO test_child (parent) VALUES (7)", [])?;
+                Ok("the body succeeded")
+            })
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("foreign key"), "{err}");
+        assert_eq!(channels(&db), ["test.refused"]);
+        assert_eq!(rx.try_recv().unwrap().channel, "test.refused");
+        assert_eq!(rx.try_recv().unwrap().channel, ACTOR_MARKER_CHANNEL);
+        assert!(rx.try_recv().is_err(), "something of the failed write was broadcast");
+        let rows: i64 =
+            db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM test_child", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(rows, 0);
+    }
+
     #[test]
     fn a_surviving_event_in_a_committed_write_is_recorded_once() {
         let db = Db::open_in_memory(&[SCHEMA]).unwrap();

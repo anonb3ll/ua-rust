@@ -603,9 +603,9 @@ impl Db {
         body.value()
     }
 
-    /// [`Db::write_as`] for a body that returns nothing. Every write of the
-    /// workspace runs through this one function: what is compiled for each
-    /// caller is only its own body.
+    /// [`Db::write_as`] for a body that returns nothing. Every [`Db::write`]
+    /// and [`Db::write_async`] runs through this one function: what is
+    /// compiled for each caller is only its own body.
     fn write_erased(
         &self,
         actor: Option<crate::ledger::LedgerActor>,
@@ -2514,6 +2514,14 @@ mod tests {
         Ok(())
     }
 
+    /// Another connection can start a write: the database's own writer has
+    /// no transaction open.
+    fn no_write_is_open(db: &Db) {
+        let other = Connection::open(db.path().unwrap()).unwrap();
+        other.busy_timeout(Duration::from_millis(200)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").expect("a write transaction was left open");
+    }
+
     /// Each helper runs the body it is given exactly once and hands back
     /// what the body returned, whether that is a value or an error.
     #[tokio::test]
@@ -2607,6 +2615,7 @@ mod tests {
         assert_eq!(e.code(), "internal", "{e:?}");
         assert!(e.to_string().contains("blocking task failed"), "{e}");
         assert_eq!(rows(&db), 0, "the panicked write left rows");
+        no_write_is_open(&db);
         let e = db.read_async(|_| -> UaResult<()> { panic!("boom") }).await.unwrap_err();
         assert!(e.to_string().contains("blocking task failed"), "{e}");
         assert_eq!(rows(&db), 0);
@@ -2629,6 +2638,7 @@ mod tests {
         }));
         assert!(r.is_err());
         assert_eq!(rows(&db), 0, "the panicked write left rows");
+        no_write_is_open(&db);
         let e = db.write(|tx| insert(tx)).unwrap_err();
         assert!(e.to_string().contains("writer lock poisoned"), "{e}");
         assert_eq!(rows(&db), 0);

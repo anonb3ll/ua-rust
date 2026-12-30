@@ -63,7 +63,7 @@ where
 /// worker that panicked is an internal error.
 ///
 /// What a caller's job returns is boxed and its type forgotten until it is
-/// back, so the task that runs it ([`run_erased`]) is compiled once for the
+/// back, so the task that runs it (`run_erased`) is compiled once for the
 /// workspace and not once for every job.
 pub async fn run<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
     let done = run_erased(Box::new(move || Box::new(f()) as Erased)).await?;
@@ -217,8 +217,8 @@ mod tests {
         assert_eq!(Arc::strong_count(&token), 1, "nothing was left to wait for");
     }
 
-    /// A database call whose caller went away keeps the hold until its
-    /// transaction has ended, and gives it back after that.
+    /// A database call whose caller went away keeps the hold while its body
+    /// still runs, and gives it back once the call has ended.
     #[tokio::test]
     async fn a_database_call_keeps_the_hold_after_its_caller_is_dropped() {
         let db = crate::Db::open_in_memory(&[crate::ledger::SCHEMA]).unwrap();
