@@ -48,7 +48,7 @@ async fn seed(hub: &TestHub) {
     }
 }
 
-const PAGES: [&str; 1] = ["/ui/kg"];
+const PAGES: [&str; 1] = ["/ui/messages"];
 
 #[tokio::test]
 async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
@@ -70,16 +70,11 @@ async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
     assert_eq!(total(&hub), before, "a page view wrote tool_calls rows: {:?}", rows(&hub));
 
     // An agent caller on a composed `/ui` page still records each inner read.
-    let agent_kg = hub.send(get("/ui/kg", None, Some(BUILDER))).await;
-    assert_eq!(agent_kg.status(), StatusCode::OK);
+    let agent_messages = hub.send(get("/ui/messages", None, Some(BUILDER))).await;
+    assert_eq!(agent_messages.status(), StatusCode::OK);
     assert!(
-        rows(&hub).iter().any(|(tool, page, count)| tool == "kg_ontology_get" && !page && *count == 1),
-        "agent /ui/kg view should record kg_ontology_get: {:?}",
-        rows(&hub)
-    );
-    assert!(
-        rows(&hub).iter().any(|(tool, page, count)| tool == "kg_review_queue" && !page && *count == 1),
-        "agent /ui/kg view should record kg_review_queue: {:?}",
+        rows(&hub).iter().any(|(tool, page, count)| tool == "message_list" && !page && *count == 1),
+        "agent /ui/messages view should record message_list: {:?}",
         rows(&hub)
     );
 }
@@ -113,10 +108,10 @@ async fn an_agent_reading_the_board_leaves_one_summary_row_per_view() {
         .unwrap();
     assert_eq!(builder, 2);
 
-    // The same agent on a /ui page is recorded call by call (`kg_ontology_get` + `kg_review_queue`).
+    // The same agent on a /ui page is recorded call by call (`message_list`).
     let before = total(&hub);
-    assert_eq!(hub.send(get("/ui/kg", None, Some(BUILDER))).await.status(), StatusCode::OK);
-    assert_eq!(total(&hub), before + 2, "{:?}", rows(&hub));
+    assert_eq!(hub.send(get("/ui/messages", None, Some(BUILDER))).await.status(), StatusCode::OK);
+    assert_eq!(total(&hub), before + 1, "{:?}", rows(&hub));
 }
 
 /// With a policy file loaded every call reserves its row up front (rate
@@ -136,9 +131,9 @@ async fn with_a_policy_file_every_page_read_keeps_its_row() {
     seed(&hub).await;
     let cookie = hub.sign_in("operator").await;
     let before = total(&hub);
-    assert_eq!(hub.send(get("/ui/kg", Some(&cookie), None)).await.status(), StatusCode::OK);
+    assert_eq!(hub.send(get("/ui/messages", Some(&cookie), None)).await.status(), StatusCode::OK);
     let after = rows(&hub);
-    assert_eq!(total(&hub), before + 2, "{after:?}");
+    assert_eq!(total(&hub), before + 1, "{after:?}");
     assert!(after.iter().all(|(_, page, _)| !page), "reserved rows are ordinary rows: {after:?}");
 }
 

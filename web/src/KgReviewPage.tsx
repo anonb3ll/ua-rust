@@ -184,9 +184,6 @@ export function KgReviewPage() {
           <h1 className="text-2xl font-semibold">Knowledge Review Queue</h1>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/kg/review" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

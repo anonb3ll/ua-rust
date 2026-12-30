@@ -481,7 +481,7 @@ uses.
 Other read tools: `kg_entity_get` (entity class, class ancestry, label,
 aliases, and keys, plus `resolved_from` when following a merge redirect; facts
 and neighbours are read through `kg_facts`, `kg_entity_timeline`, and
-`graph_neighbors`, and combined on the Control Center `/ui/kg/entities/{id}`
+`graph_neighbors`, and combined on the Control Center `/ui/app/kg/entities/{id}`
 page), `kg_entity_timeline` (facts ordered by world time), `kg_facts` (filter
 by subject, predicate, object, time), `kg_path` (explainable path between two
 entities).
@@ -702,20 +702,20 @@ Shipped in K10 slice 1 (`#3152`):
   `kgSearch`, `kgPath`, `kgEntityTimeline`, `kgExport`, `kgImport`,
   `kgReviewQueue`, `kgModelExtract`), plus unit and live conformance tests.
 
-Shipped in K10 slice 2 (`#3152`):
-- **Control Center (`/ui/kg`)** (`crates/ua-server/src/ui/kg.rs`):
-  - `/ui/kg`: hybrid `kg_search` (local and global modes, class/predicate/temporal
+Shipped in K10 slice 2 (`#3152`) and moved to the React Control Center (`#2671`):
+- **Control Center (`/ui/app/kg`, legacy `/ui/kg*` redirects `302` to `/ui/app/kg*`)** (`web/src/Kg*Page.tsx`):
+  - `/ui/app/kg`: hybrid `kg_search` (local and global modes, class/predicate/temporal
     filters, optional `explain` path) plus vocabulary and review-queue summary.
-  - `/ui/kg/entities/{id}`: entity identity (label, aliases, keys, class
+  - `/ui/app/kg/entities/{id}`: entity identity (label, aliases, keys, class
     ancestry, merged-entity redirect notice), facts grouped by predicate,
-    world-time timeline, evidence with resolved source links (`/ui/memory/{id}`,
-    `/ui/tasks/{id}`, `/ui/runs/{id}`), and 1-hop neighbours.
-  - `/ui/kg/review`: review queue surfacing proposed facts, proposed `same_as`
+    world-time timeline, evidence with resolved source links (`/ui/app/memory/{id}`,
+    `/ui/app/work?task={id}`, `/ui/app/runs/{id}`), and 1-hop neighbours.
+  - `/ui/app/kg/review`: review queue surfacing proposed facts, proposed `same_as`
     merges, proposed contradictions, and draft ontology classes/predicates, with
-    CSRF-protected actions (`kg_fact_review`, `kg_entity_merge`,
+    CSRF-protected `/api/tools/*` actions (`kg_fact_review`, `kg_entity_merge`,
     `kg_ontology_publish`).
-  - `/ui/kg/graph`: bounded graph view rendering `kg_path` and `k_hop`
-    (`graph_traverse`) results with server-rendered inline SVG and node/edge
+  - `/ui/app/kg/graph`: bounded graph view rendering `kg_path` and `k_hop`
+    (`graph_traverse`) results with inline SVG and node/edge
     tables. Every read and write runs through `Registry::call`.
 
 ## Evaluation
@@ -795,7 +795,7 @@ on `ua kg bench`. Existing tasks are folded in, not duplicated.
 | **K7** | Shipped (Slices 1–2) | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), `kg_model_extract`, `kg_review_queue`, resolution tiers 3–4, and step-3 `kg_ingest` / scheduled pass wiring (`#3181`). | K4 | Model-extraction precision floor, injection tests |
 | **K8** | Shipped | Communities (seeded Leiden) and summaries; `kg_search` `mode = "global"`. | K6 | Leak tests on summaries |
 | **K9** | Shipped | Interchange: JSON-LD export and import, JSONL import, Ossie vocabulary export (#3121 4b), Turtle export, and OKF v0.3 Markdown+YAML bundles (`#3157`, `#3171`). | K3 | Round-trip test |
-| **K10** | Shipped (Slices 1–2) | `ua kg` CLI, TypeScript SDK, and Control Center `/ui/kg` entity page, review queue, and graph view (`#3152`). | K6 | UI tests |
+| **K10** | Shipped (Slices 1–2) | `ua kg` CLI, TypeScript SDK, and Control Center `/ui/app/kg` entity page, review queue, and graph view (`#3152`, `#2671`). | K6 | UI tests |
 
 #3120 (per-link read filtering) has landed (`b6b003b0`); K3 builds on it.
 #3118 (human-promoted canonical memory notes, Memory v2) stays separate from
