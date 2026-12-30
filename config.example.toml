@@ -127,6 +127,10 @@ approval_tools = ["git_merge_task"]
 # Opt-in switch for session-scoped reusable approval passes (docs/approvals.md).
 # Off by default; each organization also starts with an empty tool allow-list.
 # approval_reusable_passes_enabled = false
+# Opt-in switch allowing a verified hub owner in the default organization to
+# self-approve their own one-shot dispatch_task request from a live Control
+# Center browser session (docs/approvals.md). Off by default.
+# approval_owner_dispatch_self_approve_enabled = false
 # Maximum duration in hours for a reusable pass (hard ceiling 8.0).
 # approval_reusable_pass_max_hours = 8.0
 # Default maximum uses for a reusable pass when not specified at approval time (hard ceiling 100).

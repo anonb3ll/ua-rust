@@ -800,6 +800,7 @@ async fn approval_detail(
             // answers exactly as a missing one.
             let org = caller.org_id.clone();
             let cfg = hub.cfg().clone();
+            let ui_fence = ua_tools::people::current_ui_session();
             hub.db()
                 .read_async(move |c| {
                     let row = match approvals::get_with_cfg(c, &cfg, &org, approval_id) {
@@ -808,7 +809,7 @@ async fn approval_detail(
                         Err(other) => return Err(other),
                     };
                     let refusal = if row.status == "pending" {
-                        approvals::approve_refusal(c, &cfg, &row, &caller)?
+                        approvals::approve_refusal(c, &cfg, &row, &caller, ui_fence.as_ref())?
                     } else {
                         None
                     };

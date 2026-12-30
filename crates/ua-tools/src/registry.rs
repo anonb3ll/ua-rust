@@ -647,10 +647,12 @@ impl SpawnedCallScope {
     }
 
     fn capture_with_cancel(cancel_scope: Option<CancelScope>) -> Self {
-        // Spawned / deferred calls never inherit the ephemeral `#3457`
-        // narrow `approval_resolve` browser-session capability.
+        // Spawned / deferred calls never inherit ephemeral browser-session
+        // approval capabilities (`#3457` narrow `approval_resolve` or `#3467`
+        // direct owner `dispatch_task` self-approval).
         let ui_session = crate::people::current_ui_session().map(|mut fence| {
             fence.narrow_approval_resolve = false;
+            fence.direct_owner_dispatch_self_approve = false;
             fence
         });
         Self {
@@ -709,6 +711,30 @@ impl SpawnedCallScope {
                 ),
             )
             .await
+    }
+}
+
+tokio::task_local! {
+    /// Nesting depth of active `Registry` tool handler invocations on this
+    /// task (`0` for a direct top-level call, `>= 1` inside any tool handler).
+    static CALL_DEPTH: usize;
+}
+
+fn current_call_depth() -> usize {
+    CALL_DEPTH.try_with(|d| *d).unwrap_or(0)
+}
+
+/// Scope `CALL_DEPTH` (`depth + 1`) around a tool handler, preserving the
+/// ephemeral `#3467` direct-browser self-approval capability at `depth == 0`
+/// (so both direct `approval_resolve` and `coordination_manage(action="needs_you")`
+/// see it) and stripping it for every nested call (`depth > 0`). Spawned tasks
+/// strip it separately in [`SpawnedCallScope::capture_with_cancel`].
+async fn scope_handler_call<F: Future>(depth: usize, fut: F) -> F::Output {
+    let boxed = Box::pin(fut);
+    if depth == 0 {
+        CALL_DEPTH.scope(depth + 1, boxed).await
+    } else {
+        CALL_DEPTH.scope(depth + 1, crate::people::without_direct_owner_dispatch_self_approve(boxed)).await
     }
 }
 
@@ -792,6 +818,7 @@ impl DeferredCall {
                 // JoinHandle detaches the task without releasing the reservation,
                 // so already-started work that can still commit continues to count
                 // against cooldowns and rate limits until it finishes.
+                let depth = current_call_depth();
                 let scope = SpawnedCallScope::capture();
                 let hub_owned = hub.clone();
                 let caller_owned = caller.clone();
@@ -799,7 +826,7 @@ impl DeferredCall {
                 let action_tool = routed.clone();
                 let actor_owned = actor_for_work;
                 reservation.transfer_to_work();
-                let handler_fut = (def.handler)(ctx, args);
+                let handler_fut = CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args));
                 let work = async move {
                     let result = REGISTRY_GATED.scope(gated, handler_fut).await;
                     if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
@@ -831,7 +858,9 @@ impl DeferredCall {
                     .await
                     .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
             } else {
-                let result = REGISTRY_GATED.scope(gated, (def.handler)(ctx, args)).await;
+                let depth = current_call_depth();
+                let result =
+                    REGISTRY_GATED.scope(gated, scope_handler_call(depth, (def.handler)(ctx, args))).await;
                 if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                     crate::approvals::notify_pending(&hub, caller.org_id.as_str(), tool, *approval_id).await;
                     return result;
@@ -954,10 +983,12 @@ impl DeferredCall {
             let my_scope = CancelScope { token: cancel.clone(), cooperative_depth: my_depth.clone() };
 
             let maybe_result = if reservation.id().is_some() {
+                let depth = current_call_depth();
                 let scope = SpawnedCallScope::capture_with_cancel(Some(my_scope));
                 let actor_owned = actor_for_work;
                 reservation.transfer_to_work();
-                let handler_fut = REGISTRY_GATED.scope(gated, (def.handler)(ctx, args));
+                let handler_fut =
+                    REGISTRY_GATED.scope(gated, CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args)));
                 let mut handle =
                     tokio::spawn(scope.run(actor_owned, handler_fut).instrument(tracing::Span::current()));
                 let outcome = tokio::select! {
@@ -1041,9 +1072,11 @@ impl DeferredCall {
                     }
                 }
             } else {
-                let mut handler_fut = Box::pin(
-                    CANCEL_SCOPE.scope(Some(my_scope), REGISTRY_GATED.scope(gated, (def.handler)(ctx, args))),
-                );
+                let depth = current_call_depth();
+                let mut handler_fut = Box::pin(CANCEL_SCOPE.scope(
+                    Some(my_scope),
+                    REGISTRY_GATED.scope(gated, scope_handler_call(depth, (def.handler)(ctx, args))),
+                ));
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -3824,6 +3857,7 @@ mod family_org_guards {
             user_id: "u-member".into(),
             org_id: "org-b".into(),
             narrow_approval_resolve: true,
+            direct_owner_dispatch_self_approve: false,
         };
         let caller = Caller {
             label: "b-member".into(),
@@ -3894,6 +3928,48 @@ mod family_org_guards {
                 !hub.allows_tool(&oauth_caller, "approval_resolve"),
                 "OAuth caller must never receive narrow_approval_resolve"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn spawned_and_nested_calls_strip_direct_owner_dispatch_self_approve() {
+        let fence = crate::people::UiSessionFence {
+            id_hash: "sess-owner".into(),
+            generation: 1,
+            user_id: "u-owner".into(),
+            org_id: ua_core::DEFAULT_ORG.into(),
+            narrow_approval_resolve: false,
+            direct_owner_dispatch_self_approve: true,
+        };
+        crate::people::scope_ui_session(Some(fence), async {
+            assert!(
+                crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve),
+                "top-level cookie scope carries direct_owner_dispatch_self_approve"
+            );
+
+            // Spawned call scope strips direct_owner_dispatch_self_approve.
+            let scope = super::SpawnedCallScope::capture();
+            let spawned_cap = scope
+                .run(None, async {
+                    crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve)
+                })
+                .await;
+            assert!(!spawned_cap, "spawned call must strip direct_owner_dispatch_self_approve");
+
+            // Direct depth-0 calls preserve it, while any nested call (`depth > 0`) loses it.
+            let (direct_cap, nested_cap) = super::scope_handler_call(0, async {
+                let d =
+                    crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve);
+                let n = super::scope_handler_call(super::current_call_depth(), async {
+                    crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve)
+                })
+                .await;
+                (d, n)
+            })
+            .await;
+            assert!(direct_cap, "direct depth-0 call preserves capability");
+            assert!(!nested_cap, "nested call (depth > 0) must strip capability");
         })
         .await;
     }
