@@ -159,7 +159,8 @@ async function readJson(resp: Response): Promise<Record<string, unknown>> {
 
 function errorFrom(resp: Response, body: Record<string, unknown>): ApiError {
   const text = typeof body.message === "string" ? body.message : typeof body.error === "string" ? body.error : "";
-  return new ApiError(resp.status, text || `The hub answered ${resp.status}.`);
+  const reason = typeof body.reason_code === "string" ? body.reason_code : undefined;
+  return new ApiError(resp.status, text || `The hub answered ${resp.status}.`, reason);
 }
 
 let cachedEtag: string | null = null;

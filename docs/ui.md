@@ -166,8 +166,19 @@ UI prints JSON.
   a `Show all mail` toggle, replies restricted to messages the agent sent to the
   signed-in person, server-stamped `sender_kind` badges, and honest live-session
   vs mailbox-pull delivery notices, loaded lazily only when a panel is opened),
-  and SSE live refresh over `/api/events/stream` (classic `/ui/agents` remains
-  available as fallback).
+  inline Start and Stop controls for agents that own a live node with runnable
+  backends (Start is shown only when the signed-in browser owner can
+  self-approve one `dispatch_task` run; otherwise the card states plainly that
+  another person must approve; Start parks first, displays the hub-stored
+  approval payload via `DispatchPreview`, checks the parked working directory
+  against the task's assigned `worktree_path`, confirms one-shot approval and
+  replays the identical `dispatch_task`, revokes superseded passes on
+  `approval_binding_changed` without auto-approving, offers Try again and
+  Withdraw when approved-not-started, and reconciles lost responses before
+  offering Start again; Stop appears only on live hub-dispatched runs via
+  `dispatch_cancel`, never on manually opened sessions, and reports what was
+  stopped and what was not confirmed), and SSE live refresh over
+  `/api/events/stream` (classic `/ui/agents` remains available as fallback).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
   expandable HTML-escaped bodies, trust levels, and task links (classic

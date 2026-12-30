@@ -18,19 +18,37 @@ import {
   assessTaskAssignmentConflict,
   assignExistingTaskToAgent,
   buildAgentsBoard,
+  cancelDispatchRun,
   canReplyToAgentMessage,
+  canStopDispatch,
   continueAssignFromStep,
   createAndAssignTaskToAgent,
   type DeliveryNotice,
   defaultAssignMessage,
+  describeDispatchCancelResult,
   describeMessageDelivery,
+  type DispatchTaskArgs,
+  dispatchTaskToNode,
   fetchTaskForAssignCheck,
+  type FrozenDispatchRequest,
+  getStartAccess,
+  isPosixPathInside,
+  isSafeAbsolutePosixPath,
   type JoinedAgent,
+  type LiveDispatchRun,
   mintActionKey,
+  normalizePosixPath,
+  type ParkedPreviewData,
+  parseBindingChangedMessage,
   partitionAgentMessages,
+  reconcileAfterLostDispatchResponse,
   sendAgentMessage,
+  type StartAccess,
+  type StopResultNotice,
+  validateParkedDispatch,
 } from "./agents";
-import { fetchSession } from "./api";
+import { ApiError, ApprovalPending, fetchSession } from "./api";
+import { approvalKeys, fetchApprovalDetail, resolveApproval } from "./approvals";
 import {
   asInt,
   formatMessageRecipient,
@@ -38,13 +56,14 @@ import {
   parseCanonicalPositiveInt,
   type SessionRow,
 } from "./coord";
+import { DispatchPreview } from "./DispatchPreview";
 import { type LiveState, useAgentsLive } from "./live";
 import { Problem } from "./Problem";
 import { asText, isTruthy, parseTaskId } from "./runs";
 import { PRIORITIES, PRIORITY_LABEL, type Priority, taskKeys } from "./tasks";
 import { timeAgo } from "./time";
 
-type AgentActionPanel = "assign" | "message" | null;
+type AgentActionPanel = "assign" | "message" | "start" | null;
 
 const ACTIVITY: Record<string, { label: string; chip: string }> = {
   working: { label: "working", chip: "chip chip-ok" },
@@ -134,6 +153,13 @@ export function AgentsPage() {
   const live = useAgentsLive(client);
   const query = useQuery(agentsBoardQuery());
   const doneTasksQuery = useQuery(agentsDoneTasksQuery());
+  const sessionQuery = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+    staleTime: 60_000,
+  });
+  const startAccess = getStartAccess(sessionQuery.data);
+  const allowStop = canStopDispatch(sessionQuery.data);
   const board = query.data ? buildAgentsBoard(query.data, doneTasksQuery.data) : null;
   const isFetching = query.isFetching || doneTasksQuery.isFetching;
   const totalAgents = board ? board.active.length + board.offline.length : 0;
@@ -154,7 +180,7 @@ export function AgentsPage() {
           <h1 className="text-2xl font-semibold">Agents</h1>
           <p className="mt-1 text-sm text-muted">
             One view per agent: current work, activity, what waits on you, last result, whether ua
-            can start it, and direct task assignment and messaging.
+            can start or stop it, and direct task assignment and messaging.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -252,6 +278,8 @@ export function AgentsPage() {
                       <AgentCard
                         key={agent.label}
                         agent={agent}
+                        startAccess={startAccess}
+                        allowStop={allowStop}
                         sessionsFailed={board.sessionsFailed}
                         doingTasksFailed={board.doingTasksFailed}
                         waitStatusIncomplete={board.waitStatusIncomplete}
@@ -399,6 +427,8 @@ function OfflineAgentRow({
 
 function AgentCard({
   agent,
+  startAccess,
+  allowStop,
   sessionsFailed,
   doingTasksFailed,
   waitStatusIncomplete,
@@ -406,6 +436,8 @@ function AgentCard({
   doneTasksTruncated,
 }: {
   agent: JoinedAgent;
+  startAccess: StartAccess;
+  allowStop: boolean;
   sessionsFailed: boolean;
   doingTasksFailed: boolean;
   waitStatusIncomplete: boolean;
@@ -413,8 +445,24 @@ function AgentCard({
   doneTasksTruncated: boolean;
 }) {
   const [openPanel, setOpenPanel] = useState<AgentActionPanel>(null);
+  const [stopNotices, setStopNotices] = useState<StopResultNotice[]>([]);
   const summary = SUMMARY_BADGE[agent.summaryState];
   const metaParts = [agent.kind, agent.host].filter(Boolean);
+  const hasStartableNode = agent.startableNodes.length > 0;
+  const offlineOwnedSummary =
+    !hasStartableNode && agent.ownedNodes.length > 0
+      ? agent.ownedNodes.every((n) => !n.live)
+        ? `Node ${agent.ownedNodes.map((n) => n.node).join(", ")} is offline.`
+        : `Node ${agent.ownedNodes.map((n) => n.node).join(", ")} advertises no runnable backends.`
+      : null;
+
+  function recordStopNotice(notice: StopResultNotice) {
+    setStopNotices((prev) => [notice, ...prev.filter((n) => n.runId !== notice.runId)]);
+  }
+
+  function dismissStopNotice(runId: string) {
+    setStopNotices((prev) => prev.filter((n) => n.runId !== runId));
+  }
 
   function toggle(panel: Exclude<AgentActionPanel, null>) {
     setOpenPanel((cur) => (cur === panel ? null : panel));
@@ -513,6 +561,17 @@ function AgentCard({
                 : ""}
               .
             </p>
+          )}
+
+          {(agent.liveDispatchRuns.length > 0 || stopNotices.length > 0) && (
+            <HubDispatchRunsSection
+              agentLabel={agent.label}
+              runs={agent.liveDispatchRuns}
+              allowStop={allowStop}
+              stopNotices={stopNotices}
+              onStopResult={recordStopNotice}
+              onDismissNotice={dismissStopNotice}
+            />
           )}
         </div>
 
@@ -629,6 +688,24 @@ function AgentCard({
         >
           Message
         </button>
+        {startAccess.allowed && hasStartableNode && (
+          <button
+            type="button"
+            className={openPanel === "start" ? "btn btn-primary" : "btn"}
+            aria-expanded={openPanel === "start"}
+            onClick={() => toggle("start")}
+          >
+            Start
+          </button>
+        )}
+        {startAccess.allowed && offlineOwnedSummary && (
+          <span className="text-xs text-muted">Start unavailable: {offlineOwnedSummary}</span>
+        )}
+        {!startAccess.allowed && startAccess.reason !== "loading" && hasStartableNode && (
+          <span data-slot="start-policy-note" className="text-xs text-muted">
+            {startAccess.message}
+          </span>
+        )}
       </div>
 
       {openPanel === "assign" && (
@@ -641,7 +718,1273 @@ function AgentCard({
           <AgentMessagesPanel agent={agent} onClose={() => setOpenPanel(null)} />
         </div>
       )}
+      {openPanel === "start" && startAccess.allowed && (
+        <div className="mt-3">
+          <AgentStartPanel agent={agent} onClose={() => setOpenPanel(null)} />
+        </div>
+      )}
     </article>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Start panel (#3467 Part 2)
+// ---------------------------------------------------------------------------
+
+type StartPhase =
+  | { kind: "configure" }
+  | { kind: "parking"; request: FrozenDispatchRequest }
+  | { kind: "preview"; data: ParkedPreviewData; resolveError?: Error | null }
+  | { kind: "confirming"; data: ParkedPreviewData; step: "resolving" | "dispatching" }
+  | { kind: "approved_not_started"; data: ParkedPreviewData; error: Error }
+  | { kind: "reconciling"; data: ParkedPreviewData; cause: Error }
+  | { kind: "unknown_outcome"; data: ParkedPreviewData; cause: Error; lookupError: Error }
+  | { kind: "withdrawing"; data: ParkedPreviewData; decision: "deny" | "revoke" }
+  | {
+      kind: "binding_refresh_failed";
+      request: FrozenDispatchRequest;
+      oldApprovalId: number;
+      newApprovalId: number;
+      oldStatus: "revoked" | "already_expired" | "revoke_failed";
+      error: Error;
+    }
+  | { kind: "unusable"; data: ParkedPreviewData; status: string }
+  | { kind: "disabled_by_config"; message: string }
+  | {
+      kind: "started";
+      runId: string;
+      taskId: number;
+      node: string;
+      backend: string;
+      cwd: string;
+      itemId: string | null;
+      waiting: unknown;
+      recoveredAfterLostResponse: boolean;
+    };
+
+function isNetworkOrServerError(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status >= 500;
+  return err instanceof Error && !(err instanceof ApprovalPending);
+}
+
+function AgentStartPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
+  const client = useQueryClient();
+  const openTasksQuery = useQuery(agentOpenTasksQuery());
+  const busyRef = useRef(false);
+
+  const initialNode = agent.startableNodes.length === 1 ? agent.startableNodes[0]!.node : "";
+  const initialBackends =
+    agent.startableNodes.length === 1 ? agent.startableNodes[0]!.runnableBackends : [];
+  const initialBackend = initialBackends.length === 1 ? initialBackends[0]! : "";
+
+  const [selectedTaskId, setSelectedTaskId] = useState("");
+  const [selectedNode, setSelectedNode] = useState(initialNode);
+  const [selectedBackend, setSelectedBackend] = useState(initialBackend);
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [timeoutText, setTimeoutText] = useState("");
+  const [checkingTask, setCheckingTask] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<Error | null>(null);
+  const [withdrawnNotice, setWithdrawnNotice] = useState<string | null>(null);
+  const [phase, setPhase] = useState<StartPhase>({ kind: "configure" });
+
+  const inFlight =
+    checkingTask ||
+    phase.kind === "parking" ||
+    phase.kind === "confirming" ||
+    phase.kind === "reconciling" ||
+    phase.kind === "withdrawing";
+
+  const activeNodeInfo =
+    agent.startableNodes.find((n) => n.node === selectedNode) ?? null;
+  const availableBackends = activeNodeInfo?.runnableBackends ?? [];
+
+  function handleNodeChange(nextNode: string) {
+    setSelectedNode(nextNode);
+    const info = agent.startableNodes.find((n) => n.node === nextNode) ?? null;
+    if (info && info.runnableBackends.length === 1) {
+      setSelectedBackend(info.runnableBackends[0]!);
+    } else if (!info || !info.runnableBackends.includes(selectedBackend)) {
+      setSelectedBackend("");
+    }
+    setValidationError(null);
+    setSubmitError(null);
+  }
+
+  function invalidateAfterDispatchChange() {
+    void client.invalidateQueries({ queryKey: agentsKeys.board() });
+    void client.invalidateQueries({ queryKey: approvalKeys.all });
+    void client.invalidateQueries({ queryKey: taskKeys.all });
+  }
+
+  async function handlePark(e: FormEvent) {
+    e.preventDefault();
+    if (busyRef.current || phase.kind !== "configure") return;
+
+    setValidationError(null);
+    setSubmitError(null);
+    setWithdrawnNotice(null);
+
+    const taskId = parseCanonicalPositiveInt(selectedTaskId);
+    if (taskId === null) {
+      setValidationError("Choose a task or enter a positive task #.");
+      return;
+    }
+
+    const nodeInfo = agent.startableNodes.find((n) => n.node === selectedNode);
+    if (!nodeInfo || !nodeInfo.live) {
+      setValidationError(
+        selectedNode
+          ? `Node ${selectedNode} is offline. Bring it online before starting.`
+          : "Choose an online node owned by this agent.",
+      );
+      return;
+    }
+    if (!selectedBackend || !nodeInfo.runnableBackends.includes(selectedBackend)) {
+      setValidationError("Choose an explicit runnable backend for this node.");
+      return;
+    }
+
+    let timeoutS: number | undefined;
+    if (timeoutText.trim() !== "") {
+      const parsedTimeout = parseCanonicalPositiveInt(timeoutText);
+      if (parsedTimeout === null || parsedTimeout > 21600) {
+        setValidationError("Time limit must be a whole number of seconds between 1 and 21600.");
+        return;
+      }
+      timeoutS = parsedTimeout;
+    }
+
+    busyRef.current = true;
+    setCheckingTask(true);
+    try {
+      const task = await fetchTaskForAssignCheck(taskId);
+      setCheckingTask(false);
+      const taskStatus = asText(task.status).trim().toLowerCase();
+      if (taskStatus === "done" || taskStatus === "cancelled") {
+        setValidationError(`Task #${taskId} is already ${taskStatus} and cannot be started.`);
+        return;
+      }
+      const rawWorktree = asText(task.worktree_path);
+      if (!rawWorktree || rawWorktree !== rawWorktree.trim() || !isSafeAbsolutePosixPath(rawWorktree)) {
+        setValidationError(
+          `Task #${taskId} has no valid absolute working directory (worktree_path). Assign an explicit worktree on the task before starting so the node does not fall back to a generic root.`,
+        );
+        return;
+      }
+      const intendedCwd = normalizePosixPath(rawWorktree);
+      if (nodeInfo.worktreeRoots !== null) {
+        if (
+          nodeInfo.worktreeRoots.length === 0 ||
+          !nodeInfo.worktreeRoots.some((r) => isPosixPathInside(intendedCwd, r))
+        ) {
+          const rootsLabel =
+            nodeInfo.worktreeRoots.length > 0 ? nodeInfo.worktreeRoots.join(", ") : "none";
+          setValidationError(
+            `Task #${taskId}'s worktree (${intendedCwd}) is outside node ${nodeInfo.node}'s configured roots (${rootsLabel}). The hub would fall back to a generic root; fix the task worktree or pick a matching node.`,
+          );
+          return;
+        }
+      }
+
+      const args: DispatchTaskArgs = {
+        task_id: taskId,
+        agent: agent.label,
+        node: nodeInfo.node,
+        backend: selectedBackend,
+      };
+      const trimmedPrompt = customPrompt.trim();
+      if (trimmedPrompt) args.prompt = trimmedPrompt;
+      if (timeoutS !== undefined) args.node_timeout_s = timeoutS;
+
+      const request: FrozenDispatchRequest = {
+        attemptKey: mintActionKey("ui-dispatch"),
+        args,
+        intendedCwd,
+        taskTitle: asText(task.title).trim(),
+      };
+
+      setPhase({ kind: "parking", request });
+
+      try {
+        const started = await dispatchTaskToNode(request.args);
+        setPhase({
+          kind: "started",
+          runId: started.run_id,
+          taskId: started.task_id ?? request.args.task_id,
+          node: started.node ?? request.args.node,
+          backend: started.backend ?? request.args.backend,
+          cwd: started.cwd ?? request.intendedCwd,
+          itemId: started.item_id ?? null,
+          waiting: started.waiting ?? null,
+          recoveredAfterLostResponse: false,
+        });
+        invalidateAfterDispatchChange();
+      } catch (err) {
+        if (err instanceof ApprovalPending) {
+          const detail = await fetchApprovalDetail(err.approvalId);
+          const validated = validateParkedDispatch(
+            detail,
+            request,
+            agent.startableNodes,
+            err.approvalId,
+          );
+          if (validated.kind === "already_started") {
+            setPhase({
+              kind: "started",
+              runId: validated.runId,
+              taskId: request.args.task_id,
+              node: validated.bound?.node ?? request.args.node,
+              backend: validated.bound?.backend ?? request.args.backend,
+              cwd: validated.bound?.nodeCwd ?? request.intendedCwd,
+              itemId: null,
+              waiting: null,
+              recoveredAfterLostResponse: false,
+            });
+            invalidateAfterDispatchChange();
+          } else if (validated.kind === "already_approved") {
+            setPhase({
+              kind: "approved_not_started",
+              data: validated.data,
+              error: new Error(
+                `Approval #${err.approvalId} is already approved, but no run has started yet.`,
+              ),
+            });
+          } else {
+            setPhase({ kind: "preview", data: validated.data, resolveError: null });
+          }
+          return;
+        }
+        if (err instanceof ApiError && err.reasonCode === "owner_dispatch_self_approve_disabled") {
+          setPhase({
+            kind: "disabled_by_config",
+            message:
+              "Another person must approve starting a run (one-click owner self-approval is turned off in hub settings). No approval was parked.",
+          });
+          return;
+        }
+        setPhase({ kind: "configure" });
+        setSubmitError(err instanceof Error ? err : new Error(String(err)));
+      }
+    } catch (err) {
+      setPhase({ kind: "configure" });
+      setSubmitError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setCheckingTask(false);
+      busyRef.current = false;
+    }
+  }
+
+  async function runReconcile(data: ParkedPreviewData, cause: Error) {
+    setPhase({ kind: "reconciling", data, cause });
+    try {
+      const rec = await reconcileAfterLostDispatchResponse(data);
+      if (rec.kind === "started") {
+        setPhase({
+          kind: "started",
+          runId: rec.runId,
+          taskId: data.request.args.task_id,
+          node: data.bound?.node ?? data.request.args.node,
+          backend: data.bound?.backend ?? data.request.args.backend,
+          cwd: data.bound?.nodeCwd ?? data.request.intendedCwd,
+          itemId: null,
+          waiting: null,
+          recoveredAfterLostResponse: true,
+        });
+        invalidateAfterDispatchChange();
+      } else if (rec.kind === "approved_not_started") {
+        setPhase({
+          kind: "approved_not_started",
+          data: { ...data, detail: rec.detail },
+          error: cause,
+        });
+      } else if (rec.kind === "still_pending") {
+        setPhase({
+          kind: "preview",
+          data: { ...data, detail: rec.detail },
+          resolveError: cause,
+        });
+      } else if (rec.kind === "unusable") {
+        setPhase({
+          kind: "unusable",
+          data: { ...data, detail: rec.detail },
+          status: rec.status,
+        });
+      } else {
+        setPhase({
+          kind: "unknown_outcome",
+          data,
+          cause,
+          lookupError: rec.lookupError,
+        });
+      }
+    } catch (err) {
+      const lookupError = err instanceof Error ? err : new Error(String(err));
+      if (err instanceof ApiError && err.status === 401) {
+        void client.invalidateQueries({ queryKey: ["session"] });
+      }
+      setPhase({
+        kind: "unknown_outcome",
+        data,
+        cause,
+        lookupError,
+      });
+    }
+  }
+
+  async function loadReplacementPreview(
+    request: FrozenDispatchRequest,
+    newApprovalId: number,
+    bindingChangedNotice?: ParkedPreviewData["bindingChangedNotice"],
+    fallbackError?: Error,
+  ) {
+    try {
+      const newDetail = await fetchApprovalDetail(newApprovalId);
+      const validated = validateParkedDispatch(
+        newDetail,
+        request,
+        agent.startableNodes,
+        newApprovalId,
+        bindingChangedNotice,
+      );
+      if (validated.kind === "preview") {
+        setPhase({ kind: "preview", data: validated.data, resolveError: null });
+        return;
+      }
+      if (validated.kind === "already_approved") {
+        setPhase({
+          kind: "approved_not_started",
+          data: validated.data,
+          error:
+            fallbackError ??
+            new Error(`Approval #${newApprovalId} is already approved, but no run has started yet.`),
+        });
+        return;
+      }
+      setPhase({
+        kind: "started",
+        runId: validated.runId,
+        taskId: request.args.task_id,
+        node: validated.bound?.node ?? request.args.node,
+        backend: validated.bound?.backend ?? request.args.backend,
+        cwd: validated.bound?.nodeCwd ?? request.intendedCwd,
+        itemId: null,
+        waiting: null,
+        recoveredAfterLostResponse: false,
+      });
+      invalidateAfterDispatchChange();
+    } catch (fetchErr) {
+      setPhase({
+        kind: "binding_refresh_failed",
+        request,
+        oldApprovalId: bindingChangedNotice?.oldApprovalId ?? newApprovalId,
+        newApprovalId,
+        oldStatus: bindingChangedNotice?.oldStatus ?? "already_expired",
+        error: fetchErr instanceof Error ? fetchErr : new Error(String(fetchErr)),
+      });
+    }
+  }
+
+  async function executeFrozenDispatch(data: ParkedPreviewData) {
+    setPhase({ kind: "confirming", data, step: "dispatching" });
+    try {
+      const started = await dispatchTaskToNode(data.request.args);
+      setPhase({
+        kind: "started",
+        runId: started.run_id,
+        taskId: started.task_id ?? data.request.args.task_id,
+        node: started.node ?? data.request.args.node,
+        backend: started.backend ?? data.request.args.backend,
+        cwd: started.cwd ?? data.request.intendedCwd,
+        itemId: started.item_id ?? null,
+        waiting: started.waiting ?? null,
+        recoveredAfterLostResponse: false,
+      });
+      invalidateAfterDispatchChange();
+    } catch (err) {
+      if (err instanceof ApprovalPending) {
+        await loadReplacementPreview(data.request, err.approvalId, undefined, err);
+        invalidateAfterDispatchChange();
+        return;
+      }
+
+      if (
+        err instanceof ApiError &&
+        (err.reasonCode === "approval_binding_changed" || err.reasonCode === "binding_changed")
+      ) {
+        const parsed = parseBindingChangedMessage(err.message, data.approvalId);
+
+        if (parsed.newApprovalId === null) {
+          // Hub did not park a replacement (e.g., policy_changed_during_admission); keep current pass intact.
+          setPhase({ kind: "approved_not_started", data, error: err });
+          invalidateAfterDispatchChange();
+          return;
+        }
+
+        let oldStatus: "revoked" | "already_expired" | "revoke_failed" = "already_expired";
+        let revokeError: string | undefined;
+        if (!parsed.alreadyExpired) {
+          try {
+            await resolveApproval({
+              id: parsed.oldApprovalId,
+              decision: "revoke",
+              reason: "Superseded after dispatch binding changed",
+            });
+            oldStatus = "revoked";
+          } catch (revErr) {
+            oldStatus = "revoke_failed";
+            revokeError = revErr instanceof Error ? revErr.message : String(revErr);
+          }
+        }
+        invalidateAfterDispatchChange();
+
+        await loadReplacementPreview(
+          data.request,
+          parsed.newApprovalId,
+          {
+            oldApprovalId: parsed.oldApprovalId,
+            changedFields: parsed.changedFields,
+            oldStatus,
+            revokeError,
+          },
+          err,
+        );
+        return;
+      }
+
+      if (isNetworkOrServerError(err)) {
+        await runReconcile(data, err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      setPhase({
+        kind: "approved_not_started",
+        data,
+        error: err instanceof Error ? err : new Error(String(err)),
+      });
+      invalidateAfterDispatchChange();
+    }
+  }
+
+  async function handleConfirm(data: ParkedPreviewData, effectiveBlockingIssues: string[]) {
+    if (busyRef.current || effectiveBlockingIssues.length > 0) return;
+    busyRef.current = true;
+    try {
+      setPhase({ kind: "confirming", data, step: "resolving" });
+      try {
+        await resolveApproval({
+          id: data.approvalId,
+          decision: "approve",
+          reason: "Approved via Agents Start",
+        });
+      } catch (err) {
+        if (isNetworkOrServerError(err)) {
+          await runReconcile(data, err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        setPhase({
+          kind: "preview",
+          data,
+          resolveError: err instanceof Error ? err : new Error(String(err)),
+        });
+        return;
+      }
+      await executeFrozenDispatch(data);
+    } finally {
+      busyRef.current = false;
+    }
+  }
+
+  async function handleRetryDispatch(data: ParkedPreviewData) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      await executeFrozenDispatch(data);
+    } finally {
+      busyRef.current = false;
+    }
+  }
+
+  async function handleWithdraw(data: ParkedPreviewData, decision: "deny" | "revoke") {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setPhase({ kind: "withdrawing", data, decision });
+    try {
+      await resolveApproval({
+        id: data.approvalId,
+        decision,
+        reason:
+          decision === "revoke"
+            ? "Withdrawn after dispatch did not start"
+            : "Cancelled before start",
+      });
+      setWithdrawnNotice(
+        decision === "revoke"
+          ? `Revoked unused approval #${data.approvalId}. Nothing was started.`
+          : `Cancelled pending approval #${data.approvalId}. Nothing was started.`,
+      );
+      setPhase({ kind: "configure" });
+      invalidateAfterDispatchChange();
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (decision === "revoke") {
+        setPhase({ kind: "approved_not_started", data, error });
+      } else {
+        setPhase({ kind: "preview", data, resolveError: error });
+      }
+    } finally {
+      busyRef.current = false;
+    }
+  }
+
+  async function handleCheckStatus(data: ParkedPreviewData, cause: Error) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      await runReconcile(data, cause);
+    } finally {
+      busyRef.current = false;
+    }
+  }
+
+  const openTasks = openTasksQuery.data?.tasks ?? [];
+  const taskOptions: Array<{ id: number; label: string }> = [];
+  const seenTaskIds = new Set<number>();
+  for (const t of agent.claimedTasks) {
+    const id = parseTaskId(t.id);
+    if (id !== null && !seenTaskIds.has(id)) {
+      seenTaskIds.add(id);
+      taskOptions.push({ id, label: `#${id} (doing) — ${asText(t.title)}` });
+    }
+  }
+  for (const t of openTasks) {
+    const id = parseTaskId(t.id);
+    if (id !== null && !seenTaskIds.has(id)) {
+      seenTaskIds.add(id);
+      taskOptions.push({ id, label: `#${id} (open) — ${asText(t.title)}` });
+    }
+  }
+
+  const previewBlockingIssues =
+    phase.kind === "preview"
+      ? (() => {
+          const issues = [...phase.data.blockingIssues];
+          const liveNow = agent.startableNodes.some(
+            (n) => n.node === phase.data.request.args.node && n.live,
+          );
+          if (!liveNow) {
+            issues.push(
+              `Node ${phase.data.request.args.node} is now offline; Confirm is disabled until it is online again.`,
+            );
+          }
+          const selfApprovalRefused =
+            phase.resolveError instanceof ApiError &&
+            phase.resolveError.reasonCode === "self_approval";
+          if (selfApprovalRefused) {
+            issues.push(
+              `Another person must approve approval #${phase.data.approvalId}; your session cannot approve it.`,
+            );
+          }
+          return issues;
+        })()
+      : [];
+
+  return (
+    <section
+      aria-label={`Start ${agent.label}`}
+      className="rounded-lg border border-line bg-raised p-4 text-sm"
+    >
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h4 className="font-semibold">Start {agent.label}</h4>
+          <p className="mt-0.5 text-xs text-muted">
+            Preview shows the exact stored approval payload before anything starts. Confirm approves
+            that one run only (never a reusable pass).
+          </p>
+        </div>
+        <button type="button" className="btn" disabled={inFlight} onClick={onClose}>
+          Close
+        </button>
+      </div>
+
+      {phase.kind === "configure" && (
+        <form onSubmit={(e) => void handlePark(e)} className="grid gap-3">
+          {withdrawnNotice && (
+            <p role="status" className="rounded border border-line bg-surface px-3 py-2 text-xs text-muted">
+              {withdrawnNotice}
+            </p>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="grid gap-1 text-xs text-muted">
+              Task
+              <select
+                name="start_task_select"
+                className="field"
+                value={taskOptions.some((t) => String(t.id) === selectedTaskId) ? selectedTaskId : ""}
+                onChange={(e) => {
+                  setSelectedTaskId(e.target.value);
+                  setValidationError(null);
+                  setSubmitError(null);
+                }}
+              >
+                <option value="">Choose a task…</option>
+                {taskOptions.map((t) => (
+                  <option key={t.id} value={String(t.id)}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="grid gap-1 text-xs text-muted">
+              Or task #
+              <input
+                type="text"
+                name="start_task_id"
+                inputMode="numeric"
+                className="field"
+                value={selectedTaskId}
+                placeholder="e.g. 42"
+                onChange={(e) => {
+                  setSelectedTaskId(e.target.value);
+                  setValidationError(null);
+                  setSubmitError(null);
+                }}
+              />
+            </label>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="grid gap-1 text-xs text-muted">
+              Node
+              <select
+                name="start_node"
+                className="field"
+                value={selectedNode}
+                onChange={(e) => handleNodeChange(e.target.value)}
+              >
+                {agent.startableNodes.length !== 1 && <option value="">Choose a node…</option>}
+                {agent.startableNodes.map((n) => (
+                  <option key={n.node} value={n.node}>
+                    {n.node}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="grid gap-1 text-xs text-muted">
+              Backend
+              <select
+                name="start_backend"
+                className="field"
+                value={selectedBackend}
+                disabled={availableBackends.length === 0}
+                onChange={(e) => {
+                  setSelectedBackend(e.target.value);
+                  setValidationError(null);
+                  setSubmitError(null);
+                }}
+              >
+                {availableBackends.length !== 1 && <option value="">Choose a backend…</option>}
+                {availableBackends.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <details className="rounded border border-line bg-surface px-3 py-2">
+            <summary className="cursor-pointer text-xs font-medium text-muted select-none">
+              More options
+            </summary>
+            <div className="mt-2 grid gap-3">
+              <label className="grid gap-1 text-xs text-muted">
+                Prompt override (optional — leave blank to use task brief)
+                <textarea
+                  name="start_prompt"
+                  rows={3}
+                  className="field"
+                  value={customPrompt}
+                  onChange={(e) => setCustomPrompt(e.target.value)}
+                />
+              </label>
+              <label className="grid gap-1 text-xs text-muted">
+                Time limit in seconds (optional, 1–21600)
+                <input
+                  type="text"
+                  name="start_timeout_s"
+                  inputMode="numeric"
+                  className="field"
+                  value={timeoutText}
+                  placeholder="default"
+                  onChange={(e) => setTimeoutText(e.target.value)}
+                />
+              </label>
+            </div>
+          </details>
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button type="submit" className="btn btn-primary" disabled={checkingTask}>
+              {checkingTask ? "Checking task…" : "Preview start"}
+            </button>
+          </div>
+
+          {validationError && (
+            <p role="alert" className="text-xs text-danger">
+              {validationError}
+            </p>
+          )}
+          <Problem error={submitError} />
+        </form>
+      )}
+
+      {phase.kind === "parking" && (
+        <p role="status" className="text-xs text-muted">
+          Requesting stored dispatch preview for task #{phase.request.args.task_id} on{" "}
+          {phase.request.args.node} ({phase.request.args.backend})…
+        </p>
+      )}
+
+      {phase.kind === "disabled_by_config" && (
+        <div role="alert" className="rounded border border-warn bg-surface p-3 text-xs">
+          <p className="font-semibold text-warn">Self-approval is disabled</p>
+          <p className="mt-1 text-muted">{phase.message}</p>
+        </div>
+      )}
+
+      {phase.kind === "preview" && (
+        <div className="grid gap-3">
+          {phase.data.bindingChangedNotice && (
+            <div role="alert" className="rounded border border-warn bg-surface p-3 text-xs">
+              <p className="font-semibold text-warn">
+                The run inputs changed before start — review the new preview below before confirming.
+              </p>
+              {phase.data.bindingChangedNotice.changedFields.length > 0 && (
+                <p className="mt-1 text-muted">
+                  Changed fields: {phase.data.bindingChangedNotice.changedFields.join(", ")}.
+                </p>
+              )}
+              <p className="mt-1 text-muted">
+                {phase.data.bindingChangedNotice.oldStatus === "revoked" ? (
+                  <>
+                    Previous approval #{phase.data.bindingChangedNotice.oldApprovalId} was revoked.
+                    New approval #{phase.data.approvalId} is pending your confirmation.
+                  </>
+                ) : phase.data.bindingChangedNotice.oldStatus === "already_expired" ? (
+                  <>
+                    Previous approval #{phase.data.bindingChangedNotice.oldApprovalId} expired when
+                    policy changed. New approval #{phase.data.approvalId} is pending your
+                    confirmation.
+                  </>
+                ) : (
+                  <>
+                    Could not revoke previous approval #{phase.data.bindingChangedNotice.oldApprovalId}
+                    {phase.data.bindingChangedNotice.revokeError
+                      ? ` (${phase.data.bindingChangedNotice.revokeError})`
+                      : ""}
+                    .{" "}
+                    <Link
+                      to="/approvals/$id"
+                      params={{ id: String(phase.data.bindingChangedNotice.oldApprovalId) }}
+                    >
+                      Review approval #{phase.data.bindingChangedNotice.oldApprovalId}
+                    </Link>
+                    .
+                  </>
+                )}
+              </p>
+            </div>
+          )}
+
+          <p className="text-xs text-muted">
+            Approval{" "}
+            <Link to="/approvals/$id" params={{ id: String(phase.data.approvalId) }}>
+              #{phase.data.approvalId}
+            </Link>{" "}
+            is parked for task #{phase.data.request.args.task_id}. Confirming approves this exact
+            payload once and starts the run.
+          </p>
+
+          <DispatchPreview approval={phase.data.detail} />
+
+          {!phase.data.bound && (
+            <details className="rounded border border-line bg-surface p-3 text-xs">
+              <summary className="cursor-pointer font-medium text-muted">
+                Raw stored arguments
+              </summary>
+              <pre className="mt-2 overflow-auto font-mono">
+                {JSON.stringify(phase.data.detail.payload ?? {}, null, 2)}
+              </pre>
+            </details>
+          )}
+
+          {previewBlockingIssues.length > 0 && (
+            <div role="alert" className="rounded border border-danger bg-surface p-3 text-xs">
+              <p className="font-semibold text-danger">Confirm is blocked</p>
+              <ul className="mt-1 list-disc pl-4 text-danger">
+                {previewBlockingIssues.map((issue, idx) => (
+                  <li key={idx}>{issue}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {phase.resolveError && (
+            <div role="alert" className="rounded border border-danger bg-surface p-3 text-xs">
+              {phase.resolveError instanceof ApiError &&
+              phase.resolveError.reasonCode === "self_approval" ? (
+                <>
+                  <p className="font-semibold text-danger">
+                    Another person must approve approval #{phase.data.approvalId}.
+                  </p>
+                  <p className="mt-1 text-muted">
+                    {phase.resolveError.message}{" "}
+                    <Link to="/approvals/$id" params={{ id: String(phase.data.approvalId) }}>
+                      Open approval #{phase.data.approvalId}
+                    </Link>
+                    .
+                  </p>
+                </>
+              ) : (
+                <Problem error={phase.resolveError} />
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleWithdraw(phase.data, "deny")}
+            >
+              Withdraw
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={previewBlockingIssues.length > 0}
+              onClick={() => void handleConfirm(phase.data, previewBlockingIssues)}
+            >
+              Confirm &amp; start
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase.kind === "confirming" && (
+        <p role="status" className="text-xs text-muted">
+          {phase.step === "resolving"
+            ? `Approving #${phase.data.approvalId}…`
+            : `Starting ${phase.data.request.args.agent} on ${phase.data.request.args.node}…`}
+        </p>
+      )}
+
+      {phase.kind === "reconciling" && (
+        <p role="status" className="text-xs text-muted">
+          Response was lost — checking approval #{phase.data.approvalId} and live runs on the hub
+          before offering another action…
+        </p>
+      )}
+
+      {phase.kind === "withdrawing" && (
+        <p role="status" className="text-xs text-muted">
+          {phase.decision === "revoke"
+            ? `Revoking approval #${phase.data.approvalId}…`
+            : `Cancelling approval #${phase.data.approvalId}…`}
+        </p>
+      )}
+
+      {phase.kind === "approved_not_started" && (
+        <div role="alert" className="grid gap-3 rounded border border-warn bg-surface p-3 text-xs">
+          <div>
+            <p className="font-semibold text-warn">
+              Approved, not started — approval #{phase.data.approvalId} was approved, but the run did
+              not start.
+            </p>
+            <p className="mt-1 text-muted">{phase.error.message}</p>
+          </div>
+          {phase.data.bound && <DispatchPreview approval={phase.data.detail} />}
+          {phase.data.blockingIssues.length > 0 && (
+            <div className="rounded border border-danger bg-raised p-2.5 text-danger">
+              <p className="font-semibold">Try again is blocked</p>
+              <ul className="mt-1 list-disc pl-4">
+                {phase.data.blockingIssues.map((issue, idx) => (
+                  <li key={idx}>{issue}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleWithdraw(phase.data, "revoke")}
+            >
+              Withdraw
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={phase.data.blockingIssues.length > 0}
+              onClick={() => void handleRetryDispatch(phase.data)}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase.kind === "binding_refresh_failed" && (
+        <div role="alert" className="grid gap-3 rounded border border-warn bg-surface p-3 text-xs">
+          <div>
+            <p className="font-semibold text-warn">
+              Run inputs changed and replacement approval #{phase.newApprovalId} could not be loaded.
+            </p>
+            <p className="mt-1 text-muted">{phase.error.message}</p>
+            <p className="mt-1">
+              <Link to="/approvals/$id" params={{ id: String(phase.newApprovalId) }}>
+                Open approval #{phase.newApprovalId}
+              </Link>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                if (busyRef.current) return;
+                busyRef.current = true;
+                void loadReplacementPreview(phase.request, phase.newApprovalId, {
+                  oldApprovalId: phase.oldApprovalId,
+                  changedFields: [],
+                  oldStatus: phase.oldStatus,
+                }).finally(() => {
+                  busyRef.current = false;
+                });
+              }}
+            >
+              Retry loading preview
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase.kind === "unknown_outcome" && (
+        <div role="alert" className="grid gap-3 rounded border border-warn bg-surface p-3 text-xs">
+          <div>
+            <p className="font-semibold text-warn">
+              Run status unknown — connection was lost and the hub could not be reached.
+            </p>
+            <p className="mt-1 text-muted">
+              Check whether the run started before requesting another Start. ({phase.lookupError.message})
+            </p>
+            <p className="mt-1 flex flex-wrap gap-3">
+              <Link to="/runs">Open runs</Link>
+              <Link to="/approvals/$id" params={{ id: String(phase.data.approvalId) }}>
+                Open approval #{phase.data.approvalId}
+              </Link>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleCheckStatus(phase.data, phase.cause)}
+            >
+              Check run status
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase.kind === "unusable" && (
+        <div role="status" className="grid gap-2 rounded border border-line bg-surface p-3 text-xs">
+          <p className="font-medium">
+            Approval #{phase.data.approvalId} is {phase.status} and cannot be used.
+          </p>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setPhase({ kind: "configure" })}
+            >
+              Start over
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase.kind === "started" && (
+        <div
+          role="status"
+          aria-label={`Started ${agent.label}`}
+          className="grid gap-2 rounded border border-ok/60 bg-surface p-3 text-xs"
+        >
+          <p className="font-semibold text-ok">
+            {phase.recoveredAfterLostResponse
+              ? `Run ${phase.runId} was already started on the hub.`
+              : `Started ${agent.label} on ${phase.node} (${phase.backend}).`}
+          </p>
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted">
+            <Link to="/runs/$id" params={{ id: phase.runId }} className="font-mono">
+              {phase.runId}
+            </Link>
+            <span>·</span>
+            <Link to="/work" search={{ task: phase.taskId }}>
+              #{phase.taskId}
+            </Link>
+            <span>·</span>
+            <span className="font-mono">{phase.cwd}</span>
+            {phase.itemId && (
+              <>
+                <span>·</span>
+                <span className="font-mono">item {phase.itemId}</span>
+              </>
+            )}
+          </p>
+          {phase.waiting !== null && phase.waiting !== undefined && (
+            <p className="text-muted">
+              Queued on node — waiting for the node to claim the item.
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Hub-dispatched runs & Stop controls (#3467 Part 2)
+// ---------------------------------------------------------------------------
+
+function HubDispatchRunsSection({
+  agentLabel,
+  runs,
+  allowStop,
+  stopNotices,
+  onStopResult,
+  onDismissNotice,
+}: {
+  agentLabel: string;
+  runs: LiveDispatchRun[];
+  allowStop: boolean;
+  stopNotices: StopResultNotice[];
+  onStopResult: (notice: StopResultNotice) => void;
+  onDismissNotice: (runId: string) => void;
+}) {
+  return (
+    <div className="mt-3" data-slot="hub-dispatch-runs">
+      {runs.length > 0 && (
+        <>
+          <p className="mb-1.5 text-xs font-semibold tracking-wide text-muted uppercase">
+            Hub-dispatched runs
+          </p>
+          <ul className="m-0 grid list-none gap-2 p-0">
+            {runs.map((run) => (
+              <HubDispatchRunRow
+                key={run.runId}
+                agentLabel={agentLabel}
+                run={run}
+                allowStop={allowStop}
+                onStopResult={onStopResult}
+              />
+            ))}
+          </ul>
+        </>
+      )}
+      {stopNotices.length > 0 && (
+        <div className="mt-2 grid gap-2">
+          {stopNotices.map((notice) => (
+            <StopNoticeBox
+              key={notice.runId}
+              notice={notice}
+              onDismiss={() => onDismissNotice(notice.runId)}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HubDispatchRunRow({
+  agentLabel,
+  run,
+  allowStop,
+  onStopResult,
+}: {
+  agentLabel: string;
+  run: LiveDispatchRun;
+  allowStop: boolean;
+  onStopResult: (notice: StopResultNotice) => void;
+}) {
+  const client = useQueryClient();
+  const stoppingRef = useRef(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<Error | null>(null);
+
+  const alreadyStopping = run.terminationOutcome.toLowerCase() === "requested";
+
+  async function handleConfirmStop(e: FormEvent) {
+    e.preventDefault();
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
+    setStopping(true);
+    setStopError(null);
+    try {
+      const res = await cancelDispatchRun({ runId: run.runId, reason });
+      onStopResult(describeDispatchCancelResult(res, run));
+      setConfirmOpen(false);
+      setReason("");
+      void client.invalidateQueries({ queryKey: agentsKeys.board() });
+      void client.invalidateQueries({ queryKey: taskKeys.all });
+    } catch (err) {
+      setStopError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setStopping(false);
+      stoppingRef.current = false;
+    }
+  }
+
+  return (
+    <li className="rounded border border-line bg-raised px-3 py-2 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <Link to="/runs/$id" params={{ id: run.runId }} className="font-mono">
+            {run.runId}
+          </Link>
+          <span className="chip chip-ok">{run.state}</span>
+          {run.taskId !== null && (
+            <Link to="/work" search={{ task: run.taskId }}>
+              #{run.taskId}
+            </Link>
+          )}
+          {run.harness && <span className="text-muted">{run.harness}</span>}
+          {run.evidenceRef && <span className="font-mono text-muted">{run.evidenceRef}</span>}
+        </div>
+
+        {allowStop && (
+          <div>
+            {alreadyStopping ? (
+              <span className="chip chip-warn">Cancellation requested</span>
+            ) : !confirmOpen ? (
+              <button
+                type="button"
+                className="btn"
+                aria-label={`Stop ${run.runId}`}
+                onClick={() => {
+                  setConfirmOpen(true);
+                  setStopError(null);
+                }}
+              >
+                Stop
+              </button>
+            ) : null}
+          </div>
+        )}
+      </div>
+
+      {confirmOpen && (
+        <form
+          aria-label={`Confirm stop ${run.runId}`}
+          onSubmit={(e) => void handleConfirmStop(e)}
+          className="mt-2 grid gap-2 rounded border border-warn/60 bg-surface p-2.5 text-xs"
+        >
+          <p className="font-medium">
+            Stop hub-dispatched run <code className="font-mono">{run.runId}</code> for {agentLabel}?
+            Sessions opened outside ua will not be touched.
+          </p>
+          <label className="grid gap-1 text-muted">
+            Reason (optional)
+            <input
+              type="text"
+              name="stop_reason"
+              maxLength={200}
+              className="field"
+              value={reason}
+              placeholder="e.g. pausing work"
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </label>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="btn"
+              disabled={stopping}
+              onClick={() => setConfirmOpen(false)}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={stopping}>
+              {stopping ? "Stopping…" : "Confirm stop"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {stopError && (
+        <div className="mt-2">
+          <Problem error={stopError} />
+        </div>
+      )}
+    </li>
+  );
+}
+
+function StopNoticeBox({
+  notice,
+  onDismiss,
+}: {
+  notice: StopResultNotice;
+  onDismiss: () => void;
+}) {
+  const borderClass =
+    notice.tone === "ok"
+      ? "border-ok/60"
+      : notice.tone === "warn"
+        ? "border-warn"
+        : "border-line";
+  const headlineClass =
+    notice.tone === "ok" ? "text-ok" : notice.tone === "warn" ? "text-warn" : "text-fg";
+
+  return (
+    <div
+      role="status"
+      aria-label="Stop result"
+      className={`rounded border ${borderClass} bg-surface p-2.5 text-xs`}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <p className={`font-semibold ${headlineClass}`}>{notice.headline}</p>
+        <button type="button" className="btn" onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+      {notice.stopped.length > 0 && (
+        <div className="mt-1">
+          <p className="font-medium text-muted">Stopped / done:</p>
+          <ul className="list-disc pl-4 text-muted">
+            {notice.stopped.map((item, idx) => (
+              <li key={idx}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {notice.notStopped.length > 0 && (
+        <div className="mt-1">
+          <p className="font-medium text-muted">Not stopped / unchanged:</p>
+          <ul className="list-disc pl-4 text-muted">
+            {notice.notStopped.map((item, idx) => (
+              <li key={idx}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 
