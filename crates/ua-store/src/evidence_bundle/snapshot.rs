@@ -674,7 +674,7 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         self_resolved_approval_ids,
         indeterminate_self_resolved_approval_ids,
         approval_facts: approval_facts(conn, cp.class, org, &cutoff_ts, &resolved_events)?,
-        artifact_runs: artifact_runs(conn, org, &cutoff_ts)?,
+        artifact_runs: artifact_runs(conn, org, &cutoff_ts, &resolved_events)?,
         owned_ids,
         cutoff_ts,
         withheld_rows,
@@ -743,41 +743,250 @@ fn owned_checkpoints(conn: &Connection, org: &str) -> UaResult<Vec<String>> {
     Ok(ids)
 }
 
-/// The dispatch run each in-scope revision's artifact cites: the latest run
-/// of its task created at or before the revision's `recorded_at` (else the
-/// latest), never after the cutoff.
+/// Whether a hash-verified ledger event in `ev_org` can bind a row belonging to
+/// `row_org` (matching org, or pre-migration `DEFAULT_ORG` for a non-default org).
+pub(super) fn event_org_matches(ev_org: &str, row_org: &str) -> bool {
+    ev_org == row_org || (row_org != DEFAULT_ORG && ev_org == DEFAULT_ORG)
+}
+
+/// Hash-verified `agent.deliverable.revised` run/attempt binding at or before a
+/// cutoff (`#3475`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RevisedEventBinding {
+    pub seq: i64,
+    pub org_id: String,
+    pub run_id: Option<String>,
+    pub attempt: Option<i64>,
+}
+
+/// Hash-verified `agent.dispatch.transition` binding citing an `approval_id`
+/// (`#3475`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ApprovalTransitionBinding {
+    pub org_id: String,
+    pub run_id: Option<String>,
+    pub attempt: Option<i64>,
+    pub run_id_contradicted: bool,
+    pub attempt_contradicted: bool,
+}
+
+/// One hash-verified `agent.dispatch.transition` attempt point for a `run_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RunTransitionPoint {
+    pub seq: i64,
+    pub org_id: String,
+    pub created_at: String,
+    pub attempt: i64,
+}
+
+pub(super) fn record_approval_transition(
+    map: &mut BTreeMap<i64, ApprovalTransitionBinding>,
+    approval_id: i64,
+    org_id: String,
+    run_id: Option<String>,
+    attempt: Option<i64>,
+) {
+    match map.get_mut(&approval_id) {
+        None => {
+            map.insert(
+                approval_id,
+                ApprovalTransitionBinding {
+                    org_id,
+                    run_id,
+                    attempt,
+                    run_id_contradicted: false,
+                    attempt_contradicted: false,
+                },
+            );
+        }
+        Some(existing) => {
+            if let Some(rid) = run_id {
+                match existing.run_id.as_deref() {
+                    Some(prev) if prev != rid => {
+                        existing.run_id_contradicted = true;
+                        existing.run_id = None;
+                    }
+                    None if !existing.run_id_contradicted => existing.run_id = Some(rid),
+                    _ => {}
+                }
+            }
+            if let Some(att) = attempt {
+                match existing.attempt {
+                    Some(prev) if prev != att => {
+                        existing.attempt_contradicted = true;
+                        existing.attempt = None;
+                    }
+                    None if !existing.attempt_contradicted => existing.attempt = Some(att),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of resolving a deliverable revision's recorded binding from its
+/// hash-verified `agent.deliverable.revised` event and immutable stored
+/// `deliverable_revisions` columns (`#3475`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ArtifactRecordedBinding {
+    /// At least one of the revised event or stored revision columns recorded a
+    /// run/attempt binding; never fall back to `dispatch_runs`. If the two
+    /// sources disagree or only half a pair was recorded, both fields stay
+    /// `None` so an artifact entry never claims a contradicted or half-bound
+    /// attempt.
+    Recorded { run_id: Option<String>, attempt: Option<i64> },
+    /// Neither the revised event nor the stored revision columns recorded any
+    /// run/attempt binding.
+    Unrecorded,
+}
+
+pub(super) fn resolve_artifact_recorded_binding(
+    rev_ev: Option<&RevisedEventBinding>,
+    col_run_id: Option<&str>,
+    col_attempt: Option<i64>,
+) -> ArtifactRecordedBinding {
+    let ev_run = rev_ev.and_then(|e| e.run_id.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+    let ev_att = rev_ev.and_then(|e| e.attempt).filter(|a| *a >= 1);
+    let col_run = col_run_id.map(str::trim).filter(|s| !s.is_empty());
+    let col_att = col_attempt.filter(|a| *a >= 1);
+
+    if ev_run.is_none() && ev_att.is_none() && col_run.is_none() && col_att.is_none() {
+        return ArtifactRecordedBinding::Unrecorded;
+    }
+
+    let run_id = match (ev_run, col_run) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(a), _) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    let attempt = match (ev_att, col_att) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match (run_id, attempt) {
+        (Some(r), Some(a)) => ArtifactRecordedBinding::Recorded { run_id: Some(r), attempt: Some(a) },
+        _ => ArtifactRecordedBinding::Recorded { run_id: None, attempt: None },
+    }
+}
+
+/// True when hash-verified `agent.dispatch.transition` events for `run_id`
+/// contradict `claimed_attempt` at the point `(ref_seq, ref_ts)` (for example
+/// when a later `dispatch_resume` overwrote `dispatch_runs.attempt` after a
+/// revision or approval decision).
+pub(super) fn attempt_contradicted_by_transitions(
+    run_transitions: &BTreeMap<String, Vec<RunTransitionPoint>>,
+    run_id: &str,
+    row_org: &str,
+    ref_seq: Option<i64>,
+    ref_ts: &str,
+    claimed_attempt: i64,
+) -> bool {
+    let Some(points) = run_transitions.get(run_id) else {
+        return false;
+    };
+    let scoped: Vec<&RunTransitionPoint> =
+        points.iter().filter(|p| event_org_matches(&p.org_id, row_org)).collect();
+    if scoped.is_empty() {
+        return false;
+    }
+    let mut last_before: Option<&RunTransitionPoint> = None;
+    let mut claimed_only_after = false;
+    for p in scoped {
+        let at_or_before = match ref_seq {
+            Some(s) => p.seq <= s,
+            None => cmp_ts(&p.created_at, ref_ts) != Ordering::Greater,
+        };
+        if at_or_before {
+            last_before = Some(p);
+        } else if p.attempt == claimed_attempt {
+            claimed_only_after = true;
+        }
+    }
+    match last_before {
+        Some(prev) => prev.attempt != claimed_attempt,
+        None => claimed_only_after,
+    }
+}
+
+/// Reconcile a hash-verified `agent.dispatch.transition` approval binding with
+/// the approval row's own `run_id` column, leaving contradicted fields `None`.
+pub(super) fn resolve_approval_transition_binding(
+    tr: &ApprovalTransitionBinding,
+    row_run_id: Option<String>,
+) -> (Option<String>, Option<i64>) {
+    if tr.run_id_contradicted {
+        return (None, None);
+    }
+    let tx_run = tr.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let row_run = row_run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let final_run = match (tx_run, row_run) {
+        (Some(a), Some(b)) if a != b => return (None, None),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let final_attempt =
+        if final_run.is_some() && !tr.attempt_contradicted { tr.attempt.filter(|a| *a >= 1) } else { None };
+    (final_run, final_attempt)
+}
+
+/// The dispatch run each in-scope revision's artifact cites (`#3475`):
+/// 1. The revision's own recorded binding from its hash-verified
+///    `agent.deliverable.revised` event and/or stored `deliverable_revisions`
+///    columns (which must agree when both exist); never reads `dispatch_runs`
+///    when either recorded a binding.
+/// 2. Only when neither recorded anything, fall back to the frozen
+///    `dispatch_runs` lookup — and never export an attempt contradicted by
+///    hash-verified `agent.dispatch.transition` events.
 fn artifact_runs(
     conn: &Connection,
     org: Option<&str>,
     cutoff_ts: &str,
+    events: &ApprovalEventHistory,
 ) -> UaResult<BTreeMap<i64, SnapshotRunFacts>> {
     let mut out = BTreeMap::new();
     if !table_exists(conn, "deliverables")? || !table_exists(conn, "deliverable_revisions")? {
         return Ok(out);
     }
+    let run_col = if column_exists(conn, "deliverable_revisions", "run_id")? { "r.run_id" } else { "NULL" };
+    let att_col = if column_exists(conn, "deliverable_revisions", "attempt")? { "r.attempt" } else { "NULL" };
     let sql = match org {
-        Some(_) => {
-            "SELECT r.id, d.task_id, r.recorded_at, d.org_id FROM deliverable_revisions r \
+        Some(_) => format!(
+            "SELECT r.id, d.task_id, r.recorded_at, d.org_id, {run_col}, {att_col} \
+             FROM deliverable_revisions r \
              JOIN deliverables d ON d.id = r.deliverable_id AND d.org_id = r.org_id WHERE r.org_id = ?1"
-        }
-        None => {
-            "SELECT r.id, d.task_id, r.recorded_at, d.org_id FROM deliverable_revisions r \
+        ),
+        None => format!(
+            "SELECT r.id, d.task_id, r.recorded_at, d.org_id, {run_col}, {att_col} \
+             FROM deliverable_revisions r \
              JOIN deliverables d ON d.id = r.deliverable_id"
-        }
+        ),
     };
-    let mut stmt = conn.prepare(sql)?;
-    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, i64, String, String)> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    let mut stmt = conn.prepare(&sql)?;
+    type RevRow = (i64, i64, String, String, Option<String>, Option<i64>);
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RevRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
     };
-    let revs: Vec<(i64, i64, String, String)> = match org {
+    let revs: Vec<RevRow> = match org {
         Some(o) => stmt.query_map([o], map)?.collect::<Result<_, _>>()?,
         None => stmt.query_map([], map)?.collect::<Result<_, _>>()?,
     };
     let has_runs = table_exists(conn, "dispatch_runs")?;
     let runs_org = has_runs && column_exists(conn, "dispatch_runs", "org_id")?;
-    for (rev_id, task_id, recorded_at, row_org) in revs {
+    for (rev_id, task_id, recorded_at, row_org, col_run_id, col_attempt) in revs {
         if cmp_ts(&recorded_at, cutoff_ts) == Ordering::Greater {
             continue;
+        }
+        let rev_ev = events.revised_bindings.get(&rev_id).filter(|e| event_org_matches(&e.org_id, &row_org));
+        match resolve_artifact_recorded_binding(rev_ev, col_run_id.as_deref(), col_attempt) {
+            ArtifactRecordedBinding::Recorded { run_id, attempt } => {
+                out.insert(rev_id, SnapshotRunFacts { run_id, attempt });
+                continue;
+            }
+            ArtifactRecordedBinding::Unrecorded => {}
         }
         let runs: Vec<(String, i64, String)> = if !has_runs {
             Vec::new()
@@ -804,13 +1013,24 @@ fn artifact_runs(
             .iter()
             .find(|(_, _, ts)| cmp_ts(ts, &recorded_at) != Ordering::Greater)
             .or_else(|| within.first());
-        out.insert(
-            rev_id,
-            SnapshotRunFacts {
-                run_id: pick.map(|(rid, _, _)| rid.clone()),
-                attempt: pick.map(|(_, att, _)| *att),
-            },
-        );
+        let (run_id, attempt) = match pick {
+            Some((rid, att, _)) => {
+                if attempt_contradicted_by_transitions(
+                    &events.run_transitions,
+                    rid,
+                    &row_org,
+                    rev_ev.map(|e| e.seq),
+                    &recorded_at,
+                    *att,
+                ) {
+                    (None, None)
+                } else {
+                    (Some(rid.clone()), Some(*att))
+                }
+            }
+            None => (None, None),
+        };
+        out.insert(rev_id, SnapshotRunFacts { run_id, attempt });
     }
     Ok(out)
 }
@@ -891,7 +1111,6 @@ fn approval_facts(
     let rows: Vec<ApprovalFactRow> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<Result<_, _>>()?;
-    let has_runs = table_exists(conn, "dispatch_runs")?;
     for (id, row_org, tool, payload, requested_by, run_id, resolved_at) in rows {
         if org.is_some_and(|o| o != row_org) {
             continue;
@@ -901,12 +1120,16 @@ fn approval_facts(
         if !resolved_by_cutoff {
             continue;
         }
-        let attempt = match (run_id.as_deref(), has_runs) {
-            (Some(rid), true) => conn
-                .query_row("SELECT attempt FROM dispatch_runs WHERE run_id = ?1", [rid], |r| r.get(0))
-                .optional()?,
-            _ => None,
-        };
+        // `#3475`: never read live `dispatch_runs.attempt` (which a later
+        // `dispatch_resume` overwrites). Take `(run_id, attempt)` from the
+        // hash-verified `agent.dispatch.transition` citing this `approval_id`;
+        // when none was recorded, keep `approvals.run_id` and leave `attempt`
+        // `None`.
+        let (run_id, attempt) =
+            match events.approval_transitions.get(&id).filter(|tr| event_org_matches(&tr.org_id, &row_org)) {
+                Some(tr) => resolve_approval_transition_binding(tr, run_id),
+                None => (run_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()), None),
+            };
         let legacy_resolved =
             row_org != DEFAULT_ORG && events.decided.get(&id).is_none_or(|ev| ev.org_id == DEFAULT_ORG);
         let redact_for_hub = class == CheckpointClass::Hub && legacy_resolved;
@@ -982,12 +1205,21 @@ struct ApprovalEventHistory {
     /// per `revision_id` (used to count pre-migration `deliverables_in_default_ledger`
     /// without a separate `event_log` scan).
     default_deliverable_stamps: BTreeMap<i64, SnapshotApprovalStamp>,
+    /// Hash-verified `agent.deliverable.revised` bindings at or before the
+    /// cutoff, keyed by `revision_id` (`#3475`).
+    revised_bindings: BTreeMap<i64, RevisedEventBinding>,
+    /// Hash-verified `agent.dispatch.transition` bindings at or before the
+    /// cutoff citing an `approval_id`, keyed by `approval_id` (`#3475`).
+    approval_transitions: BTreeMap<i64, ApprovalTransitionBinding>,
+    /// Hash-verified `agent.dispatch.transition` attempt points at or before
+    /// the cutoff, keyed by `run_id`, ordered by `seq` ascending (`#3475`).
+    run_transitions: BTreeMap<String, Vec<RunTransitionPoint>>,
 }
 
-/// Scan `agent.approval.requested`, `agent.approval.resolved` and
-/// `relay.cancelled` events ordered by `seq`, cutting decisions by `seq` when
-/// the checkpoint names one (falling back to `created_at <= cutoff_ts`
-/// otherwise).
+/// Scan `agent.approval.requested`, `agent.approval.resolved`,
+/// `relay.cancelled`, deliverable events, and `agent.dispatch.transition`
+/// ordered by `seq`, cutting decisions by `seq` when the checkpoint names one
+/// (falling back to `created_at <= cutoff_ts` otherwise).
 ///
 /// Presence in `decided` also proves the approval was resolved by the
 /// checkpoint even when a post-checkpoint `relay::cancel` overwrote
@@ -1003,13 +1235,14 @@ fn resolved_events_at_cutoff(
         return Ok(history);
     }
     let org_col = if column_exists(conn, "event_log", "org_id")? { "org_id" } else { "'default'" };
+    let hash_col = if column_exists(conn, "event_log", "entry_hash")? { "entry_hash" } else { "NULL" };
     let mut stmt = conn.prepare(&format!(
-        "SELECT seq, {org_col}, channel, payload, created_at FROM event_log \
+        "SELECT seq, {org_col}, channel, payload, created_at, {hash_col} FROM event_log \
          WHERE channel IN ( \
            'agent.approval.requested', 'agent.approval.resolved', 'relay.cancelled', \
            'agent.deliverable.revised', 'agent.deliverable.release_authorized', \
            'agent.deliverable.released', 'agent.deliverable.release_cancelled', \
-           'agent.deliverable.tampered' \
+           'agent.deliverable.tampered', 'agent.dispatch.transition' \
          ) ORDER BY seq"
     ))?;
     let rows = stmt.query_map([], |r| {
@@ -1019,17 +1252,19 @@ fn resolved_events_at_cutoff(
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
         ))
     })?;
     for row in rows {
-        let (seq, org_id, channel, payload_raw, created_at) = row?;
+        let (seq, org_id, channel, payload_raw, created_at, entry_hash) = row?;
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_raw) else { continue };
+        let at_or_before = match cutoff_seq {
+            Some(max_seq) => seq <= max_seq,
+            None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
+        };
+        let hash_verified = entry_hash.is_some();
         match channel.as_str() {
             "agent.approval.requested" => {
-                let at_or_before = match cutoff_seq {
-                    Some(max_seq) => seq <= max_seq,
-                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
-                };
                 if at_or_before
                     && let Some((approval_id, _)) = super::requested_approval_id_and_source(&payload)
                 {
@@ -1039,10 +1274,6 @@ fn resolved_events_at_cutoff(
             "agent.approval.resolved" => {
                 let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) else {
                     continue;
-                };
-                let at_or_before = match cutoff_seq {
-                    Some(max_seq) => seq <= max_seq,
-                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
                 };
                 if at_or_before {
                     let decision = payload
@@ -1077,18 +1308,59 @@ fn resolved_events_at_cutoff(
                     history.latest_relay_cancel_seq.insert(approval_id, seq);
                 }
             }
+            "agent.dispatch.transition" if at_or_before && hash_verified => {
+                let run_id = payload
+                    .get("run_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let attempt = payload.get("attempt").and_then(serde_json::Value::as_i64).filter(|a| *a >= 1);
+                if let (Some(rid), Some(att)) = (run_id.as_ref(), attempt) {
+                    history.run_transitions.entry(rid.clone()).or_default().push(RunTransitionPoint {
+                        seq,
+                        org_id: org_id.clone(),
+                        created_at: normalize_ts_utc(&created_at),
+                        attempt: att,
+                    });
+                }
+                if let Some(aid) = payload.get("approval_id").and_then(serde_json::Value::as_i64) {
+                    record_approval_transition(
+                        &mut history.approval_transitions,
+                        aid,
+                        org_id,
+                        run_id,
+                        attempt,
+                    );
+                }
+            }
             "agent.deliverable.revised"
             | "agent.deliverable.release_authorized"
             | "agent.deliverable.released"
             | "agent.deliverable.release_cancelled"
-            | "agent.deliverable.tampered"
-                if org_id == DEFAULT_ORG =>
-            {
-                let at_or_before = match cutoff_seq {
-                    Some(max_seq) => seq <= max_seq,
-                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
-                };
+            | "agent.deliverable.tampered" => {
                 if at_or_before
+                    && channel == "agent.deliverable.revised"
+                    && hash_verified
+                    && let Some(rid) = payload.get("revision_id").and_then(serde_json::Value::as_i64)
+                {
+                    let run_id = payload
+                        .get("run_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let attempt =
+                        payload.get("attempt").and_then(serde_json::Value::as_i64).filter(|a| *a >= 1);
+                    history.revised_bindings.entry(rid).or_insert(RevisedEventBinding {
+                        seq,
+                        org_id: org_id.clone(),
+                        run_id,
+                        attempt,
+                    });
+                }
+                if at_or_before
+                    && org_id == DEFAULT_ORG
                     && let Some(rid) = payload.get("revision_id").and_then(serde_json::Value::as_i64)
                 {
                     history.default_deliverable_stamps.insert(
@@ -1291,5 +1563,97 @@ mod tests {
         assert_eq!(n("oauth_tokens", Some("default"), "issued_at"), 2);
         assert_eq!(n("oauth_tokens", Some("org-b"), "issued_at"), 1);
         assert_eq!(n("oauth_tokens", Some("org-c"), "issued_at"), 0);
+    }
+
+    #[test]
+    fn revision_binding_precedence_and_contradiction_fail_closed() {
+        let ev_att1 = RevisedEventBinding {
+            seq: 10,
+            org_id: "default".into(),
+            run_id: Some("run-1".into()),
+            attempt: Some(1),
+        };
+        // Agreeing ledger event and stored columns -> Recorded(Some, Some).
+        assert_eq!(
+            resolve_artifact_recorded_binding(Some(&ev_att1), Some("run-1"), Some(1)),
+            ArtifactRecordedBinding::Recorded { run_id: Some("run-1".into()), attempt: Some(1) }
+        );
+        // Contradicted attempt between ledger event and stored column -> fails closed to None (never guesses).
+        assert_eq!(
+            resolve_artifact_recorded_binding(Some(&ev_att1), Some("run-1"), Some(2)),
+            ArtifactRecordedBinding::Recorded { run_id: None, attempt: None }
+        );
+        // Contradicted run_id -> fails closed to None.
+        assert_eq!(
+            resolve_artifact_recorded_binding(Some(&ev_att1), Some("run-other"), Some(1)),
+            ArtifactRecordedBinding::Recorded { run_id: None, attempt: None }
+        );
+        // Neither recorded anything -> Unrecorded (eligible for fallback).
+        assert_eq!(resolve_artifact_recorded_binding(None, None, None), ArtifactRecordedBinding::Unrecorded);
+
+        // Transition contradiction check: run-1 was attempt 1 at seq 5, resumed to attempt 2 at seq 20.
+        let mut transitions = BTreeMap::new();
+        transitions.insert(
+            "run-1".to_string(),
+            vec![
+                RunTransitionPoint {
+                    seq: 5,
+                    org_id: "default".into(),
+                    created_at: "2026-11-20T00:01:00Z".into(),
+                    attempt: 1,
+                },
+                RunTransitionPoint {
+                    seq: 20,
+                    org_id: "default".into(),
+                    created_at: "2026-11-20T00:05:00Z".into(),
+                    attempt: 2,
+                },
+            ],
+        );
+        // At seq 10 (before resume), claiming attempt 2 is contradicted; claiming attempt 1 is not.
+        assert!(attempt_contradicted_by_transitions(
+            &transitions,
+            "run-1",
+            "default",
+            Some(10),
+            "2026-11-20T00:02:00Z",
+            2
+        ));
+        assert!(!attempt_contradicted_by_transitions(
+            &transitions,
+            "run-1",
+            "default",
+            Some(10),
+            "2026-11-20T00:02:00Z",
+            1
+        ));
+        // At seq 25 (after resume), claiming attempt 2 is not contradicted.
+        assert!(!attempt_contradicted_by_transitions(
+            &transitions,
+            "run-1",
+            "default",
+            Some(25),
+            "2026-11-20T00:06:00Z",
+            2
+        ));
+
+        // Approval transition binding reconciliation.
+        let mut approval_tx = BTreeMap::new();
+        record_approval_transition(&mut approval_tx, 2, "default".into(), Some("run-1".into()), Some(1));
+        assert_eq!(
+            resolve_approval_transition_binding(&approval_tx[&2], Some("run-1".into())),
+            (Some("run-1".into()), Some(1))
+        );
+        // Contradicted approval row run_id -> (None, None).
+        assert_eq!(
+            resolve_approval_transition_binding(&approval_tx[&2], Some("run-other".into())),
+            (None, None)
+        );
+        // Second conflicting transition for same approval_id -> attempt becomes None.
+        record_approval_transition(&mut approval_tx, 2, "default".into(), Some("run-1".into()), Some(2));
+        assert_eq!(
+            resolve_approval_transition_binding(&approval_tx[&2], Some("run-1".into())),
+            (Some("run-1".into()), None)
+        );
     }
 }
