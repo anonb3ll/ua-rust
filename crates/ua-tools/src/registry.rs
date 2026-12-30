@@ -642,14 +642,29 @@ pub enum Spend<'a> {
 }
 
 impl SpawnedCallScope {
-    fn capture() -> Self {
-        Self::capture_with_cancel(CANCEL_SCOPE.try_with(Clone::clone).ok().flatten())
+    /// The scope for the task that runs a policy-reserved call's own handler.
+    ///
+    /// Any configured policy file reserves every call, so this is how a hub
+    /// with a policy runs a direct browser request. Such a request (`depth ==
+    /// 0`) keeps the `#3467` self-approval capability: the task runs that same
+    /// call and nothing else. A nested call (`depth > 0`) loses it here, as it
+    /// does in [`scope_handler_call`].
+    fn capture_for_call(depth: usize) -> Self {
+        let mut scope = Self::capture_with_cancel(CANCEL_SCOPE.try_with(Clone::clone).ok().flatten());
+        if depth == 0
+            && let Some(fence) = scope.ui_session.as_mut()
+        {
+            fence.direct_owner_dispatch_self_approve =
+                crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve);
+        }
+        scope
     }
 
     fn capture_with_cancel(cancel_scope: Option<CancelScope>) -> Self {
         // Spawned / deferred calls never inherit ephemeral browser-session
         // approval capabilities (`#3457` narrow `approval_resolve` or `#3467`
-        // direct owner `dispatch_task` self-approval).
+        // direct owner `dispatch_task` self-approval). The one exception is a
+        // direct call's own handler ([`Self::capture_for_call`]).
         let ui_session = crate::people::current_ui_session().map(|mut fence| {
             fence.narrow_approval_resolve = false;
             fence.direct_owner_dispatch_self_approve = false;
@@ -733,8 +748,9 @@ pub(crate) fn is_nested_call() -> bool {
 /// Scope `CALL_DEPTH` (`depth + 1`) around a tool handler, preserving the
 /// ephemeral `#3467` direct-browser self-approval capability at `depth == 0`
 /// (so both direct `approval_resolve` and `coordination_manage(action="needs_you")`
-/// see it) and stripping it for every nested call (`depth > 0`). Spawned tasks
-/// strip it separately in [`SpawnedCallScope::capture_with_cancel`].
+/// see it) and stripping it for every nested call (`depth > 0`). A call that
+/// runs in a spawned task follows the same rule in
+/// [`SpawnedCallScope::capture_for_call`]; a cancellable one always loses it.
 async fn scope_handler_call<F: Future>(depth: usize, fut: F) -> F::Output {
     let boxed = Box::pin(fut);
     if depth == 0 {
@@ -825,7 +841,7 @@ impl DeferredCall {
                 // so already-started work that can still commit continues to count
                 // against cooldowns and rate limits until it finishes.
                 let depth = current_call_depth();
-                let scope = SpawnedCallScope::capture();
+                let scope = SpawnedCallScope::capture_for_call(depth);
                 let hub_owned = hub.clone();
                 let caller_owned = caller.clone();
                 let tool_name = name.clone();
@@ -3900,8 +3916,9 @@ mod family_org_guards {
                 assert!(!hub.allows_tool(&caller, denied), "must not widen to {denied}");
             }
 
-            // 2. Spawned / deferred call scope strips `narrow_approval_resolve`.
-            let scope = super::SpawnedCallScope::capture();
+            // 2. Spawned / deferred call scope strips `narrow_approval_resolve`,
+            //    also for a direct call's own handler.
+            let scope = super::SpawnedCallScope::capture_for_call(0);
             let spawned_allows =
                 scope.run(None, async { hub.allows_tool(&caller, "approval_resolve") }).await;
             assert!(!spawned_allows, "spawned call must not inherit narrow_approval_resolve");
@@ -3954,14 +3971,21 @@ mod family_org_guards {
                 "top-level cookie scope carries direct_owner_dispatch_self_approve"
             );
 
-            // Spawned call scope strips direct_owner_dispatch_self_approve.
-            let scope = super::SpawnedCallScope::capture();
-            let spawned_cap = scope
-                .run(None, async {
-                    crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve)
-                })
-                .await;
-            assert!(!spawned_cap, "spawned call must strip direct_owner_dispatch_self_approve");
+            // The task that runs a direct call's own handler keeps the capability;
+            // a nested call's task and a cancellable call's task lose it.
+            for (scope, kept, case) in [
+                (super::SpawnedCallScope::capture_for_call(0), true, "direct call"),
+                (super::SpawnedCallScope::capture_for_call(1), false, "nested call"),
+                (super::SpawnedCallScope::capture_with_cancel(None), false, "cancellable call"),
+            ] {
+                let cap = scope
+                    .run(None, async {
+                        crate::people::current_ui_session()
+                            .is_some_and(|f| f.direct_owner_dispatch_self_approve)
+                    })
+                    .await;
+                assert_eq!(cap, kept, "{case}");
+            }
 
             // Direct depth-0 calls preserve it, while any nested call (`depth > 0`) loses it.
             let (direct_cap, nested_cap) = super::scope_handler_call(0, async {
