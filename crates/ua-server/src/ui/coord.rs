@@ -1,93 +1,12 @@
-//! Agents with their sessions, and messages. All read-only views over
-//! read-only tools.
+//! Messages. Read-only view over `message_list`.
 
 use askama::Template;
 use askama_web::WebTemplate;
 use axum::extract::Query;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{PageCtx, Ui, clip, int, list, non_empty, text};
-
-fn truthy(v: &Value, k: &str) -> bool {
-    match v.get(k) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-        _ => false,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Agents and sessions
-
-#[derive(Debug, Clone)]
-pub struct AgentRow {
-    pub label: String,
-    pub status: String,
-    pub kind: String,
-    pub host: String,
-    pub last_seen: String,
-    pub open_sessions: i64,
-    pub active_tasks: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionRow {
-    pub id: String,
-    pub agent: String,
-    pub kind: String,
-    pub status: String,
-    pub live: bool,
-    pub task_id: String,
-    pub task_title: String,
-    pub branch: String,
-    pub last_heartbeat_at: String,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "ui/agents.html")]
-pub struct AgentsPage {
-    pub page: PageCtx,
-    pub agents: Result<Vec<AgentRow>, String>,
-    pub sessions: Result<Vec<SessionRow>, String>,
-}
-
-pub async fn agents(ui: Ui) -> AgentsPage {
-    let agents = ui.read("agent_list", json!({})).await.map(|v| {
-        list(&v, "agents")
-            .iter()
-            .map(|a| AgentRow {
-                label: text(a, "label"),
-                status: text(a, "status"),
-                kind: text(a, "kind"),
-                host: text(a, "host"),
-                last_seen: text(a, "last_seen"),
-                open_sessions: int(a, "open_sessions"),
-                active_tasks: int(a, "active_tasks"),
-            })
-            .collect()
-    });
-    let sessions = ui.read("session_list", json!({ "status": "open", "limit": 200 })).await.map(|v| {
-        list(&v, "sessions")
-            .iter()
-            .map(|s| SessionRow {
-                id: text(s, "id"),
-                agent: text(s, "agent"),
-                kind: text(s, "kind"),
-                status: text(s, "status"),
-                live: truthy(s, "live"),
-                task_id: text(s, "task_id"),
-                task_title: text(s, "task_title"),
-                branch: text(s, "branch"),
-                last_heartbeat_at: text(s, "last_heartbeat_at"),
-            })
-            .collect()
-    });
-    AgentsPage { page: ui.page("agents", "Agents and sessions", None), agents, sessions }
-}
-
-// ---------------------------------------------------------------------------
-// Messages
 
 #[derive(Debug, Clone)]
 pub struct MessageRow {

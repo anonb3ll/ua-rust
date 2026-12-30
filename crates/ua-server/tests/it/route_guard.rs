@@ -168,7 +168,7 @@ const ROUTES: &[Row] = &[
     ("ui/mod.rs", "GET /ui/plans", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/plans/{id}", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/delegations/{id}", Retired, MOVED),
-    ("ui/mod.rs", "GET /ui/agents", RequestPermit, PAGE),
+    ("ui/mod.rs", "GET /ui/agents", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/messages", RequestPermit, PAGE),
     ("ui/mod.rs", "GET /ui/runs", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/runs/{id}", Retired, MOVED),

@@ -53,7 +53,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/plans", get(redirect_plans))
         .route("/ui/plans/{id}", get(redirect_plan_detail))
         .route("/ui/delegations/{id}", get(redirect_delegation_detail))
-        .route("/ui/agents", get(coord::agents))
+        .route("/ui/agents", get(redirect_agents))
         .route("/ui/messages", get(coord::messages))
         .route("/ui/runs", get(redirect_runs))
         .route("/ui/runs/{id}", get(redirect_run_detail))
@@ -178,6 +178,14 @@ async fn redirect_delegation_detail(headers: HeaderMap, Path(id): Path<i64>, uri
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/delegations/{id}?{q}"),
         _ => format!("/ui/app/delegations/{id}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_agents(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/agents?{q}"),
+        _ => "/ui/app/agents".to_string(),
     };
     redirect_to_app(&headers, loc)
 }
@@ -374,12 +382,10 @@ impl FromRequestParts<AppState> for Ui {
     }
 }
 
-/// What the strongest call of a page needs. Every action (a POST) writes, and
-/// so does the agents page, whose session list first closes the sessions that
-/// went stale. Every other page only reads.
+/// What the strongest call of a page needs. Every action (a POST) writes;
+/// every remaining classic page only reads.
 fn page_work(parts: &Parts) -> Work {
-    let writes = parts.method == Method::POST || parts.uri.path() == "/ui/agents";
-    if writes { Work::Write } else { Work::Read }
+    if parts.method == Method::POST { Work::Write } else { Work::Read }
 }
 
 impl Ui {

@@ -56,8 +56,7 @@ async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
     seed(&hub).await;
     let cookie = hub.sign_in("operator").await;
     let before = total(&hub);
-    // (Not /ui/agents: `session_list` reaps stale sessions, a write, so it is
-    // not read-only and its row is kept.)
+    // Remaining classic read-only page runs inside `page_reads`.
     for uri in PAGES {
         let resp = hub.send(get(uri, Some(&cookie), None)).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");

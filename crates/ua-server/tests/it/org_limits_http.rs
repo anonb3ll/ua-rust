@@ -392,7 +392,7 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
     ] {
         assert_limited(resp, "requests").await;
     }
-    for path in ["/ui/messages", "/ui/agents"] {
+    for path in ["/ui/messages"] {
         let resp = h.get(path).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
         assert!(resp.headers().contains_key(header::RETRY_AFTER), "{path}");
@@ -483,7 +483,6 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/api/tasks?completed_after=2026-01-01",
         "/api/board?include_cancelled=1",
         "/api/nodes",
-        "/ui/agents",
         "/ui/messages",
     ] {
         h.advance(1);
@@ -521,6 +520,7 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/plans",
         "/ui/plans/none",
         "/ui/delegations/1",
+        "/ui/agents",
         "/ui/memory",
         "/ui/memory?q=cache",
         "/ui/memory/1",

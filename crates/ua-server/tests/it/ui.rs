@@ -208,28 +208,26 @@ async fn every_page_renders_with_its_key_elements() {
         .await
         .unwrap();
 
-    let pages: Vec<(String, Vec<&str>)> = vec![
-        ("/ui/agents".into(), vec!["builder-1", "Open sessions", "live"]),
-        (
-            "/ui/messages".into(),
-            vec![
-                "hello from builder",
-                "unread",
-                "/login",
-                "href=\"/ui/app/work\"",
-                "href=\"/ui/app/plans\"",
-                "href=\"/ui/app/runs\"",
-                "href=\"/ui/app/routines\"",
-                "href=\"/ui/app/costs\"",
-                "href=\"/ui/app/memory\"",
-                "href=\"/ui/app/kg\"",
-                "href=\"/ui/app/computations\"",
-                "href=\"/ui/app/activity\"",
-                "href=\"/ui/app/sign-ins\"",
-                "OAuth sign-ins",
-            ],
-        ),
-    ];
+    let pages: Vec<(String, Vec<&str>)> = vec![(
+        "/ui/messages".into(),
+        vec![
+            "hello from builder",
+            "unread",
+            "/login",
+            "href=\"/ui/app/work\"",
+            "href=\"/ui/app/plans\"",
+            "href=\"/ui/app/agents\"",
+            "href=\"/ui/app/runs\"",
+            "href=\"/ui/app/routines\"",
+            "href=\"/ui/app/costs\"",
+            "href=\"/ui/app/memory\"",
+            "href=\"/ui/app/kg\"",
+            "href=\"/ui/app/computations\"",
+            "href=\"/ui/app/activity\"",
+            "href=\"/ui/app/sign-ins\"",
+            "OAuth sign-ins",
+        ],
+    )];
     for (uri, needles) in pages {
         let resp = send(&app, get(&uri, None)).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
@@ -272,8 +270,10 @@ async fn every_page_renders_with_its_key_elements() {
     assert_eq!(resp.headers()[header::LOCATION], "/ui/app/activity?channel_prefix=agent.memory.");
     let resp = send(&app, get("/ui/activity/stream", None)).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    // Legacy classic Runs, Routines, Costs, Knowledge Graph, and Computations routes redirect 302 to React /ui/app.
+    // Legacy classic Agents, Runs, Routines, Costs, Knowledge Graph, and Computations routes redirect 302 to React /ui/app.
     for (from, to) in [
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
         ("/ui/runs?agent=builder-1", "/ui/app/runs?agent=builder-1"),
         ("/ui/runs/run-1", "/ui/app/runs/run-1"),
         ("/ui/routines", "/ui/app/routines"),
@@ -451,6 +451,8 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
         ("/ui/delegations/17", "/ui/app/delegations/17"),
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
         ("/ui/memory", "/ui/app/memory"),
         ("/ui/memory?q=cache&tag=ops", "/ui/app/memory?q=cache&tag=ops"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
@@ -510,6 +512,8 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
         ("/ui/delegations/17", "/ui/app/delegations/17"),
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
         ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
         ("/ui/kg", "/ui/app/kg"),
@@ -613,10 +617,14 @@ async fn a_gated_ui_write_parks_and_says_so() {
 #[tokio::test]
 async fn profile_limits_show_as_section_errors() {
     let (app, _state) = app(config());
-    // The operator profile has no agent_list tool (while session_list is allowed).
-    let html = body_text(send(&app, get("/ui/agents", Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("agent_list is not available to your profile"), "{html}");
-    for (from, to) in [("/ui/work", "/ui/app/work"), ("/ui/plans", "/ui/app/plans")] {
+    // The operator profile has no message_list or agent_list tool.
+    let html = body_text(send(&app, get("/ui/messages", Some(OPERATOR_TOKEN))).await).await;
+    assert!(html.contains("message_list is not available to your profile"), "{html}");
+    let denied = send(&app, post_json("/api/tools/agent_list", Some(OPERATOR_TOKEN), json!({}))).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for (from, to) in
+        [("/ui/work", "/ui/app/work"), ("/ui/plans", "/ui/app/plans"), ("/ui/agents", "/ui/app/agents")]
+    {
         let resp = send(&app, get(from, Some(OPERATOR_TOKEN))).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
         assert_eq!(resp.headers()[header::LOCATION], to, "{from}");

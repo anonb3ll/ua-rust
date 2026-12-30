@@ -45,7 +45,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
 | Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | React plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
 | Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
-| Agents | `/ui/agents` | The roster with liveness and live sessions. |
+| Agents | `/ui/app/agents` | React unified per-agent roster with live sessions, current work, pending questions and approvals, last result, startability, and inline task assignment and messaging. Legacy `/ui/agents` answers `302 Found` to `/ui/app/agents` preserving query strings. |
 | Messages | `/ui/messages` | Messages, filtered by recipient and unread. |
 | Runs | `/ui/app/runs`, `/ui/app/runs/{id}` | React run list from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. Legacy `/ui/runs` and `/ui/runs/{id}` answer `302 Found` to them preserving query strings. |
 | Routines | `/ui/app/routines` | React routine list (`routine_list`) with each routine's trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. Legacy `/ui/routines` answers `302 Found` to it preserving query strings. |
@@ -166,8 +166,8 @@ UI prints JSON.
   a `Show all mail` toggle, replies restricted to messages the agent sent to the
   signed-in person, server-stamped `sender_kind` badges, and honest live-session
   vs mailbox-pull delivery notices, loaded lazily only when a panel is opened),
-  and SSE live refresh over `/api/events/stream` (classic `/ui/agents` remains
-  available as fallback).
+  and SSE live refresh over `/api/events/stream` (legacy `/ui/agents` answers
+  `302 Found` to `/ui/app/agents` preserving query strings).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
   expandable HTML-escaped bodies, trust levels, and task links (classic
@@ -231,15 +231,14 @@ UI prints JSON.
 
 Every Control Center navigation screen now has a React view under `/ui/app`;
 classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
-`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/runs`,
+`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/agents`, `/ui/runs`,
 `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
 `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph`,
 `/ui/computations`, `/ui/computations/{id}`, and `/ui/activity` answer
 `302 Found` to their `/ui/app` views (or `200 OK` with `HX-Redirect` and
 `Vary: HX-Request` when requested with `HX-Request: true`, so htmx-boosted
 links from remaining classic pages perform a full page load of the React app);
-classic `/ui/agents` and `/ui/messages` remain available as fallbacks until
-retired.
+classic `/ui/messages` remains available as fallback until retired.
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
