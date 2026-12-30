@@ -303,9 +303,14 @@ fn assert_limited_fields(envelope: &Value, resource: &str) {
 // ---------------------------------------------------------------------------
 // The shape of an answer.
 
-/// Text without what differs between two hubs: tokens and times.
+/// Text without what differs between two hubs: tokens, times and how many
+/// seconds old a card is.
 fn settled(text: &str) -> String {
-    text.split(['"', '>', '<']).filter(|w| w.len() < 40 && !w.contains("20")).collect::<Vec<_>>().join("|")
+    let mut before = "";
+    text.split(['"', '>', '<'])
+        .filter(|w| std::mem::replace(&mut before, w) != "age_s" && w.len() < 40 && !w.contains("20"))
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 #[tokio::test]
@@ -318,8 +323,8 @@ async fn limits_that_are_off_change_no_answer() {
             h.post("/api/tools/run_list", json!({ "limit": "x" })).await,
             h.get("/api/board").await,
             h.get("/api/nodes").await,
-            h.get("/ui/plans").await,
-            h.get("/ui/plans/none").await,
+            h.get("/ui/messages").await,
+            h.get("/ui/runs/none").await,
         ] {
             out.push((resp.status(), settled(&text_body(resp).await)));
         }
@@ -368,15 +373,17 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
     ] {
         assert_limited(resp, "requests").await;
     }
-    let resp = h.get("/ui/plans").await;
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(resp.headers().contains_key(header::RETRY_AFTER));
-    assert!(text_body(resp).await.contains("Try again later"));
+    for path in ["/ui/runs", "/ui/agents"] {
+        let resp = h.get(path).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(resp.headers().contains_key(header::RETRY_AFTER), "{path}");
+        assert!(text_body(resp).await.contains("Try again later"), "{path}");
+    }
     assert_eq!(h.count("tool_calls"), calls, "a refusal wrote a row");
 
     // A caller who is not let in never reaches a budget.
     let before = h.hub.org_limits_usage(&builder()).unwrap();
-    for path in ["/api/board", "/ui/plans", "/api/events/stream", "/api/nodes"] {
+    for path in ["/api/board", "/ui/runs", "/api/events/stream", "/api/nodes"] {
         let resp = h.send(get(path, None, None)).await;
         assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
         assert_ne!(resp.status(), StatusCode::OK, "{path}");
@@ -433,7 +440,7 @@ async fn limits_that_cannot_be_enforced_are_a_503() {
         assert!(!resp.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(text_body(resp).await, format!(r#"{{"error":"{ORGANIZATION_LIMITS_UNAVAILABLE}"}}"#));
     }
-    assert_eq!(h.get("/ui/plans").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h.get("/ui/runs").await.status(), StatusCode::SERVICE_UNAVAILABLE);
     let refused = h.tool("task_list", json!({})).await;
     assert_eq!(refused["result"]["structuredContent"]["error"], ORGANIZATION_LIMITS_UNAVAILABLE, "{refused}");
     // The operator can still look and decide.
@@ -452,14 +459,11 @@ async fn a_request_of_many_calls_is_charged_once() {
     let h = setup(&limits(1, 1));
     h.advance(3);
     h.post("/api/tools/task_add", json!({ "title": "demo" })).await;
-    let plan = json!({ "title": "p", "goal": "g", "steps": ["one"] });
-    h.post("/api/tools/plan_create", plan).await;
     h.drain().await;
     for path in [
         "/api/tasks?completed_after=2026-01-01",
         "/api/board?include_cancelled=1",
         "/api/nodes",
-        "/ui/plans",
         "/ui/agents",
         "/ui/messages",
         "/ui/runs",
@@ -486,14 +490,7 @@ async fn a_request_of_many_calls_is_charged_once() {
         assert_eq!(h.drain().await, 0, "{path} cost nothing");
     }
     // Pages of one thing, which is not there.
-    for path in [
-        "/ui/plans/none",
-        "/ui/delegations/1",
-        "/ui/runs/none",
-        "/ui/memory/1",
-        "/ui/kg/entities/none",
-        "/ui/computations/none",
-    ] {
+    for path in ["/ui/runs/none", "/ui/memory/1", "/ui/kg/entities/none", "/ui/computations/none"] {
         h.advance(1);
         let resp = h.get(path).await;
         assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
@@ -515,7 +512,18 @@ async fn a_request_of_many_calls_is_charged_once() {
     assert_eq!(h.drain().await, 0);
 
     // Redirects, the application shell and static files are not work.
-    for path in ["/ui", "/ui/work", "/ui/app", "/ui/static/ui.css", "/healthz", "/readyz", "/login"] {
+    for path in [
+        "/ui",
+        "/ui/work",
+        "/ui/plans",
+        "/ui/plans/none",
+        "/ui/delegations/1",
+        "/ui/app",
+        "/ui/static/ui.css",
+        "/healthz",
+        "/readyz",
+        "/login",
+    ] {
         assert_ne!(h.get(path).await.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
     }
 }
@@ -766,7 +774,7 @@ async fn an_unknown_or_suspended_organization_gets_no_budget_from_an_adapter() {
         for spend in [
             Spend::Call { name: "task_list", args: &args },
             Spend::Call { name: "task_add", args: &args },
-            Spend::Work { operation: "/ui/plans", work: Work::Read },
+            Spend::Work { operation: "/ui/runs", work: Work::Read },
             Spend::Work { operation: "tasks/get", work: Work::Read },
             Spend::Work { operation: "workflow_run", work: Work::Write },
         ] {

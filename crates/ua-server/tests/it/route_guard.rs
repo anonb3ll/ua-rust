@@ -28,7 +28,8 @@ enum Class {
     /// Health, sign-in, OAuth, static files, and webhooks that check their
     /// own signature.
     Unauthenticated,
-    /// Always the same refusal; runs nothing.
+    /// Always the same refusal, or a redirect to the page that replaced it;
+    /// runs nothing.
     Retired,
     /// Answers from configuration and the caller's own identity; runs no
     /// governed call.
@@ -47,6 +48,7 @@ const CONTROL_CALL: &str = "one call the admission table exempts, so people can 
 const ONE_CALL: &str = "one governed call";
 const PAGE: &str = "the page extractor takes one permit for every call of the page";
 const ACTION: &str = "the page extractor takes one write permit for the action";
+const MOVED: &str = "redirects to the application page that replaced it; reads no data";
 const GONE: &str = "answers that the feature is gone or not built";
 const SIGNED: &str = "the sender's signature is checked here; what it starts goes through the registry";
 
@@ -155,13 +157,13 @@ const ROUTES: &[Row] = &[
     ("ui/mod.rs", "GET /ui/app", Unauthenticated, STATIC),
     ("ui/mod.rs", "GET /ui/app/", Unauthenticated, STATIC),
     ("ui/mod.rs", "GET /ui/app/{*path}", Unauthenticated, STATIC),
-    ("ui/mod.rs", "GET /ui/inbox", Unauthenticated, STATIC),
-    ("ui/mod.rs", "GET /ui/approvals/{id}", Unauthenticated, STATIC),
-    ("ui/mod.rs", "GET /ui/work", Unauthenticated, STATIC),
-    ("ui/mod.rs", "GET /ui/tasks/{id}", Unauthenticated, STATIC),
-    ("ui/mod.rs", "GET /ui/plans", RequestPermit, PAGE),
-    ("ui/mod.rs", "GET /ui/plans/{id}", RequestPermit, PAGE),
-    ("ui/mod.rs", "GET /ui/delegations/{id}", RequestPermit, PAGE),
+    ("ui/mod.rs", "GET /ui/inbox", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/approvals/{id}", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/work", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/tasks/{id}", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/plans", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/plans/{id}", Retired, MOVED),
+    ("ui/mod.rs", "GET /ui/delegations/{id}", Retired, MOVED),
     ("ui/mod.rs", "GET /ui/agents", RequestPermit, PAGE),
     ("ui/mod.rs", "GET /ui/messages", RequestPermit, PAGE),
     ("ui/mod.rs", "GET /ui/runs", RequestPermit, PAGE),
