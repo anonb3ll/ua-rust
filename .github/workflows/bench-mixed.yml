@@ -6,7 +6,7 @@ name: bench-mixed
 # Manual only. Wall-clock numbers compare two builds on the same runner, never
 # across runners, so this is not a required check and never runs on a push or
 # a pull request. The repeatable part (VM-work bounds on the hot reads) is a
-# normal test, crates/ua-server/tests/hot_query_work.rs, which `ci` runs.
+# normal test, crates/ua-server/tests/it/hot_query_work.rs, which `ci` runs.
 #
 # With `baseline_ref`, each tier job builds and runs that ref first and then
 # the dispatched ref on the same runner, and appends a comparison table to the
