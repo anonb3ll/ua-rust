@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { fetchSession, profileCapabilityHint, sessionHasCapability } from "./api";
 import { CopyPrompt } from "./CopyPrompt";
 import { acceptTaskReview, needsYouKey, sendBackTaskReview } from "./needsYou";
 import { NodeRunAnswer } from "./NodeRunAnswer";
@@ -87,6 +88,27 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
   const comments = useQuery(commentsQuery(id));
   const deps = useQuery(dependenciesQuery(id));
   const blocks = useQuery(blocksQuery(id));
+  const sessionQuery = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+    staleTime: 60_000,
+  });
+  const canUpdateTask = sessionHasCapability(sessionQuery.data, "task_update");
+  const canAcceptReview = sessionHasCapability(sessionQuery.data, "task_review_accept");
+  const canSendBackReview = sessionHasCapability(sessionQuery.data, "task_review_send_back");
+  const updateProfileHint = !canUpdateTask
+    ? profileCapabilityHint(sessionQuery.data, "updating tasks", ["task_update"])
+    : null;
+  const reviewProfileHint =
+    !canAcceptReview || !canSendBackReview
+      ? profileCapabilityHint(
+          sessionQuery.data,
+          [!canAcceptReview ? "Accept" : null, !canSendBackReview ? "Send back" : null]
+            .filter(Boolean)
+            .join(" and "),
+          ["task_update"],
+        )
+      : null;
   const task = detail.data?.task;
 
   const [editDraft, setEditDraft] = useState<TaskEditDraft | null>(null);
@@ -329,7 +351,8 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={acceptMutation.isPending || sendBackMutation.isPending}
+                disabled={acceptMutation.isPending || sendBackMutation.isPending || !canAcceptReview}
+                title={!canAcceptReview ? (reviewProfileHint ?? undefined) : undefined}
                 onClick={() =>
                   acceptMutation.mutate({
                     task_id: task.id,
@@ -343,7 +366,8 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
               <button
                 type="button"
                 className="btn"
-                disabled={acceptMutation.isPending || sendBackMutation.isPending}
+                disabled={acceptMutation.isPending || sendBackMutation.isPending || !canSendBackReview}
+                title={!canSendBackReview ? (reviewProfileHint ?? undefined) : undefined}
                 onClick={() => {
                   setSendBackOpen((v) => !v);
                   setSendBackError(null);
@@ -352,7 +376,12 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
                 Send back
               </button>
             </div>
-            {sendBackOpen && (
+            {reviewProfileHint && (
+              <p data-slot="review-profile-note" className="mt-2 text-xs text-warn">
+                {reviewProfileHint}
+              </p>
+            )}
+            {sendBackOpen && canSendBackReview && (
               <form
                 className="mt-3 grid gap-2"
                 onSubmit={(e) => {
@@ -639,8 +668,18 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
                   </p>
                 )}
                 <Problem error={editMutation.error} />
+                {updateProfileHint && (
+                  <p data-slot="task-update-profile-note" className="text-xs text-warn">
+                    {updateProfileHint}
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center gap-3">
-                  <button type="submit" className="btn btn-primary" disabled={editMutation.isPending}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={editMutation.isPending || !canUpdateTask}
+                    title={updateProfileHint ?? undefined}
+                  >
                     {editMutation.isPending ? "Saving…" : "Save changes"}
                   </button>
                   {editNotice && (
@@ -678,7 +717,17 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
                 />
               </label>
               <Problem error={noteMutation.error} />
-              <button type="submit" className="btn" disabled={noteMutation.isPending || !noteDraft.trim()}>
+              {updateProfileHint && (
+                <p data-slot="task-note-profile-note" className="text-xs text-warn">
+                  {updateProfileHint}
+                </p>
+              )}
+              <button
+                type="submit"
+                className="btn"
+                disabled={noteMutation.isPending || !noteDraft.trim() || !canUpdateTask}
+                title={updateProfileHint ?? undefined}
+              >
                 {noteMutation.isPending ? "Appending…" : "Append note"}
               </button>
             </form>

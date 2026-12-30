@@ -1600,20 +1600,86 @@ pub fn commit_switch(
     Ok(Fenced::Issued(Some((raw, m))))
 }
 
-/// `GET /api/session`: the caller's identity and, for a cookie session, its
-/// organization, its CSRF token and the header to send it in, and the
-/// organizations the person may switch to (their own memberships only).
+/// Effective profile name and Control Center action capabilities for `caller`
+/// (`GET /api/session`), computed from the same effective-profile resolver the
+/// tool registry uses so pages can warn before a click when a profile lacks a
+/// tool or manager action.
+fn session_profile_capabilities(hub: &ua_tools::Hub, caller: &ua_core::Caller) -> (String, Value) {
+    if !caller.enforce_profile {
+        return (
+            caller.profile.as_str().to_string(),
+            json!({
+                "dispatch_task": true,
+                "dispatch_cancel": true,
+                "task_add": true,
+                "task_update": true,
+                "message_send": true,
+                "task_review_accept": true,
+                "task_review_send_back": true,
+            }),
+        );
+    }
+    match ua_tools::registry::resolve_effective(hub, caller) {
+        ua_tools::registry::EffectiveProfile::Resolved { caller: eff, resolved, .. } => {
+            let universe = hub.profile_catalog().universe();
+            let can_update = resolved.allows_tool("task_update");
+            (
+                eff.profile.as_str().to_string(),
+                json!({
+                    "dispatch_task": resolved.allows_tool("dispatch_task"),
+                    "dispatch_cancel": resolved.allows_tool("dispatch_cancel"),
+                    "task_add": resolved.allows_tool("task_add"),
+                    "task_update": can_update,
+                    "message_send": resolved.allows_tool("message_send"),
+                    "task_review_accept": can_update
+                        && resolved.allows_action("coordination_manage", "task_review_accept", universe),
+                    "task_review_send_back": can_update
+                        && resolved.allows_action("coordination_manage", "task_review_send_back", universe),
+                }),
+            )
+        }
+        ua_tools::registry::EffectiveProfile::UnknownProfile(_)
+        | ua_tools::registry::EffectiveProfile::PolicyUnavailable(_) => (
+            caller.profile.as_str().to_string(),
+            json!({
+                "dispatch_task": false,
+                "dispatch_cancel": false,
+                "task_add": false,
+                "task_update": false,
+                "message_send": false,
+                "task_review_accept": false,
+                "task_review_send_back": false,
+            }),
+        ),
+    }
+}
+
+/// `GET /api/session`: the caller's identity, effective profile capabilities,
+/// and, for a cookie session, its organization, its CSRF token and the header
+/// to send it in, and the organizations the person may switch to (their own
+/// memberships only).
 async fn api_session(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
+    headers: HeaderMap,
     session: Option<Extension<UiSession>>,
 ) -> Json<Value> {
+    let caller = crate::auth::caller_for(
+        &state,
+        &id,
+        crate::auth::session_key(&headers),
+        ua_core::identity::Transport::Http,
+    );
+    let (profile_name, ui_capabilities) = session_profile_capabilities(&state.hub, &caller);
     let mut v = json!({
         "identity": id.label,
         "kind": id.kind,
         "verified": id.verified,
         "auth": if session.is_some() { "cookie" } else if id.verified { "bearer" } else { "none" },
         "csrf_header": "X-CSRF-Token",
+        "profile": profile_name,
+        "enforce_profile": caller.enforce_profile,
+        "ui_capabilities": ui_capabilities,
     });
     if let Some(Extension(s)) = session {
         v["csrf_token"] = json!(s.csrf_token);

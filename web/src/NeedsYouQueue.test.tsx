@@ -465,3 +465,73 @@ it("shows non-empty, empty, and refused node receipt answers directly in NeedsYo
   fireEvent.click(within(cardRefused).getByRole("button", { name: "Accept" }));
   expect(await screen.findByText(/Accepted task #83/)).toBeTruthy();
 });
+
+it("disables Accept and Send back with a pre-click profile hint when the session profile lacks review capabilities (#3483)", async () => {
+  const actions: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/session") {
+        return Response.json({
+          identity: "operator",
+          kind: "human",
+          verified: true,
+          auth: "cookie",
+          org_id: "default",
+          hub_owner: true,
+          csrf_token: "csrf-op-1",
+          profile: "operator",
+          enforce_profile: true,
+          ui_capabilities: {
+            dispatch_task: false,
+            dispatch_cancel: true,
+            task_add: false,
+            task_update: false,
+            message_send: false,
+            task_review_accept: false,
+            task_review_send_back: false,
+          },
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { action: string };
+      actions.push(body.action);
+      return Response.json({
+        rows: [
+          {
+            kind: "task",
+            id: 88,
+            title: "Review awaiting coordinator profile",
+            from: "builder-1",
+            why: "review of finished run run-88-r1",
+            created_at: "2026-12-30T10:00:00Z",
+            link: "/ui/app/work?task=88",
+            status: "waiting_review",
+            waiting_review_run_id: "run-88-r1",
+            review_generation: 1,
+            reviewer_label: "operator",
+          },
+        ],
+        total: 1,
+        complete: true,
+        sources: { tasks: { total: 1, shown: 1 } },
+      });
+    }),
+  );
+
+  show();
+  const acceptBtn = (await screen.findByRole("button", { name: "Accept" })) as HTMLButtonElement;
+  const sendBackBtn = screen.getByRole("button", { name: "Send back" }) as HTMLButtonElement;
+  await waitFor(() => {
+    expect(acceptBtn.disabled).toBe(true);
+    expect(sendBackBtn.disabled).toBe(true);
+  });
+  const note = document.querySelector('[data-slot="review-profile-note"]');
+  expect(note?.textContent).toContain("operator");
+  expect(note?.textContent).toContain("task_update");
+  expect(note?.textContent).toContain('[profiles] operator = "coordinator"');
+
+  fireEvent.click(acceptBtn);
+  fireEvent.click(sendBackBtn);
+  expect(actions.includes("task_review_accept")).toBe(false);
+  expect(actions.includes("task_review_send_back")).toBe(false);
+});
