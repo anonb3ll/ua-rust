@@ -35,6 +35,7 @@ export function DispatchPreview({ approval }: { approval: DispatchApproval }) {
 
   const reviewOnFinish = p.review_on_finish === true;
   const reviewerLabel = present(p.reviewer_label) ? p.reviewer_label.trim() : null;
+  const cwdRealpath = present(p.cwd_realpath) ? p.cwd_realpath.trim() : null;
 
   return (
     <section aria-label="Node dispatch" className="min-w-0 rounded-md border border-line p-4 text-sm">
@@ -52,6 +53,12 @@ export function DispatchPreview({ approval }: { approval: DispatchApproval }) {
         <dd>{backend}</dd>
         <dt>Working directory</dt>
         <dd className="font-mono whitespace-pre-wrap">{node_cwd}</dd>
+        {cwdRealpath && cwdRealpath !== node_cwd.trim() && (
+          <>
+            <dt>Resolved path</dt>
+            <dd className="font-mono whitespace-pre-wrap">{cwdRealpath}</dd>
+          </>
+        )}
         <dt>Time limit</dt>
         <dd>{node_timeout_s} s</dd>
         {reviewOnFinish && (

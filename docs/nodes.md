@@ -158,9 +158,9 @@ model, refusal reasons and tool set are in
 
 ### Dispatch runs routed to a node
 
-`dispatch_task` with `node` (plus optional `backend` and `node_timeout_s`)
-routes a run to a node of the run's agent instead of starting a local
-harness. See [dispatch](dispatch.md#routing-a-run-to-a-node).
+`dispatch_task` with `node` (plus optional `backend`, `node_cwd` and
+`node_timeout_s`) routes a run to a node of the run's agent instead of
+starting a local harness. See [dispatch](dispatch.md#routing-a-run-to-a-node).
 
 ## The sweep
 

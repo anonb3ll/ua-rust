@@ -1872,6 +1872,7 @@ it("completes the two-step Start flow: parks, shows stored DispatchPreview, reso
     agent: "builder-1",
     node: "worker-node",
     backend: "agy",
+    node_cwd: "/srv/work/repo/.worktrees/task-42",
     review_on_finish: true,
   });
   expect(dispatches[1]!.args).toEqual(dispatches[0]!.args);
@@ -2770,4 +2771,207 @@ it("disables card Start, Assign task, and Message buttons while Start is in flig
     expect(messageBtn.disabled).toBe(false);
     expect(startBtn.disabled).toBe(false);
   });
+});
+
+it("lets the owner pick a reported repo or root for a task with no worktree_path, filters symlink escapes, shows replacement notice, and fails closed on summary detail (#3482)", async () => {
+  sessionReply = ownerStartSession();
+  let calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+  let dispatchCount = 0;
+
+  const nodeWithRepos = {
+    node: "worker-node",
+    agent: "builder-1",
+    status: "live",
+    live: true,
+    detail: "full",
+    backends: ["agy", "codex"],
+    worktree_roots: ["/srv/work"],
+    repos: [
+      {
+        name: "ua-rust",
+        path: "/srv/work/ua-rust",
+        realpath: "/srv/work/ua-rust",
+        root: "/srv/work",
+        root_realpath: "/srv/work",
+      },
+      {
+        name: "escaped-link",
+        path: "/srv/work/escaped-link",
+        realpath: "/etc/secret",
+        root: "/srv/work",
+        root_realpath: "/srv/work",
+      },
+    ],
+  };
+
+  // 1. Task with worktree_path: null -> pick reported repo ua-rust -> passes node_cwd, previews, starts.
+  answer = (tool, args) => {
+    calls.push({ tool, args });
+    if (tool === "node_list") {
+      return [200, { nodes: [nodeWithRepos] }];
+    }
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            { id: 77, title: "Created in Control Center", status: "open", worktree_path: null },
+            {
+              id: 78,
+              title: "Has existing folder",
+              status: "open",
+              worktree_path: "/srv/work/old-wt",
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "77") {
+      return [
+        200,
+        {
+          task: {
+            id: 77,
+            title: "Created in Control Center",
+            status: "open",
+            worktree_path: null,
+          },
+        },
+      ];
+    }
+    if (tool === "dispatch_task") {
+      dispatchCount += 1;
+      if (dispatchCount === 1) {
+        return [202, { ok: false, error: "approval_required", approval_id: 201, status: "pending" }];
+      }
+      return [
+        200,
+        {
+          ok: true,
+          run_id: "run-77-201",
+          state: "launched",
+          node: "worker-node",
+          backend: "agy",
+          cwd: "/srv/work/ua-rust",
+          task_id: 77,
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  customFetch = (url) => {
+    if (url === "/api/approvals/201") {
+      return Promise.resolve(
+        Response.json(
+          makeParkedDispatchApproval(201, {
+            payload: {
+              task_id: 77,
+              run_id: "run-77-201",
+              node_cwd: "/srv/work/ua-rust",
+              cwd_realpath: "/srv/work/ua-rust",
+            },
+          }),
+        ),
+      );
+    }
+    if (url === "/api/action/approval") {
+      return Promise.resolve(Response.json({ ok: true, id: 201, status: "approved" }));
+    }
+    return null;
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+  const panel = await within(card).findByRole("region", { name: "Start builder-1" });
+
+  // Wait for open tasks to load, pick task #77 (no worktree_path).
+  const taskSelect = within(panel).getByLabelText("Task") as HTMLSelectElement;
+  await waitFor(() => {
+    expect(Array.from(taskSelect.options).some((o) => o.value === "77")).toBe(true);
+  });
+  fireEvent.change(taskSelect, { target: { value: "77" } });
+  fireEvent.change(within(panel).getByLabelText("Backend"), { target: { value: "agy" } });
+
+  // Folder <select> offers ua-rust and Root — /srv/work, and NEVER offers escaped-link.
+  const folderSelect = within(panel).getByLabelText("Folder") as HTMLSelectElement;
+  const optionValues = Array.from(folderSelect.options).map((o) => o.value);
+  expect(optionValues).toContain("/srv/work/ua-rust");
+  expect(optionValues).toContain("/srv/work");
+  expect(optionValues).not.toContain("/srv/work/escaped-link");
+
+  // Also verify picking task #78 (existing folder /srv/work/old-wt) pre-selects it and switching
+  // to /srv/work/ua-rust displays the replacement note before previewing.
+  fireEvent.change(taskSelect, { target: { value: "78" } });
+  expect(folderSelect.value).toBe("/srv/work/old-wt");
+  fireEvent.change(folderSelect, { target: { value: "/srv/work/ua-rust" } });
+  const replaceNote = within(panel).getByRole("note");
+  expect(replaceNote.textContent).toContain("/srv/work/old-wt");
+  expect(replaceNote.textContent).toContain("/srv/work/ua-rust");
+
+  // Switch back to task #77 (worktree_path: null), pick /srv/work/ua-rust, preview, and confirm.
+  fireEvent.change(taskSelect, { target: { value: "77" } });
+  expect(folderSelect.value).toBe("");
+  fireEvent.change(folderSelect, { target: { value: "/srv/work/ua-rust" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
+
+  const preview = await within(panel).findByRole("region", { name: "Node dispatch" });
+  expect(preview.textContent).toContain("/srv/work/ua-rust");
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
+  await within(panel).findByRole("status", { name: "Started builder-1" });
+
+  const dispatches = calls.filter((c) => c.tool === "dispatch_task");
+  expect(dispatches).toHaveLength(2);
+  expect(dispatches[0]!.args).toEqual({
+    task_id: 77,
+    agent: "builder-1",
+    node: "worker-node",
+    backend: "agy",
+    node_cwd: "/srv/work/ua-rust",
+    review_on_finish: true,
+  });
+  expect(dispatches[1]!.args).toEqual(dispatches[0]!.args);
+  cleanup();
+
+  // 2. Summary-only node_list fails closed when task has no worktree_path (no options offered).
+  calls = [];
+  answer = (tool, args) => {
+    calls.push({ tool, args });
+    if (tool === "node_list") {
+      return [
+        200,
+        {
+          nodes: [
+            {
+              node: "worker-node",
+              agent: "builder-1",
+              status: "live",
+              live: true,
+              detail: "summary",
+              backends: ["agy"],
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "platform_object_get" && args.kind === "task") {
+      return [200, { task: { id: 77, title: "No folder", status: "open", worktree_path: null } }];
+    }
+    return startBaseAnswer(tool, args);
+  };
+  customFetch = () => null;
+
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card2).getByRole("button", { name: "Start" }));
+  const panel2 = await within(card2).findByRole("region", { name: "Start builder-1" });
+  const folderSelect2 = within(panel2).getByLabelText("Folder") as HTMLSelectElement;
+  expect(folderSelect2.disabled).toBe(true);
+  fireEvent.change(within(panel2).getByLabelText("Or task #"), { target: { value: "77" } });
+  fireEvent.click(within(panel2).getByRole("button", { name: "Preview start" }));
+  const alertSummary = await within(panel2).findByRole("alert");
+  expect(alertSummary.textContent).toContain("no valid absolute working directory");
+  expect(calls.some((c) => c.tool === "dispatch_task")).toBe(false);
 });

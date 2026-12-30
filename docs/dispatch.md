@@ -331,10 +331,35 @@ hand it over on standard input to a CLI that reads it there: `stdin =
 
 `dispatch_task` with `node` sends the run to a registered remote node instead
 of starting a local harness. The node must belong to the run's `agent`.
-`backend` defaults to the first backend the node advertises. The working
-directory on the node is the task's worktree when it lies under one of the
-node's roots, else the node's first existing root. The approval also binds
-`node`, `backend`, `node_cwd` and `node_timeout_s`.
+`backend` defaults to the first backend the node advertises.
+
+The working directory on the node can be chosen explicitly with `node_cwd`
+(only with `node`):
+
+- When `node_cwd` is supplied, it must be an absolute, `..`-free, NUL-free
+  POSIX path inside one of the node's reported existing `worktree_roots`
+  (failing closed with `invalid_argument` if outside roots, never falling back
+  to a generic root).
+- When `node_cwd` matches a repo reported by the node (`path` or `realpath`),
+  the hub verifies `repo.realpath` lies inside `repo.root_realpath` and the
+  node's existing roots (refusing root-escaping symlinks) and binds
+  `cwd_realpath` into the approval payload and node work item so the node
+  enforces checkout identity on launch (`cwd_realpath_changed`).
+- For any other in-root path (such as a `.worktrees/<task>` subpath or a
+  root itself), no `cwd_realpath` is bound; the node's own root check on the
+  resolved path (`cwd_outside_worktree_roots`) is the guard against symlinks
+  pointing outside the root.
+- When `node_cwd` is approved and the dispatch executes, `tasks.worktree_path`
+  is updated in the same approval-consuming transaction (never while parking a
+  pending approval, and never on `dispatch_resume`).
+- When `node_cwd` is omitted, existing resolution is preserved: the task's
+  `worktree_path` when it lies under one of the node's existing roots, else
+  the node's first existing root (with no `cwd_realpath` and no rewrite of
+  `tasks.worktree_path`).
+
+The approval binds `node`, `backend`, `node_cwd`, optional `cwd_realpath` and
+`node_timeout_s`. Changing `node_cwd` or `cwd_realpath` invalidates a prior
+approved pass (`approval_binding_changed`).
 
 The run is launched as one node work item and records
 `evidence_ref = node:<node>:<item>`. Only that item moves or closes the run:

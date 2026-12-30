@@ -1907,3 +1907,48 @@ async fn pre_migration_dispatch_receipt_hash_survives_v8_schema_part() {
     assert_eq!(got["run"]["task_run_index"], 1);
     assert_eq!(got["run"]["task_run_count"], 1);
 }
+
+#[tokio::test]
+async fn archived_in_flight_task_unarchives_on_enter_waiting_review_and_reaches_needs_you() {
+    let h = H::new();
+    h.register_node().await;
+    let op = h.operator_person();
+
+    let tid = h.routed_task("Archived while in flight", None, json!({})).await;
+    let args = json!({ "task_id": tid, "agent": "builder-1", "node": NODE, "review_on_finish": true });
+    let aid = match h.err(&op, "dispatch_task", args.clone()).await {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    h.ok(&h.co_owner(), "approval_resolve", json!({ "id": aid, "decision": "approve" })).await;
+    let launched = h.ok(&op, "dispatch_task", args).await;
+    let run_id = launched["run_id"].as_str().unwrap().to_string();
+    let item_id = launched["item_id"].as_str().unwrap().to_string();
+    h.ok(&agent("builder-1"), "node_claim", json!({ "node": NODE })).await;
+
+    // Agent archives the task while the review_on_finish run is still InFlight.
+    h.ok(&agent("builder-1"), "task_update", json!({ "id": tid, "archived": true })).await;
+    assert!(h.scalar_opt_str(&format!("SELECT archived_at FROM tasks WHERE id = {tid}")).is_some());
+
+    // When the run finishes, enter_waiting_review clears archived_at so the review reaches needs_you.
+    h.ok(
+        &agent("builder-1"),
+        "node_receipt",
+        json!({ "node": NODE, "item_id": item_id, "receipt": { "status": "finished", "attempt": 1 } }),
+    )
+    .await;
+    assert_eq!(h.scalar_str(&format!("SELECT status FROM tasks WHERE id = {tid}")), "waiting_review");
+    assert!(
+        h.scalar_opt_str(&format!("SELECT archived_at FROM tasks WHERE id = {tid}")).is_none(),
+        "enter_waiting_review must clear archived_at so the review is not hidden from needs_you"
+    );
+
+    let q = h.manage(&op, "needs_you", json!({})).await.unwrap();
+    let row = q["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "task" && r["id"] == tid)
+        .expect("unarchived pending review must appear in needs_you");
+    assert_eq!(row["waiting_review_run_id"], run_id);
+}

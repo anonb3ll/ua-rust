@@ -434,7 +434,6 @@ pub(crate) fn require_completion(tx: &rusqlite::Connection, org: &str, id: i64, 
     Ok(())
 }
 
-/// The task must still be eligible to close at the reviewed revision.
 fn owner_review_conflict(
     task_id: i64,
     hold: ua_store::task_review::ReviewHold,
@@ -456,6 +455,7 @@ fn owner_review_conflict(
     }
 }
 
+/// The task must still be eligible to close at the reviewed revision.
 pub(crate) fn check_release_completion(
     conn: &rusqlite::Connection,
     org: &str,
