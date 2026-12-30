@@ -788,7 +788,7 @@ fn assemble_bundle_files(
     //    policy `document` and deriving `sod_tools` from it — never hard-coded).
     //    The revision in force at any instant comes from the policy timeline:
     //    hash-verified `agent.config.revision` events first.
-    let positions = ledger_positions(conn, ledger_data.window_seqs.1)?;
+    let positions = ledger_positions(conn)?;
     let all_policy_revisions = load_policy_revisions_up_to(
         conn,
         &ledger_data.cutoff_ts,
@@ -869,6 +869,66 @@ fn assemble_bundle_files(
             }
         }
     }
+    // `#3475`: derive attempt bindings strictly from clear, hash-verified
+    // events inside this bundle's exported window so exporter and verifier
+    // share exact event and precedence parity (respecting both window lower
+    // bound and redaction).
+    let mut bundle_bindings = BundleAttemptBindings::default();
+    for (ev_pos, ev) in ledger_data.events.iter().enumerate() {
+        if ev.redacted || ev.entry_hash.is_none() {
+            continue;
+        }
+        let Ok(p) = parse_strict_json(&ev.payload) else { continue };
+        match ev.channel.as_str() {
+            "agent.deliverable.revised" => {
+                if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
+                    let run_id = p
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let attempt = p.get("attempt").and_then(Value::as_i64).filter(|a| *a >= 1);
+                    bundle_bindings.revised_bindings.entry(rid).or_default().push(RevisedEventBinding {
+                        seq: ev_pos as i64,
+                        org_id: ev.org_id.clone(),
+                        run_id,
+                        attempt,
+                    });
+                }
+            }
+            "agent.dispatch.transition" => {
+                let run_id = p
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let attempt = p.get("attempt").and_then(Value::as_i64).filter(|a| *a >= 1);
+                if let (Some(rid), Some(att)) = (run_id.as_ref(), attempt) {
+                    bundle_bindings.run_transitions.entry(rid.clone()).or_default().push(
+                        RunTransitionPoint {
+                            seq: ev_pos as i64,
+                            org_id: ev.org_id.clone(),
+                            created_at: normalize_ts_utc(&ev.created_at),
+                            attempt: att,
+                        },
+                    );
+                }
+                if let Some(aid) = p.get("approval_id").and_then(Value::as_i64) {
+                    record_approval_transition(
+                        &mut bundle_bindings.approval_transitions,
+                        aid,
+                        ev.org_id.clone(),
+                        run_id,
+                        attempt,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     let (artifacts, covers_by_raw_approval) = collect_artifacts(
         conn,
         &ArtifactInputs {
@@ -876,6 +936,7 @@ fn assemble_bundle_files(
             org_id: checkpoint.org_id.as_deref(),
             window_seqs: ledger_data.window_seqs,
             positions: &positions,
+            bundle_bindings: &bundle_bindings,
             policy_revisions: &all_policy_revisions,
             history: &history,
             releases: &releases,
@@ -899,7 +960,7 @@ fn assemble_bundle_files(
         ledger_data.window_seqs.1,
         format_str,
         &approval_event_refs,
-        &positions,
+        &bundle_bindings,
         &timeline,
         &all_policy_revisions,
         &covers_by_raw_approval,
@@ -1273,6 +1334,7 @@ struct ArtifactInputs<'a> {
     /// inclusive head).
     window_seqs: (i64, i64),
     positions: &'a LedgerPositions,
+    bundle_bindings: &'a BundleAttemptBindings,
     policy_revisions: &'a [PolicyRevisionRecord],
     history: &'a ApprovalHistory,
     releases: &'a [ReleaseEvent],
@@ -1859,28 +1921,31 @@ struct LedgerPositions {
     /// Revision id -> `seq`s of its other deliverable rows that name it:
     /// release authorized, released, release cancelled, tampered.
     releases: HashMap<i64, Vec<i64>>,
-    /// Hash-verified `agent.deliverable.revised` bindings at or before
-    /// `head_seq`, keyed by `revision_id` (`#3475`).
-    revised_bindings: BTreeMap<i64, RevisedEventBinding>,
-    /// Hash-verified `agent.dispatch.transition` bindings at or before
-    /// `head_seq` citing an `approval_id` (`#3475`).
+}
+
+/// Clear, hash-verified attempt bindings derived strictly from this bundle's
+/// exported `ledger/events.jsonl` window (`#3475`).
+#[derive(Default)]
+struct BundleAttemptBindings {
+    /// Revision id -> hash-verified `agent.deliverable.revised` bindings in
+    /// ascending bundle event order (`seq` holds the bundle event index).
+    revised_bindings: BTreeMap<i64, Vec<RevisedEventBinding>>,
+    /// Approval id -> unanimous hash-verified `agent.dispatch.transition`
+    /// binding citing `approval_id`.
     approval_transitions: BTreeMap<i64, ApprovalTransitionBinding>,
-    /// Hash-verified `agent.dispatch.transition` attempt points at or before
-    /// `head_seq`, keyed by `run_id`, ordered by `seq` ascending (`#3475`).
+    /// Run id -> hash-verified `agent.dispatch.transition` attempt points in
+    /// ascending bundle event order (`seq` holds the bundle event index).
     run_transitions: BTreeMap<String, Vec<RunTransitionPoint>>,
 }
 
-fn ledger_positions(conn: &Connection, head_seq: i64) -> UaResult<LedgerPositions> {
+fn ledger_positions(conn: &Connection) -> UaResult<LedgerPositions> {
     let mut out = LedgerPositions::default();
-    let org_col = if column_exists(conn, "event_log", "org_id")? { "org_id" } else { "'default'" };
-    let hash_col = if column_exists(conn, "event_log", "entry_hash")? { "entry_hash" } else { "NULL" };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT seq, ulid, {org_col}, channel, payload, created_at, {hash_col} FROM event_log WHERE channel IN \
+    let mut stmt = conn.prepare(
+        "SELECT seq, ulid, channel, payload, created_at FROM event_log WHERE channel IN \
          ('agent.config.revision', 'agent.deliverable.revised', 'agent.deliverable.release_authorized', \
-          'agent.deliverable.released', 'agent.deliverable.release_cancelled', 'agent.deliverable.tampered', \
-          'agent.dispatch.transition') \
-         ORDER BY seq ASC"
-    ))?;
+          'agent.deliverable.released', 'agent.deliverable.release_cancelled', 'agent.deliverable.tampered') \
+         ORDER BY seq ASC",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1888,14 +1953,11 @@ fn ledger_positions(conn: &Connection, head_seq: i64) -> UaResult<LedgerPosition
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<String>>(6)?,
         ))
     })?;
     for row in rows {
-        let (seq, ulid, org_id, channel, payload, created_at, entry_hash) = row?;
+        let (seq, ulid, channel, payload, created_at) = row?;
         let Ok(p) = parse_strict_json(&payload) else { continue };
-        let in_cutoff_verified = seq <= head_seq && entry_hash.is_some();
         match channel.as_str() {
             "agent.config.revision" => {
                 if let (Some(kind), Some(rev)) =
@@ -1906,50 +1968,7 @@ fn ledger_positions(conn: &Connection, head_seq: i64) -> UaResult<LedgerPosition
             }
             "agent.deliverable.revised" => {
                 if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
-                    if in_cutoff_verified {
-                        let run_id = p
-                            .get("run_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let attempt = p.get("attempt").and_then(Value::as_i64).filter(|a| *a >= 1);
-                        out.revised_bindings.entry(rid).or_insert(RevisedEventBinding {
-                            seq,
-                            org_id,
-                            run_id,
-                            attempt,
-                        });
-                    }
                     out.revised.entry(rid).or_insert((seq, created_at));
-                }
-            }
-            "agent.dispatch.transition" => {
-                if in_cutoff_verified {
-                    let run_id = p
-                        .get("run_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let attempt = p.get("attempt").and_then(Value::as_i64).filter(|a| *a >= 1);
-                    if let (Some(rid), Some(att)) = (run_id.as_ref(), attempt) {
-                        out.run_transitions.entry(rid.clone()).or_default().push(RunTransitionPoint {
-                            seq,
-                            org_id: org_id.clone(),
-                            created_at: normalize_ts_utc(&created_at),
-                            attempt: att,
-                        });
-                    }
-                    if let Some(aid) = p.get("approval_id").and_then(Value::as_i64) {
-                        record_approval_transition(
-                            &mut out.approval_transitions,
-                            aid,
-                            org_id,
-                            run_id,
-                            attempt,
-                        );
-                    }
                 }
             }
             _ => {
@@ -2244,30 +2263,52 @@ fn collect_artifacts(
             0
         };
 
+        let rev_pos_opt = inp.revised_pos.get(&rev_row_id).copied();
+        let rec_policy = inp
+            .recorded_merge_policies
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+        let rec_attempt = inp
+            .recorded_merge_attempts
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+
         // The dispatch run the artifact cites (`#3475`): prefer the immutable
-        // revision binding from the hash-verified `agent.deliverable.revised`
-        // event and/or immutable `deliverable_revisions` columns (which also
-        // heals pre-fix frozen checkpoints without reading live `dispatch_runs`);
-        // fall back to the frozen snapshot entry only when neither recorded a
-        // binding, and drop any snapshot attempt contradicted by hash-verified
-        // `agent.dispatch.transition` events.
-        let rev_ev = inp
-            .positions
+        // revision binding from all clear in-window hash-verified
+        // `agent.deliverable.revised` events and/or immutable
+        // `deliverable_revisions` columns (which also heals pre-fix frozen
+        // checkpoints without reading live `dispatch_runs`); fall back to the
+        // frozen snapshot entry only when neither recorded a binding, and drop
+        // any snapshot fallback contradicted by hash-verified
+        // `agent.dispatch.transition` or merge (`rec_attempt`) events.
+        //
+        // Pairing invariant (`ua-verify/src/extended.rs:2968-2978`, pinned by
+        // `ADV7-2`): `ArtifactIndexEntry` `run_id`/`attempt` is always
+        // `(Some, Some(>=1))` or `(None, None)`. A contradicted or half pair
+        // exports both null; the hash-verified `agent.deliverable.revised`
+        // event in the bundle still carries what was recorded.
+        let rev_evs: Vec<&RevisedEventBinding> = inp
+            .bundle_bindings
             .revised_bindings
             .get(&rev_row_id)
-            .filter(|e| event_org_matches(&e.org_id, &row_org));
+            .map(|v| v.iter().filter(|e| event_org_matches(&e.org_id, &row_org)).collect())
+            .unwrap_or_default();
         let (run_id, attempt) =
-            match resolve_artifact_recorded_binding(rev_ev, col_run_id.as_deref(), col_attempt) {
+            match resolve_artifact_recorded_binding(&rev_evs, col_run_id.as_deref(), col_attempt) {
                 ArtifactRecordedBinding::Recorded { run_id, attempt } => (run_id, attempt),
                 ArtifactRecordedBinding::Unrecorded => match inp.snapshot.artifact_run(rev_row_id) {
                     Some(f) => match (f.run_id.as_deref(), f.attempt) {
                         (Some(rid), Some(att))
                             if att >= 1
+                                && !rec_attempt
+                                    .and_then(|a| a.run_id.as_deref())
+                                    .is_some_and(|rr| rr != rid)
+                                && !rec_attempt.and_then(|a| a.attempt).is_some_and(|ra| ra != att)
                                 && !attempt_contradicted_by_transitions(
-                                    &inp.positions.run_transitions,
+                                    &inp.bundle_bindings.run_transitions,
                                     rid,
                                     &row_org,
-                                    rev_ev.map(|e| e.seq).or_else(|| revised_at.map(|(s, _)| *s)),
+                                    rev_evs.first().map(|e| e.seq).or_else(|| rev_pos_opt.map(|p| p as i64)),
                                     &recorded_at,
                                     att,
                                 ) =>
@@ -2349,15 +2390,6 @@ fn collect_artifacts(
         };
         let artifact_id = format!("deliverable:{mapped_deliv_id}");
 
-        let rev_pos_opt = inp.revised_pos.get(&rev_row_id).copied();
-        let rec_policy = inp
-            .recorded_merge_policies
-            .get(&(raw_task_id, identity.to_ascii_lowercase()))
-            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
-        let rec_attempt = inp
-            .recorded_merge_attempts
-            .get(&(raw_task_id, identity.to_ascii_lowercase()))
-            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
         let include_raw_auth_ids = inp.class == CheckpointClass::Hub;
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),
@@ -2431,7 +2463,7 @@ fn collect_approval_receipts(
     head_seq: i64,
     format_str: &str,
     approval_event_refs: &BTreeMap<i64, ApprovalEventRef>,
-    positions: &LedgerPositions,
+    bundle_bindings: &BundleAttemptBindings,
     timeline: &PolicyTimeline,
     policy_revisions: &[PolicyRevisionRecord],
     covers_by_raw_approval: &BTreeMap<i64, Vec<CoveredArtifact>>,
@@ -2657,7 +2689,7 @@ fn collect_approval_receipts(
         // `agent.dispatch.transition` events (heals pre-fix frozen checkpoints
         // whose snapshot copied a later resumed `dispatch_runs.attempt` without
         // ever re-reading live `dispatch_runs`).
-        let (raw_run_id, raw_attempt) = match positions
+        let (raw_run_id, raw_attempt) = match bundle_bindings
             .approval_transitions
             .get(&raw_aid)
             .filter(|tr| event_org_matches(&tr.org_id, &row_org))
@@ -2668,10 +2700,10 @@ fn collect_approval_receipts(
                     (Some(rid), Some(att))
                         if att >= 1
                             && !attempt_contradicted_by_transitions(
-                                &positions.run_transitions,
+                                &bundle_bindings.run_transitions,
                                 rid,
                                 &row_org,
-                                ev_ref.ledger.seq,
+                                Some(ev_ref.idx as i64),
                                 &decided_at,
                                 att,
                             ) =>

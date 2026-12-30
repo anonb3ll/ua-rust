@@ -832,8 +832,9 @@ pub(super) enum ArtifactRecordedBinding {
     /// At least one of the revised event or stored revision columns recorded a
     /// run/attempt binding; never fall back to `dispatch_runs`. If the two
     /// sources disagree or only half a pair was recorded, both fields stay
-    /// `None` so an artifact entry never claims a contradicted or half-bound
-    /// attempt.
+    /// `None` so an exported `ArtifactIndexEntry` satisfies `ua-verify`'s
+    /// `has_run == has_attempt` invariant (`extended.rs`, pinned by `ADV7-2`)
+    /// and never claims a contradicted or half-bound attempt.
     Recorded { run_id: Option<String>, attempt: Option<i64> },
     /// Neither the revised event nor the stored revision columns recorded any
     /// run/attempt binding.
@@ -841,32 +842,54 @@ pub(super) enum ArtifactRecordedBinding {
 }
 
 pub(super) fn resolve_artifact_recorded_binding(
-    rev_ev: Option<&RevisedEventBinding>,
+    rev_evs: &[&RevisedEventBinding],
     col_run_id: Option<&str>,
     col_attempt: Option<i64>,
 ) -> ArtifactRecordedBinding {
-    let ev_run = rev_ev.and_then(|e| e.run_id.as_deref()).map(str::trim).filter(|s| !s.is_empty());
-    let ev_att = rev_ev.and_then(|e| e.attempt).filter(|a| *a >= 1);
-    let col_run = col_run_id.map(str::trim).filter(|s| !s.is_empty());
-    let col_att = col_attempt.filter(|a| *a >= 1);
+    let mut saw_any = false;
+    let mut agreed_run: Option<String> = None;
+    let mut run_contradicted = false;
+    let mut agreed_att: Option<i64> = None;
+    let mut att_contradicted = false;
 
-    if ev_run.is_none() && ev_att.is_none() && col_run.is_none() && col_att.is_none() {
+    let mut observe = |r: Option<&str>, a: Option<i64>| {
+        if let Some(rv) = r.map(str::trim).filter(|s| !s.is_empty()) {
+            saw_any = true;
+            match agreed_run.as_deref() {
+                None if !run_contradicted => agreed_run = Some(rv.to_string()),
+                Some(prev) if prev != rv => {
+                    run_contradicted = true;
+                    agreed_run = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(av) = a.filter(|v| *v >= 1) {
+            saw_any = true;
+            match agreed_att {
+                None if !att_contradicted => agreed_att = Some(av),
+                Some(prev) if prev != av => {
+                    att_contradicted = true;
+                    agreed_att = None;
+                }
+                _ => {}
+            }
+        }
+    };
+
+    for ev in rev_evs {
+        observe(ev.run_id.as_deref(), ev.attempt);
+    }
+    observe(col_run_id, col_attempt);
+
+    if !saw_any {
         return ArtifactRecordedBinding::Unrecorded;
     }
 
-    let run_id = match (ev_run, col_run) {
-        (Some(a), Some(b)) if a != b => None,
-        (Some(a), _) => Some(a.to_string()),
-        (None, Some(b)) => Some(b.to_string()),
-        (None, None) => None,
-    };
-    let attempt = match (ev_att, col_att) {
-        (Some(a), Some(b)) if a != b => None,
-        (Some(a), _) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    match (run_id, attempt) {
+    // Invariant (`ua-verify/src/extended.rs:2968-2978`, pinned by `ADV7-2`):
+    // `ArtifactIndexEntry` `run_id`/`attempt` is always `(Some, Some(>=1))`
+    // or `(None, None)`. A contradicted or half-recorded pair exports both null.
+    match (agreed_run, agreed_att) {
         (Some(r), Some(a)) => ArtifactRecordedBinding::Recorded { run_id: Some(r), attempt: Some(a) },
         _ => ArtifactRecordedBinding::Recorded { run_id: None, attempt: None },
     }
@@ -980,8 +1003,12 @@ fn artifact_runs(
         if cmp_ts(&recorded_at, cutoff_ts) == Ordering::Greater {
             continue;
         }
-        let rev_ev = events.revised_bindings.get(&rev_id).filter(|e| event_org_matches(&e.org_id, &row_org));
-        match resolve_artifact_recorded_binding(rev_ev, col_run_id.as_deref(), col_attempt) {
+        let rev_evs: Vec<&RevisedEventBinding> = events
+            .revised_bindings
+            .get(&rev_id)
+            .map(|v| v.iter().filter(|e| event_org_matches(&e.org_id, &row_org)).collect())
+            .unwrap_or_default();
+        match resolve_artifact_recorded_binding(&rev_evs, col_run_id.as_deref(), col_attempt) {
             ArtifactRecordedBinding::Recorded { run_id, attempt } => {
                 out.insert(rev_id, SnapshotRunFacts { run_id, attempt });
                 continue;
@@ -1019,7 +1046,7 @@ fn artifact_runs(
                     &events.run_transitions,
                     rid,
                     &row_org,
-                    rev_ev.map(|e| e.seq),
+                    rev_evs.first().map(|e| e.seq),
                     &recorded_at,
                     *att,
                 ) {
@@ -1206,8 +1233,8 @@ struct ApprovalEventHistory {
     /// without a separate `event_log` scan).
     default_deliverable_stamps: BTreeMap<i64, SnapshotApprovalStamp>,
     /// Hash-verified `agent.deliverable.revised` bindings at or before the
-    /// cutoff, keyed by `revision_id` (`#3475`).
-    revised_bindings: BTreeMap<i64, RevisedEventBinding>,
+    /// cutoff, keyed by `revision_id` in ascending `seq` order (`#3475`).
+    revised_bindings: BTreeMap<i64, Vec<RevisedEventBinding>>,
     /// Hash-verified `agent.dispatch.transition` bindings at or before the
     /// cutoff citing an `approval_id`, keyed by `approval_id` (`#3475`).
     approval_transitions: BTreeMap<i64, ApprovalTransitionBinding>,
@@ -1352,7 +1379,7 @@ fn resolved_events_at_cutoff(
                         .map(str::to_string);
                     let attempt =
                         payload.get("attempt").and_then(serde_json::Value::as_i64).filter(|a| *a >= 1);
-                    history.revised_bindings.entry(rid).or_insert(RevisedEventBinding {
+                    history.revised_bindings.entry(rid).or_default().push(RevisedEventBinding {
                         seq,
                         org_id: org_id.clone(),
                         run_id,
@@ -1575,21 +1602,37 @@ mod tests {
         };
         // Agreeing ledger event and stored columns -> Recorded(Some, Some).
         assert_eq!(
-            resolve_artifact_recorded_binding(Some(&ev_att1), Some("run-1"), Some(1)),
+            resolve_artifact_recorded_binding(&[&ev_att1], Some("run-1"), Some(1)),
             ArtifactRecordedBinding::Recorded { run_id: Some("run-1".into()), attempt: Some(1) }
         );
-        // Contradicted attempt between ledger event and stored column -> fails closed to None (never guesses).
+        // Contradicted attempt between ledger event and stored column -> both null (pair invariant).
         assert_eq!(
-            resolve_artifact_recorded_binding(Some(&ev_att1), Some("run-1"), Some(2)),
+            resolve_artifact_recorded_binding(&[&ev_att1], Some("run-1"), Some(2)),
             ArtifactRecordedBinding::Recorded { run_id: None, attempt: None }
         );
-        // Contradicted run_id -> fails closed to None.
+        // Contradicted run_id -> both null.
         assert_eq!(
-            resolve_artifact_recorded_binding(Some(&ev_att1), Some("run-other"), Some(1)),
+            resolve_artifact_recorded_binding(&[&ev_att1], Some("run-other"), Some(1)),
+            ArtifactRecordedBinding::Recorded { run_id: None, attempt: None }
+        );
+        // Half-recorded pair (run_id without attempt) -> both null (pair invariant).
+        assert_eq!(
+            resolve_artifact_recorded_binding(&[], Some("run-1"), None),
+            ArtifactRecordedBinding::Recorded { run_id: None, attempt: None }
+        );
+        // Disagreeing duplicate revised events -> both null (R4 parity with check 1b).
+        let ev_att2 = RevisedEventBinding {
+            seq: 11,
+            org_id: "default".into(),
+            run_id: Some("run-1".into()),
+            attempt: Some(2),
+        };
+        assert_eq!(
+            resolve_artifact_recorded_binding(&[&ev_att1, &ev_att2], None, None),
             ArtifactRecordedBinding::Recorded { run_id: None, attempt: None }
         );
         // Neither recorded anything -> Unrecorded (eligible for fallback).
-        assert_eq!(resolve_artifact_recorded_binding(None, None, None), ArtifactRecordedBinding::Unrecorded);
+        assert_eq!(resolve_artifact_recorded_binding(&[], None, None), ArtifactRecordedBinding::Unrecorded);
 
         // Transition contradiction check: run-1 was attempt 1 at seq 5, resumed to attempt 2 at seq 20.
         let mut transitions = BTreeMap::new();
