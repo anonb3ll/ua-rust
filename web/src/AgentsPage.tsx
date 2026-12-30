@@ -18,6 +18,7 @@ import {
   assessTaskAssignmentConflict,
   assignExistingTaskToAgent,
   buildAgentsBoard,
+  buildStartFolderChoices,
   cancelDispatchRun,
   canReplyToAgentMessage,
   canStopDispatch,
@@ -797,6 +798,7 @@ function AgentStartPanel({
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [selectedNode, setSelectedNode] = useState(initialNode);
   const [selectedBackend, setSelectedBackend] = useState(initialBackend);
+  const [selectedFolder, setSelectedFolder] = useState("");
   const [customPrompt, setCustomPrompt] = useState("");
   const [timeoutText, setTimeoutText] = useState("");
   const [checkingTask, setCheckingTask] = useState(false);
@@ -821,6 +823,32 @@ function AgentStartPanel({
     agent.startableNodes.find((n) => n.node === selectedNode) ?? null;
   const availableBackends = activeNodeInfo?.runnableBackends ?? [];
 
+  const openTasks = openTasksQuery.data?.tasks ?? [];
+  const findKnownTask = (rawId: string) => {
+    const id = parseCanonicalPositiveInt(rawId);
+    if (id === null) return null;
+    return (
+      agent.claimedTasks.find((t) => parseTaskId(t.id) === id) ??
+      openTasks.find((t) => parseTaskId(t.id) === id) ??
+      null
+    );
+  };
+  const knownSelectedTask = findKnownTask(selectedTaskId);
+  const folderChoices = buildStartFolderChoices(activeNodeInfo, knownSelectedTask?.worktree_path);
+
+  function handleTaskChange(nextTaskId: string) {
+    setSelectedTaskId(nextTaskId);
+    const nextTask = findKnownTask(nextTaskId);
+    const nextChoices = buildStartFolderChoices(activeNodeInfo, nextTask?.worktree_path);
+    if (nextChoices.existingTaskPath && nextChoices.existingTaskPathValid) {
+      setSelectedFolder(nextChoices.existingTaskPath);
+    } else {
+      setSelectedFolder("");
+    }
+    setValidationError(null);
+    setSubmitError(null);
+  }
+
   function handleNodeChange(nextNode: string) {
     setSelectedNode(nextNode);
     const info = agent.startableNodes.find((n) => n.node === nextNode) ?? null;
@@ -828,6 +856,12 @@ function AgentStartPanel({
       setSelectedBackend(info.runnableBackends[0]!);
     } else if (!info || !info.runnableBackends.includes(selectedBackend)) {
       setSelectedBackend("");
+    }
+    const nextChoices = buildStartFolderChoices(info, knownSelectedTask?.worktree_path);
+    if (nextChoices.existingTaskPath && nextChoices.existingTaskPathValid) {
+      setSelectedFolder(nextChoices.existingTaskPath);
+    } else if (!nextChoices.options.some((o) => o.value === selectedFolder)) {
+      setSelectedFolder("");
     }
     setValidationError(null);
     setSubmitError(null);
@@ -887,33 +921,67 @@ function AgentStartPanel({
         setValidationError(`Task #${taskId} is already ${taskStatus} and cannot be started.`);
         return;
       }
-      const rawWorktree = asText(task.worktree_path);
-      if (!rawWorktree || rawWorktree !== rawWorktree.trim() || !isSafeAbsolutePosixPath(rawWorktree)) {
-        setValidationError(
-          `Task #${taskId} has no valid absolute working directory (worktree_path). Assign an explicit worktree on the task before starting so the node does not fall back to a generic root.`,
-        );
-        return;
-      }
-      const intendedCwd = normalizePosixPath(rawWorktree);
-      if (nodeInfo.worktreeRoots !== null) {
+      const freshChoices = buildStartFolderChoices(nodeInfo, task.worktree_path);
+      let intendedCwd: string;
+      if (selectedFolder) {
+        if (!isSafeAbsolutePosixPath(selectedFolder)) {
+          setValidationError("Choose a valid folder from the Folder list before starting.");
+          return;
+        }
+        const normSelected = normalizePosixPath(selectedFolder);
+        if (!freshChoices.options.some((o) => o.value === normSelected)) {
+          setValidationError(
+            `Selected folder (${normSelected}) is not available on node ${nodeInfo.node}. Choose a folder from the Folder list before starting.`,
+          );
+          return;
+        }
         if (
-          nodeInfo.worktreeRoots.length === 0 ||
-          !nodeInfo.worktreeRoots.some((r) => isPosixPathInside(intendedCwd, r))
+          nodeInfo.worktreeRoots !== null &&
+          !nodeInfo.worktreeRoots.some((r) => isPosixPathInside(normSelected, r))
         ) {
           const rootsLabel =
             nodeInfo.worktreeRoots.length > 0 ? nodeInfo.worktreeRoots.join(", ") : "none";
           setValidationError(
-            `Task #${taskId}'s worktree (${intendedCwd}) is outside node ${nodeInfo.node}'s configured roots (${rootsLabel}). The hub would fall back to a generic root; fix the task worktree or pick a matching node.`,
+            `Selected folder (${normSelected}) is outside node ${nodeInfo.node}'s configured roots (${rootsLabel}).`,
           );
           return;
         }
+        intendedCwd = normSelected;
+      } else if (freshChoices.existingTaskPath && freshChoices.existingTaskPathValid) {
+        intendedCwd = freshChoices.existingTaskPath;
+        setSelectedFolder(intendedCwd);
+      } else if (!freshChoices.existingTaskPath) {
+        setValidationError(
+          freshChoices.options.length > 0
+            ? `Task #${taskId} has no valid absolute working directory (worktree_path). Choose a folder from the Folder list before starting.`
+            : `Task #${taskId} has no valid absolute working directory (worktree_path). Assign an explicit worktree on the task before starting so the node does not fall back to a generic root.`,
+        );
+        return;
+      } else {
+        const rootsLabel =
+          nodeInfo.worktreeRoots && nodeInfo.worktreeRoots.length > 0
+            ? nodeInfo.worktreeRoots.join(", ")
+            : "none";
+        setValidationError(
+          `Task #${taskId}'s worktree (${freshChoices.existingTaskPath}) is outside node ${nodeInfo.node}'s configured roots (${rootsLabel}). Choose a folder from this node's list or pick a matching node.`,
+        );
+        return;
       }
+
+      const rawExisting = asText(task.worktree_path).trim();
+      const existingDisplay =
+        rawExisting && isSafeAbsolutePosixPath(rawExisting)
+          ? normalizePosixPath(rawExisting)
+          : rawExisting || null;
+      const replacesWorktreePath =
+        existingDisplay && existingDisplay !== intendedCwd ? existingDisplay : null;
 
       const args: DispatchTaskArgs = {
         task_id: taskId,
         agent: agent.label,
         node: nodeInfo.node,
         backend: selectedBackend,
+        node_cwd: intendedCwd,
         review_on_finish: true,
       };
       const trimmedPrompt = customPrompt.trim();
@@ -924,6 +992,7 @@ function AgentStartPanel({
         attemptKey: mintActionKey("ui-dispatch"),
         args,
         intendedCwd,
+        replacesWorktreePath,
         taskTitle: asText(task.title).trim(),
       };
 
@@ -1270,7 +1339,6 @@ function AgentStartPanel({
     }
   }
 
-  const openTasks = openTasksQuery.data?.tasks ?? [];
   const taskOptions: Array<{ id: number; label: string }> = [];
   const seenTaskIds = new Set<number>();
   for (const t of agent.claimedTasks) {
@@ -1345,11 +1413,7 @@ function AgentStartPanel({
                 name="start_task_select"
                 className="field"
                 value={taskOptions.some((t) => String(t.id) === selectedTaskId) ? selectedTaskId : ""}
-                onChange={(e) => {
-                  setSelectedTaskId(e.target.value);
-                  setValidationError(null);
-                  setSubmitError(null);
-                }}
+                onChange={(e) => handleTaskChange(e.target.value)}
               >
                 <option value="">Choose a task…</option>
                 {taskOptions.map((t) => (
@@ -1369,11 +1433,7 @@ function AgentStartPanel({
                 className="field"
                 value={selectedTaskId}
                 placeholder="e.g. 42"
-                onChange={(e) => {
-                  setSelectedTaskId(e.target.value);
-                  setValidationError(null);
-                  setSubmitError(null);
-                }}
+                onChange={(e) => handleTaskChange(e.target.value)}
               />
             </label>
           </div>
@@ -1417,6 +1477,55 @@ function AgentStartPanel({
                 ))}
               </select>
             </label>
+          </div>
+
+          <div className="grid gap-1">
+            <label className="grid gap-1 text-xs text-muted">
+              Folder
+              <select
+                name="start_folder"
+                className="field"
+                value={folderChoices.options.some((o) => o.value === selectedFolder) ? selectedFolder : ""}
+                disabled={!activeNodeInfo || folderChoices.options.length === 0}
+                onChange={(e) => {
+                  setSelectedFolder(e.target.value);
+                  setValidationError(null);
+                  setSubmitError(null);
+                }}
+              >
+                <option value="">
+                  {!activeNodeInfo
+                    ? "Choose a node first…"
+                    : folderChoices.options.length === 0
+                      ? folderChoices.hasFullNodeDetail
+                        ? "No folders reported by this node"
+                        : "Node summary only — task needs an existing folder"
+                      : "Choose a folder…"}
+                </option>
+                {folderChoices.options.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {activeNodeInfo && !folderChoices.hasFullNodeDetail && (
+              <p className="text-xs text-muted">
+                Node details are summary-only; only tasks with an existing valid folder can be started.
+              </p>
+            )}
+            {folderChoices.existingTaskPath &&
+              selectedFolder &&
+              normalizePosixPath(folderChoices.existingTaskPath) !== normalizePosixPath(selectedFolder) && (
+                <p
+                  role="note"
+                  className="rounded border border-warn bg-surface px-3 py-2 text-xs text-warn"
+                >
+                  Confirming this run will update task #{selectedTaskId.trim()}&apos;s saved folder
+                  from <code className="font-mono">{folderChoices.existingTaskPath}</code> to{" "}
+                  <code className="font-mono">{normalizePosixPath(selectedFolder)}</code>.
+                </p>
+              )}
           </div>
 
           <details className="rounded border border-line bg-surface px-3 py-2">
@@ -1530,6 +1639,17 @@ function AgentStartPanel({
             is parked for task #{phase.data.request.args.task_id}. Confirming approves this exact
             payload once and starts the run.
           </p>
+
+          {phase.data.request.replacesWorktreePath && (
+            <p
+              role="note"
+              className="rounded border border-warn bg-surface px-3 py-2 text-xs text-warn"
+            >
+              Confirming will update task #{phase.data.request.args.task_id}&apos;s saved folder
+              from <code className="font-mono">{phase.data.request.replacesWorktreePath}</code> to{" "}
+              <code className="font-mono">{phase.data.request.intendedCwd}</code>.
+            </p>
+          )}
 
           <DispatchPreview approval={phase.data.detail} />
 
