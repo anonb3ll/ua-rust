@@ -64,6 +64,9 @@ export interface OpenQuestionRow {
 
 export interface QuestionListResponse {
   questions?: OpenQuestionRow[];
+  count?: number | string | null;
+  total?: number | string | null;
+  state?: string | null;
 }
 
 export interface ApprovalPendingResponse {
@@ -87,6 +90,9 @@ export interface CompactTaskListResponse {
 }
 
 export interface SessionsPanelResponse extends SessionListResponse {
+  open?: number | string | null;
+  live?: number | string | null;
+  total?: number | string | null;
   truncated?: boolean | number;
 }
 
@@ -477,7 +483,7 @@ export function assessTaskAssignmentConflict(
 export async function fetchTaskForAssignCheck(taskId: number): Promise<CompactTaskRow> {
   const res = await callTool<TaskObjectResponse>("platform_object_get", {
     kind: "task",
-    id: taskId,
+    id: String(taskId),
   });
   return {
     id: res.task.id,
@@ -1067,12 +1073,29 @@ export function buildAgentsBoard(
     checkPanel("doneTasks", "completed tasks", doneTasksPanel);
   }
 
-  const sessionsTruncated = data.sessions.ok && isTruthy(data.sessions.data.truncated);
+  const sessionsTruncated =
+    data.sessions.ok &&
+    (isTruthy(data.sessions.data.truncated) ||
+      (data.sessions.data.sessions?.length ?? 0) >= COORD_PAGE_SIZE);
   if (sessionsTruncated) {
     truncatedPanels.push({
       key: "sessions",
       label: "open sessions",
       message: "open sessions list was truncated; some agents may have additional active sessions",
+    });
+  }
+  const questionsCount = data.questions.ok
+    ? data.questions.data.count != null
+      ? asInt(data.questions.data.count)
+      : (data.questions.data.questions?.length ?? 0)
+    : 0;
+  const questionsTotal = data.questions.ok ? asInt(data.questions.data.total) : 0;
+  const questionsTruncated = data.questions.ok && questionsTotal > questionsCount;
+  if (questionsTruncated) {
+    truncatedPanels.push({
+      key: "questions",
+      label: "open questions",
+      message: `open questions list was truncated (${questionsCount} of ${questionsTotal} shown); some agents may be waiting on you`,
     });
   }
   const doingTasksTruncated = data.doingTasks.ok && isTruthy(data.doingTasks.data.truncated);
@@ -1094,7 +1117,7 @@ export function buildAgentsBoard(
     });
   }
 
-  const waitStatusIncomplete = !data.questions.ok || !data.approvals.ok;
+  const waitStatusIncomplete = !data.questions.ok || questionsTruncated || !data.approvals.ok;
   const workStatusIncomplete =
     !data.sessions.ok ||
     sessionsTruncated ||

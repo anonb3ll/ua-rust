@@ -1080,7 +1080,7 @@ it("warns and requires confirmation before assigning over another agent or onto 
         },
       ];
     }
-    if (tool === "platform_object_get" && args.kind === "task" && args.id === 888) {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "888") {
       return [
         200,
         {
@@ -1153,7 +1153,7 @@ it("warns and requires confirmation before assigning over another agent or onto 
   const warn2 = await within(panel).findByRole("alert", { name: "Confirm reassigning task" });
   expect(warn2.textContent).toContain("Task #888 is already done.");
   expect(warn2.textContent).toContain("Task #888 is currently claimed by builder-2.");
-  expect(calls.some((c) => c.tool === "platform_object_get" && c.args.id === 888)).toBe(true);
+  expect(calls.some((c) => c.tool === "platform_object_get" && c.args.id === "888")).toBe(true);
   expect(calls.some((c) => c.tool === "task_update")).toBe(false);
 
   // Confirming proceeds with task_update and message_send.
@@ -1420,4 +1420,81 @@ it("allows messaging an offline agent from the folded disclosure with honest mai
   const status = await within(panel).findByRole("status", { name: "Message delivery status" });
   expect(status.textContent).toContain("agent is paused");
   expect(status.textContent).toContain("will wait until resumed");
+});
+
+it("detects session_list truncation at COORD_PAGE_SIZE using the real response shape", async () => {
+  const fullPageSessions = Array.from({ length: 200 }, (_, i) => ({
+    id: `sess-${i}`,
+    agent: "builder-1",
+    kind: "interactive",
+    status: "open",
+    live: true,
+    activity: "working",
+    doing: `Work item ${i}`,
+    last_heartbeat_at: "2026-12-30T01:40:00Z",
+  }));
+
+  answer = (tool, args) => {
+    if (tool === "session_list") {
+      // Real session_list response shape: {sessions, open, live, total} with no `truncated` key.
+      return [
+        200,
+        {
+          sessions: fullPageSessions,
+          open: fullPageSessions.length,
+          live: fullPageSessions.length,
+          total: fullPageSessions.length,
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const alert = await screen.findByRole("alert", { name: "Incomplete agent data" });
+  expect(alert.textContent).toContain("open sessions list was truncated");
+  expect(alert.textContent).toContain("none are marked free");
+
+  const card2 = screen.getByRole("article", { name: "builder-2" });
+  expect(within(card2).queryByText("free")).toBeNull();
+  expect(within(card2).getByText("status unknown")).toBeTruthy();
+});
+
+it("detects question_list truncation when total > count and blocks free/nothing-waiting states", async () => {
+  answer = (tool, args) => {
+    if (tool === "coordination_manage" && args.action === "question_list") {
+      // Real question_list response shape: {questions, count, total, state}.
+      return [
+        200,
+        {
+          questions: [
+            {
+              question_id: "q-101",
+              asked_by: "builder-1",
+              task_id: 42,
+              question: "First open question",
+              blocks: "part",
+              created_at: "2026-12-30T01:38:00Z",
+            },
+          ],
+          count: 1,
+          total: 5,
+          state: "open",
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const alert = await screen.findByRole("alert", { name: "Incomplete agent data" });
+  expect(alert.textContent).toContain("open questions list was truncated (1 of 5 shown)");
+  expect(alert.textContent).toContain("none are marked free");
+
+  // builder-2 has no visible questions or approvals, yet must not be shown as "free" or "Nothing waiting."
+  const card2 = screen.getByRole("article", { name: "builder-2" });
+  expect(within(card2).queryByText("free")).toBeNull();
+  expect(within(card2).getByText("status unknown")).toBeTruthy();
+  expect(within(card2).queryByText("Nothing waiting.")).toBeNull();
+  expect(within(card2).getByText(/Wait checks are incomplete/)).toBeTruthy();
 });

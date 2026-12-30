@@ -523,7 +523,9 @@ function AgentCard({
             </h4>
             {agent.questions.length === 0 && agent.approvals.length === 0 ? (
               waitStatusIncomplete ? (
-                <p className="text-sm text-warn">Could not check open questions or approvals.</p>
+                <p className="text-sm text-warn">
+                  Wait checks are incomplete; this agent may still be waiting on you.
+                </p>
               ) : (
                 <p className="text-sm text-muted">Nothing waiting.</p>
               )
@@ -589,7 +591,7 @@ function AgentCard({
               </ul>
             )}
             {waitStatusIncomplete && (agent.questions.length > 0 || agent.approvals.length > 0) && (
-              <p className="mt-1 text-xs text-warn">Some wait checks failed; list may be incomplete.</p>
+              <p className="mt-1 text-xs text-warn">Wait checks are incomplete; list may be missing items.</p>
             )}
           </div>
 
