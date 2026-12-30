@@ -58,12 +58,20 @@ are instructions for the assistants, not a policy enforcement mechanism.
 Every read and write runs a registered tool through the same call wrapper as
 MCP and the JSON API, as the request's caller with transport `ui`. Profiles,
 policy, the approval gate and the ledger therefore apply to the UI unchanged.
-A write that the gate parks redirects back with a notice naming the pending
-approval. A tool the caller's profile does not allow shows as an error in
-that section rather than failing the page. Approve, deny and revoke run `approval_resolve`, which agent profiles do not
-expose and which refuses self-approval, so an agent token cannot clear its
-own gate through the UI. When `approval_owner_dispatch_self_approve_enabled`
-is enabled (default `false`), a verified hub owner in `default` signed into
+`ua init` assigns the hub owner `[profiles] <owner> = "coordinator"` so Start,
+Stop, Assign, Message, Accept and Send back work out of the box in an
+authenticated browser session. Existing installs whose hub owner is still on
+the narrower `operator` profile (or any session on a profile that omits one of
+those tools) are not auto-rewritten: `GET /api/session` reports the active
+`profile`, `enforce_profile`, and `ui_capabilities`, and the Control Center
+tells the signed-in person before the click which setting to change
+(`[profiles] <owner> = "coordinator"` in `config.toml`). A write that the gate
+parks redirects back with a notice naming the pending approval. A tool the
+caller's profile does not allow shows as an error in that section rather than
+failing the page. Approve, deny and revoke run `approval_resolve`, which agent
+profiles do not expose and which refuses self-approval, so an agent token
+cannot clear its own gate through the UI. When
+`approval_owner_dispatch_self_approve_enabled` is enabled (default `false`), a verified hub owner in `default` signed into
 a live browser session (`UiSessionFence`) may approve their own one-shot
 `dispatch_task` approval provided the live policy names no separation-of-duties
 rule for `dispatch_task` (recorded as `self_approved: true`; decision-side
