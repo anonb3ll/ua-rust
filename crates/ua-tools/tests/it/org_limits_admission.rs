@@ -542,6 +542,37 @@ async fn controls_answer_with_every_token_and_slot_spent() {
     pending(&add("four").await.unwrap_err());
 }
 
+/// Ending a credential never waits for the budget; making one does.
+#[tokio::test]
+async fn a_token_is_revoked_by_id_with_every_token_and_slot_spent() {
+    let h = setup(&limits(1, 1));
+    let (me, op) = (dev(), human());
+    h.advance(40);
+    let value = "test-token-value-aaaaaaaaaaaaaaaaaaaaaaaa";
+    let issue = json!({ "agent_label": "builder-1", "value": value });
+    let id = h.ok(&op, "agent_token_issue", issue).await["token_id"].as_i64().unwrap();
+
+    h.drain(&me).await;
+    h.advance(1);
+    let slot = h.take(&me, Work::Write).await;
+    let other = "test-token-value-bbbbbbbbbbbbbbbbbbbbbbbb";
+    for (tool, args) in [
+        ("agent_token_issue", json!({ "agent_label": "builder-1", "value": other })),
+        ("agent_token_rotate", json!({ "agent_label": "builder-1", "new_value": other })),
+    ] {
+        assert_eq!(h.err(&op, tool, args).await.reason_code(), LIMITED, "{tool} is charged");
+    }
+
+    let revoked = h.ok(&op, "agent_token_revoke", json!({ "token_id": id })).await;
+    assert_eq!(revoked, json!({ "token_id": id, "revoked": true }));
+    assert_eq!(h.running(&me), (1, 1), "the revocation took no slot");
+    drop(slot);
+    let tokens = h.database().remove("agent_tokens").unwrap();
+    let tokens = tokens.as_array().unwrap();
+    assert_eq!(tokens.len(), 1, "a refused issue or rotation wrote nothing");
+    assert!(tokens[0].to_string().contains("revoked"), "{tokens:?}");
+}
+
 // ---------------------------------------------------------------------------
 // What one call costs, and how long it holds its slot.
 
