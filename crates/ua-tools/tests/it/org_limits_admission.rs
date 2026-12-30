@@ -866,6 +866,9 @@ async fn the_doctor_is_free_and_its_deep_checks_are_one_read() {
     h.drain(&me).await;
     h.ok(&me, "system_doctor", json!({})).await;
     h.ok(&me, "system_doctor", json!({ "refresh": false })).await;
+    // As a door sends a call with no arguments, and one with the output flag.
+    h.ok(&me, "system_doctor", Value::Null).await;
+    h.ok(&me, "system_doctor", json!({ "full_output": true })).await;
     let before = h.database();
     let e = h.err(&me, "system_doctor", json!({ "refresh": true })).await;
     assert_eq!(e.reason_code(), LIMITED, "{e:?}");
@@ -881,6 +884,7 @@ async fn the_doctor_is_free_and_its_deep_checks_are_one_read() {
     // Settings that never loaded refuse the deep checks and keep the report.
     let faulted = setup_with(Some("enabled: maybe\n"), |_, _| {});
     faulted.ok(&me, "system_doctor", json!({})).await;
+    faulted.ok(&me, "system_doctor", Value::Null).await;
     let e = faulted.err(&me, "system_doctor", json!({ "refresh": true })).await;
     assert_eq!(e.reason_code(), UNAVAILABLE, "{e:?}");
 }

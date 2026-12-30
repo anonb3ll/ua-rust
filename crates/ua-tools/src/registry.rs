@@ -560,7 +560,7 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send 
 /// Extract and remove the generic `full_output` per-call opt-out flag from
 /// `args` (task #3072) unless the tool declares its own `full_output` argument.
 /// A non-boolean, non-null value is rejected as `invalid_argument`.
-fn extract_full_output(def: &ToolDef, args: &mut Value) -> UaResult<bool> {
+pub(crate) fn extract_full_output(def: &ToolDef, args: &mut Value) -> UaResult<bool> {
     let key = crate::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG;
     if def.input_schema.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key)) {
         return Ok(false);
