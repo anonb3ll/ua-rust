@@ -2,7 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { CopyPrompt } from "./CopyPrompt";
+import { acceptTaskReview, needsYouKey, sendBackTaskReview } from "./needsYou";
 import { Problem } from "./Problem";
+import { formatTaskRunCount, runKeys } from "./runs";
 import {
   addComment,
   addDependency,
@@ -95,6 +97,10 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
   const [depInput, setDepInput] = useState("");
   const [depError, setDepError] = useState<string | null>(null);
   const [commentDraft, setCommentDraft] = useState("");
+  const [sendBackOpen, setSendBackOpen] = useState(false);
+  const [sendBackNote, setSendBackNote] = useState("");
+  const [sendBackError, setSendBackError] = useState<string | null>(null);
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [handoffOpen, setHandoffOpen] = useState(justCreated);
   useEffect(() => {
     if (justCreated) setHandoffOpen(true);
@@ -164,6 +170,40 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
     },
   });
 
+  const refreshAfterReview = () => {
+    void client.invalidateQueries({ queryKey: taskKeys.all });
+    void client.invalidateQueries({ queryKey: needsYouKey });
+    void client.invalidateQueries({ queryKey: runKeys.all });
+  };
+
+  const acceptMutation = useMutation({
+    mutationFn: acceptTaskReview,
+    onMutate: () => {
+      setReviewNotice(null);
+      sendBackMutation.reset();
+    },
+    onSuccess: () => {
+      setSendBackOpen(false);
+      setReviewNotice("Accepted. Task marked done.");
+      refreshAfterReview();
+    },
+  });
+
+  const sendBackMutation = useMutation({
+    mutationFn: sendBackTaskReview,
+    onMutate: () => {
+      setReviewNotice(null);
+      acceptMutation.reset();
+    },
+    onSuccess: (res) => {
+      setSendBackOpen(false);
+      setSendBackNote("");
+      setSendBackError(null);
+      setReviewNotice(`Sent back to ${res.next_owner}.`);
+      refreshAfterReview();
+    },
+  });
+
   const untrusted = task ? isUntrusted(task) : false;
   const showHandoff = Boolean(
     task && task.status === "open" && !untrusted && !task.claimed_by && comments.isSuccess,
@@ -227,6 +267,133 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
 
       {detail.isPending && <p role="status">Loading task…</p>}
       <Problem error={detail.error} />
+
+      {reviewNotice && (
+        <p role="status" className="mb-3 text-sm text-ok">
+          {reviewNotice}
+        </p>
+      )}
+      {task &&
+        task.status === "waiting_review" &&
+        task.waiting_review_run_id &&
+        typeof task.review_generation === "number" &&
+        task.review_generation >= 1 && (
+          <section
+            aria-label="Pending run review"
+            className="mb-4 rounded-lg border border-line bg-raised p-4 text-sm"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-semibold">Awaiting your review</h3>
+              {formatTaskRunCount(
+                task.pending_review_run?.task_run_index,
+                task.pending_review_run?.task_run_count,
+              ) && (
+                <span className="chip">
+                  {formatTaskRunCount(
+                    task.pending_review_run?.task_run_index,
+                    task.pending_review_run?.task_run_count,
+                  )}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-muted">
+              Run{" "}
+              <Link
+                to="/runs/$id"
+                params={{ id: task.waiting_review_run_id }}
+                className="font-mono"
+              >
+                {task.waiting_review_run_id}
+              </Link>
+              {task.pending_review_run?.agent ? ` by ${task.pending_review_run.agent}` : ""}
+              {task.pending_review_run?.reviewer_label
+                ? ` · reviewer: ${task.pending_review_run.reviewer_label}`
+                : ""}
+            </p>
+            {task.pending_review_run?.evidence_ref && (
+              <p className="mt-2 text-xs">
+                <span className="text-muted">Evidence: </span>
+                <code className="wrap-anywhere">
+                  {task.pending_review_run.evidence_ref}
+                </code>
+              </p>
+            )}
+            <Problem error={acceptMutation.error ?? sendBackMutation.error} />
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={acceptMutation.isPending || sendBackMutation.isPending}
+                onClick={() =>
+                  acceptMutation.mutate({
+                    task_id: task.id,
+                    run_id: task.waiting_review_run_id!,
+                    review_generation: task.review_generation!,
+                  })
+                }
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={acceptMutation.isPending || sendBackMutation.isPending}
+                onClick={() => {
+                  setSendBackOpen((v) => !v);
+                  setSendBackError(null);
+                }}
+              >
+                Send back
+              </button>
+            </div>
+            {sendBackOpen && (
+              <form
+                className="mt-3 grid gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = sendBackNote.trim();
+                  if (!trimmed) {
+                    setSendBackError("Add a note explaining what needs to change.");
+                    return;
+                  }
+                  setSendBackError(null);
+                  sendBackMutation.mutate({
+                    task_id: task.id,
+                    run_id: task.waiting_review_run_id!,
+                    review_generation: task.review_generation!,
+                    note: trimmed,
+                  });
+                }}
+              >
+                <label className="grid gap-1">
+                  <span className="text-xs text-muted">Note for the agent (required)</span>
+                  <textarea
+                    rows={3}
+                    value={sendBackNote}
+                    onChange={(e) => setSendBackNote(e.target.value)}
+                    disabled={acceptMutation.isPending || sendBackMutation.isPending}
+                    className="rounded border border-line bg-bg px-2.5 py-1.5 text-sm"
+                    placeholder="Explain what should be fixed before marking done"
+                  />
+                </label>
+                {sendBackError && (
+                  <p role="alert" className="text-xs text-danger">
+                    {sendBackError}
+                  </p>
+                )}
+                <div>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={acceptMutation.isPending || sendBackMutation.isPending}
+                  >
+                    Confirm send back
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        )}
 
       {showHandoff && task && (
         <details

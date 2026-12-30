@@ -914,6 +914,7 @@ function AgentStartPanel({
         agent: agent.label,
         node: nodeInfo.node,
         backend: selectedBackend,
+        review_on_finish: true,
       };
       const trimmedPrompt = customPrompt.trim();
       if (trimmedPrompt) args.prompt = trimmedPrompt;

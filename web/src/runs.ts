@@ -49,6 +49,10 @@ export interface RunRow {
   harness?: string | null;
   attempt?: number | string | null;
   fence?: number | string | null;
+  task_run_index?: number | null;
+  task_run_count?: number | null;
+  review_on_finish?: boolean | null;
+  reviewer_label?: string | null;
   evidence_ref?: string | null;
   failure_reason?: string | null;
   termination_outcome?: string | null;
@@ -151,6 +155,24 @@ export function parseTaskId(v: unknown): number | null {
     if (!/^[1-9]\d*$/.test(trimmed)) return null;
     const n = Number(trimmed);
     return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/** Distinct task-level rework label (`run X of Y`), separate from per-run `attempt`. */
+export function formatTaskRunCount(
+  index: number | null | undefined,
+  count: number | null | undefined,
+): string | null {
+  if (
+    typeof index === "number" &&
+    typeof count === "number" &&
+    Number.isInteger(index) &&
+    Number.isInteger(count) &&
+    index >= 1 &&
+    count >= 1
+  ) {
+    return `run ${index} of ${count}`;
   }
   return null;
 }

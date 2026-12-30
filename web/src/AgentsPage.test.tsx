@@ -1570,6 +1570,8 @@ function makeParkedDispatchApproval(
       prompt_text: promptText,
       prompt_bytes: promptBytes,
       prompt_sha256: VALID_SHA,
+      review_on_finish: true,
+      reviewer_label: "operator",
       ...(overrides.payload ?? {}),
     },
     approver: overrides.approver ?? { may_approve: "yes" },
@@ -1870,6 +1872,7 @@ it("completes the two-step Start flow: parks, shows stored DispatchPreview, reso
     agent: "builder-1",
     node: "worker-node",
     backend: "agy",
+    review_on_finish: true,
   });
   expect(dispatches[1]!.args).toEqual(dispatches[0]!.args);
   expect("idempotency_key" in dispatches[0]!.args).toBe(false);

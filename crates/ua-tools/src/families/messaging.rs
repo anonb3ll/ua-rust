@@ -305,6 +305,8 @@ pub const COORDINATION_ACTIONS: &[&str] = &[
     "task_hold",
     "task_hold_get",
     "task_holds",
+    "task_review_accept",
+    "task_review_send_back",
     "task_workflow_get",
     "task_workflow_set",
     "team_list",
@@ -494,7 +496,7 @@ pub(super) fn require_mailbox(caller: &ua_core::Caller) -> UaResult<()> {
 
 /// The caller as the mailbox sees it.
 #[derive(Debug, Clone)]
-struct Viewer {
+pub(crate) struct Viewer {
     /// Verified label; `None` for an unverified or in-process caller.
     identity: Option<String>,
     /// May read every mailbox: unverified local callers, humans and the
@@ -530,28 +532,28 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn of(ctx: &ToolCtx) -> UaResult<Self> {
-        require_mailbox(&ctx.caller)?;
-        let identity = agents::verified(&ctx.caller).map(str::to_string);
+    fn build(
+        ctx: &ToolCtx,
+        identity: Option<String>,
+        own_local: Option<String>,
+        sender_kind: Option<&'static str>,
+        include_agent_principal: bool,
+    ) -> Self {
         let cfg = ctx.hub.cfg();
         // Every mailbox: an operator (a verified human), or a caller without
         // a verified label (auth enforcement off: a message board, read
         // only). A profile grants nothing.
         let unrestricted = may_read_all_mail(cfg, &ctx.caller);
-        let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
-            .then(|| ctx.caller.label.clone());
         let sender_pair = match identity.as_deref().map(|i| ctx.caller.actor_pair(i)) {
             Some((kind, id)) => (kind, id.map(str::to_string)),
             None => (None, None),
         };
-        let agent_principal_id =
-            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string);
-        let sender_kind = if identity.is_some() {
-            if ua_org::authz::person(&ctx.caller) { Some("person") } else { Some("agent") }
+        let agent_principal_id = if include_agent_principal {
+            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string)
         } else {
             None
         };
-        Ok(Self {
+        Self {
             sender_pair,
             agent_principal_id,
             sender_kind,
@@ -561,7 +563,34 @@ impl Viewer {
             local_label: ctx.caller.label.clone(),
             humans: cfg.human_identities.clone(),
             org: ctx.caller.org_id.clone(),
-        })
+        }
+    }
+
+    fn of(ctx: &ToolCtx) -> UaResult<Self> {
+        require_mailbox(&ctx.caller)?;
+        let identity = agents::verified(&ctx.caller).map(str::to_string);
+        let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
+            .then(|| ctx.caller.label.clone());
+        let sender_kind = if identity.is_some() {
+            if ua_org::authz::person(&ctx.caller) { Some("person") } else { Some("agent") }
+        } else {
+            None
+        };
+        Ok(Self::build(ctx, identity, own_local, sender_kind, true))
+    }
+
+    /// Construct a [`Viewer`] for a verified person caller (`ActorKind::Human`
+    /// or `ActorKind::Person`) used strictly by atomic review decisions
+    /// (`#3468` `task_review_send_back`) after active-membership verification.
+    /// Does not weaken `require_mailbox` for ordinary mailbox tools.
+    fn for_verified_person(ctx: &ToolCtx) -> UaResult<Self> {
+        if !ua_org::authz::person(&ctx.caller) {
+            return Err(UaError::denied(
+                "human_required",
+                "only a verified person may send a task-review message",
+            ));
+        }
+        Ok(Self::build(ctx, Some(ctx.caller.label.clone()), None, Some("person"), false))
     }
 }
 
@@ -1956,6 +1985,24 @@ fn mailbox_event(
 
 // --- tools ----------------------------------------------------------------------
 
+/// Resolve [`Viewer`] for a verified person caller (`ActorKind::Human` or
+/// `ActorKind::Person`) so `#3468` atomic Send back can deliver person-sent
+/// `request` messages inside an existing write transaction.
+pub(crate) fn viewer_for_verified_person(ctx: &ToolCtx) -> UaResult<Viewer> {
+    Viewer::for_verified_person(ctx)
+}
+
+/// Deliver a message using a pre-resolved [`Viewer`] inside an existing
+/// [`WriteTx`].
+pub(crate) fn send_with_viewer_in_tx(
+    tx: &mut WriteTx<'_>,
+    viewer: &Viewer,
+    args: SendArgs,
+    minimize_body: bool,
+) -> UaResult<Value> {
+    send(tx, viewer, args, None, minimize_body)
+}
+
 /// Send mail as a hub service (`from`, for example `hub-node`), in the
 /// caller's transaction: to one session of `to_agent` when `to_session` is
 /// given, else label mail. `message_id` is the service's client id: a retry
@@ -2199,6 +2246,12 @@ async fn coordination_manage(ctx: ToolCtx, a: CoordinationArgs) -> UaResult<Valu
         "task_holds" => governance::task_holds(ctx, action_params(action, params)?).await,
         "task_hold_get" => governance::task_hold_get(ctx, action_params(action, params)?).await,
         "task_claim_release" => governance::task_claim_release(ctx, action_params(action, params)?).await,
+        "task_review_accept" => {
+            super::tasks::review::task_review_accept(ctx, action_params(action, params)?).await
+        }
+        "task_review_send_back" => {
+            super::tasks::review::task_review_send_back(ctx, action_params(action, params)?).await
+        }
         "project_repo_bind" => governance::project_repo_bind(ctx, action_params(action, params)?).await,
         "project_repo_unbind" => governance::project_repo_unbind(ctx, action_params(action, params)?).await,
         "project_repo_get" => governance::project_repo_get(ctx, action_params(action, params)?).await,

@@ -482,3 +482,35 @@ it("shows Run unavailable alert on 404 and 403 from run_get", async () => {
   expect(await screen.findByRole("heading", { name: "Run unavailable" })).toBeTruthy();
   expect(screen.getByRole("alert").textContent).toContain("run_get is not in this profile");
 });
+
+it("displays task run count (run X of Y) distinctly from attempt on RunsPage", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "run_list") {
+      return [
+        200,
+        {
+          runs: [
+            {
+              kind: "dispatch",
+              run_id: "run-99-r2",
+              status: "finished",
+              agent: "builder-1",
+              started_at: "2026-12-30T10:00:00Z",
+              ended_at: "2026-12-30T10:05:00Z",
+              task_id: 99,
+              task_run_index: 2,
+              task_run_count: 3,
+              review_on_finish: true,
+              reviewer_label: "operator",
+            },
+          ],
+          truncated: false,
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+  openApp("/ui/app/runs");
+  expect(await screen.findByText(/run 2 of 3/)).toBeTruthy();
+});

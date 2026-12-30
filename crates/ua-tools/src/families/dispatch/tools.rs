@@ -57,6 +57,17 @@ pub struct TaskArgs {
     /// Wall-clock limit on the node, 1-21600 seconds (default 3600). Only with `node`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_timeout_s: Option<i64>,
+    /// When true, a `finished` outcome moves the task into `waiting_review` for
+    /// a verified human reviewer (instead of marking it `done`) until accepted
+    /// or sent back (`#3468` A4). Defaults to `false` for existing callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_on_finish: Option<bool>,
+    /// Explicit active human user id in the organization to receive the review
+    /// when `review_on_finish` is true. Optional when the caller is a verified
+    /// human (defaults to the caller); required when an agent or system caller
+    /// opts into `review_on_finish: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_user_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -393,9 +404,19 @@ fn expect_one_link(n: usize, run_id: &str) -> UaResult<()> {
 
 /// Argument keys of a `dispatch_task` approval payload; the rest of the
 /// payload is the binding resolved from them.
-const ARG_KEYS: [&str; 8] =
-    ["task_id", "agent", "harness", "prompt", "lease_seconds", "node", "backend", "node_timeout_s"];
-const BOUND_KEYS: [&str; 19] = [
+const ARG_KEYS: [&str; 10] = [
+    "task_id",
+    "agent",
+    "harness",
+    "prompt",
+    "lease_seconds",
+    "node",
+    "backend",
+    "node_timeout_s",
+    "review_on_finish",
+    "reviewer_user_id",
+];
+const BOUND_KEYS: [&str; 20] = [
     "node_cwd",
     "env_sha256",
     "env_denylist",
@@ -415,6 +436,7 @@ const BOUND_KEYS: [&str; 19] = [
     "prompt_bytes",
     "prompt_text",
     "passes_session_credential_of",
+    "reviewer_label",
 ];
 
 /// What a harness launch is bound to, as approval payload fields: the
@@ -883,6 +905,92 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             if prompt.len() > PROMPT_CAP {
                 return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
             }
+            let review_on_finish = a.review_on_finish.unwrap_or(false);
+            if !review_on_finish && a.reviewer_user_id.is_some() {
+                return Err(UaError::invalid(
+                    "reviewer_user_id is valid only when review_on_finish is true",
+                ));
+            }
+            let explicit_reviewer = match a.reviewer_user_id.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(UaError::invalid("reviewer_user_id must not be blank"));
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            let review_cfg = if review_on_finish {
+                let (uid, label) = if let Some(uid) = explicit_reviewer {
+                    let m = ua_store::people::membership_of(tx, &caller.org_id, uid)?.ok_or_else(|| {
+                        UaError::denied(
+                            "invalid_reviewer",
+                            format!("reviewer_user_id {uid:?} is not an active member of this organization"),
+                        )
+                    })?;
+                    if !m.user_active || !m.org_active {
+                        return Err(UaError::denied(
+                            "invalid_reviewer",
+                            format!("reviewer_user_id {uid:?} is inactive"),
+                        ));
+                    }
+                    let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
+                        UaError::denied("invalid_reviewer", format!("reviewer_user_id {uid:?} has unknown role"))
+                    })?;
+                    ua_org::authz::role_permits_call(
+                        ua_org::authz::CallerMembership { role, org_active: m.org_active },
+                        false,
+                    )?;
+                    (m.user_id, m.name)
+                } else if ua_org::authz::person(&caller) {
+                    if let Some(uid) = ua_org::authz::person_user_id(&caller) {
+                        let m = ua_org::authz::caller_membership(tx, &caller)?.ok_or_else(|| {
+                            UaError::denied(
+                                "reviewer_required",
+                                "caller holds no active human membership in this organization",
+                            )
+                        })?;
+                        ua_org::authz::role_permits_call(m, false)?;
+                        (uid.to_string(), caller.label.clone())
+                    } else {
+                        let m = ua_store::people::membership_by_name(tx, &caller.org_id, &caller.label)?
+                            .ok_or_else(|| {
+                                UaError::denied(
+                                    "reviewer_required",
+                                    "review_on_finish requires an active human membership or explicit reviewer_user_id",
+                                )
+                            })?;
+                        if !m.user_active || !m.org_active {
+                            return Err(UaError::denied(
+                                "reviewer_required",
+                                "caller human membership is inactive",
+                            ));
+                        }
+                        let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
+                            UaError::denied("reviewer_required", "caller human membership has unknown role")
+                        })?;
+                        ua_org::authz::role_permits_call(
+                            ua_org::authz::CallerMembership { role, org_active: m.org_active },
+                            false,
+                        )?;
+                        (m.user_id, m.name)
+                    }
+                } else {
+                    return Err(UaError::denied(
+                        "reviewer_required",
+                        "review_on_finish requires a verified human caller or an explicit active reviewer_user_id in the organization",
+                    ));
+                };
+                ua_store::task_review::RunReviewConfig {
+                    review_on_finish: true,
+                    reviewer_user_id: Some(uid),
+                    reviewer_label: Some(label),
+                }
+            } else {
+                ua_store::task_review::RunReviewConfig::default()
+            };
+
             let prompt_sha = sha256_hex(&prompt);
             let mut payload = json!({
                 "task_id": tid,
@@ -892,6 +1000,11 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 "prompt_source": source,
                 "prompt_sha256": prompt_sha,
             });
+            if review_cfg.review_on_finish {
+                payload["review_on_finish"] = json!(true);
+                payload["reviewer_user_id"] = json!(review_cfg.reviewer_user_id);
+                payload["reviewer_label"] = json!(review_cfg.reviewer_label);
+            }
             if let Some(o) = payload.as_object_mut() {
                 o.extend(harness_binding(h2.as_ref(), workdir.as_deref(), &ag));
             }
@@ -970,7 +1083,9 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                     caller.org_id,
                 ],
             )?;
+            ua_store::task_review::set_run_review_config(tx, &caller.org_id, &run_id, &review_cfg)?;
             bind_task(tx, &caller.org_id, tid, &run_id, &ag, &lease_at)?;
+            ua_store::task_review::clear_waiting_review_on_dispatch(tx, &caller.org_id, tid)?;
             link_approval_id(tx, &caller.org_id, approval_id, &run_id)?;
             record_transition(
                 tx,

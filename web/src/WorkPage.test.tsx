@@ -705,3 +705,108 @@ it("refetches once for a burst of events and stops when signed out", () => {
   expect(source.closed).toBe(true);
   stop();
 });
+
+it("shows the pending review banner in TaskDrawer with R2 evidence and bound Accept / Send back", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            evidence_ref: "pr#1@old-r1",
+            waiting_review_run_id: "run-1-r2",
+            review_generation: 2,
+            pending_review_run: {
+              run_id: "run-1-r2",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T10:00:00Z",
+              evidence_ref: "pr#2@new-r2",
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 2,
+              task_run_count: 2,
+            },
+          }),
+        },
+      ];
+    }
+    if (tool === "coordination_manage" && args.action === "task_review_accept") {
+      return [
+        200,
+        {
+          ok: true,
+          task_id: 1,
+          run_id: "run-1-r2",
+          status: "done",
+          review_generation: 3,
+          completed_at: "2026-12-30T10:05:00Z",
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+
+  open({ task: 1 });
+  expect(await screen.findByText(/run 2 of 2/i)).toBeTruthy();
+  const dialog = document.querySelector("dialog")!;
+  expect(within(dialog).getByText("pr#2@new-r2")).toBeTruthy();
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+  await waitFor(() =>
+    expect(
+      calls.some(
+        (c) =>
+          c.tool === "coordination_manage" &&
+          c.args.action === "task_review_accept" &&
+          (c.args.params as Record<string, unknown>).run_id === "run-1-r2" &&
+          (c.args.params as Record<string, unknown>).review_generation === 2,
+      ),
+    ).toBe(true),
+  );
+  expect(await within(dialog).findByText(/Accepted\. Task marked done\./i)).toBeTruthy();
+});
+
+it("does not display prior run task.evidence_ref inside TaskDrawer pending review banner when pending_review_run has no evidence", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "1") {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/1",
+          task: fullTask(1, {
+            title: "Alpha",
+            status: "waiting_review",
+            evidence_ref: "pr#1@old-r1",
+            waiting_review_run_id: "run-1-r2",
+            review_generation: 3,
+            pending_review_run: {
+              run_id: "run-1-r2",
+              agent: "builder-1",
+              state: "finished",
+              ended_at: "2026-12-30T10:00:00Z",
+              evidence_ref: null,
+              reviewer_label: "operator",
+              attempt: 1,
+              fence: 1,
+              task_run_index: 2,
+              task_run_count: 2,
+            },
+          }),
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+
+  open({ task: 1 });
+  expect(await screen.findByText(/run 2 of 2/i)).toBeTruthy();
+  const banner = screen.getByRole("region", { name: "Pending run review" });
+  expect(within(banner).queryByText("pr#1@old-r1")).toBeNull();
+});

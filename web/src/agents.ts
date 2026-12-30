@@ -1606,6 +1606,7 @@ export interface DispatchTaskArgs {
   backend: string;
   prompt?: string;
   node_timeout_s?: number;
+  review_on_finish?: boolean;
 }
 
 export interface FrozenDispatchRequest {
@@ -1627,6 +1628,8 @@ export interface BoundNodeDispatch {
   nodeTimeoutS: number;
   promptSource: "task" | "args";
   promptSha256: string;
+  reviewOnFinish: boolean;
+  reviewerLabel: string | null;
 }
 
 export interface DispatchTaskRoutedResponse {
@@ -1732,6 +1735,8 @@ export function parseBoundNodeDispatch(
     nodeTimeoutS: node_timeout_s,
     promptSource: prompt_source,
     promptSha256: prompt_sha256,
+    reviewOnFinish: p.review_on_finish === true,
+    reviewerLabel: isNonEmptyString(p.reviewer_label) ? p.reviewer_label.trim() : null,
   };
 }
 
@@ -1794,6 +1799,11 @@ export function validateParkedDispatch(
     if (bound.taskId !== request.args.task_id) {
       blockingIssues.push(
         `Task mismatch: requested #${request.args.task_id}, but the hub parked #${bound.taskId}.`,
+      );
+    }
+    if (request.args.review_on_finish === true && bound.reviewOnFinish !== true) {
+      blockingIssues.push(
+        "Review-on-finish mismatch: requested review on finish, but the hub parked a run without review_on_finish.",
       );
     }
   }
