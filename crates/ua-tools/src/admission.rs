@@ -317,15 +317,19 @@ fn given(args: &Value, key: &str) -> bool {
 /// More hops than any chain of doors has; a longer one is a loop.
 const MAX_HOPS: usize = 4;
 
-/// The operation a call finally runs and its arguments, following every door
-/// and routed action. `None` for one the table refuses.
-fn resolve(name: &str, args: &Value) -> Option<(String, Value)> {
+/// The final operation, its arguments and whether they pass through
+/// `Registry::call`. `None` for a route the table refuses.
+fn resolve(name: &str, args: &Value) -> Option<(String, Value, bool)> {
     let (mut name, mut args) = (name.to_string(), args.clone());
+    let mut via_registry = true;
     for _ in 0..MAX_HOPS {
-        let Some(route) = routes::route(&name, &args).ok()? else { return Some((name, args)) };
+        let Some(route) = routes::route(&name, &args).ok()? else {
+            return Some((name, args, via_registry));
+        };
+        via_registry = matches!(route.target, Target::Nested(_));
         match route.target {
             Target::Standalone(t) | Target::Nested(t) => (name, args) = (t.to_string(), route.args),
-            Target::Own => return Some((routes::own_key(route.manager, route.action), route.args)),
+            Target::Own => return Some((routes::own_key(route.manager, route.action), route.args, false)),
             Target::Refused => return None,
         }
     }
@@ -340,7 +344,9 @@ pub(crate) fn classify(reg: &Registry, name: &str, args: &Value) -> (String, Adm
     const WRITE: Admission = Admission::Charged(Work::Write);
     #[cfg(test)]
     looked::CLASS.with(|n| n.set(n.get() + 1));
-    let Some((operation, mut routed)) = resolve(name, args) else { return (name.to_string(), WRITE) };
+    let Some((operation, mut routed, via_registry)) = resolve(name, args) else {
+        return (name.to_string(), WRITE);
+    };
     let def = reg.get(&operation);
     // What the tool's own handler sees: no arguments are an empty object,
     // and the per-call output flag every tool takes is not one of its own.
@@ -349,8 +355,10 @@ pub(crate) fn classify(reg: &Registry, name: &str, args: &Value) -> (String, Adm
         if routed.is_null() {
             routed = json!({});
         }
-        if operation == name {
-            let _ = crate::registry::extract_full_output(d, &mut routed);
+        // Nested calls enter the registry again. Standalone handlers get
+        // the raw params and must still reject an unexpected field.
+        if via_registry && crate::registry::extract_full_output(d, &mut routed).is_err() {
+            return (operation, WRITE);
         }
     }
     let valid = reg.check_tool_args(name, args).is_ok()
@@ -450,6 +458,21 @@ mod tests {
         let (operation, _) = classify(crate::builtin_registry_shared(), "coordination_manage", &handoff);
         assert_eq!(operation, "delegate");
         assert_eq!(coordinate("handoff", json!({ "to_agent": "builder-1", "title": "x" })), WRITE);
+    }
+
+    #[test]
+    fn only_nested_calls_take_the_output_flag_in_params() {
+        let mut args = json!({ "action": "compare", "params": { "left": {}, "right": {} } });
+        assert_eq!(of("export_data", args.clone()), READ);
+        for flag in [json!(true), json!(false), Value::Null] {
+            args["params"]["full_output"] = flag;
+            assert_eq!(of("export_data", args.clone()), READ);
+        }
+        args["params"]["full_output"] = json!("yes");
+        assert_eq!(of("export_data", args), WRITE);
+
+        // A standalone handler receives params directly, including unknown fields.
+        assert_eq!(of("plan_manage", json!({ "action": "list", "params": { "full_output": true } })), WRITE);
     }
 
     #[test]
