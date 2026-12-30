@@ -81,12 +81,17 @@ impl H {
         self.call(who, "coordination_manage", json!({ "action": action, "params": params })).await
     }
 
-    /// Park the call, approve it as the operator, and retry it.
-    async fn gated(&self, who: &Caller, tool: &str, args: Value) -> Value {
-        let parked = self.call(who, tool, args.clone()).await.unwrap_err();
+    async fn park(&self, who: &Caller, tool: &str, args: &Value) -> i64 {
+        let parked = self.err(who, tool, args.clone()).await;
         let UaError::ApprovalRequired { approval_id, .. } = parked else {
             panic!("expected an approval: {parked:?}")
         };
+        approval_id
+    }
+
+    /// Park the call, approve it as the operator, and retry it.
+    async fn gated(&self, who: &Caller, tool: &str, args: Value) -> Value {
+        let approval_id = self.park(who, tool, &args).await;
         self.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
         self.ok(who, tool, args).await
     }
@@ -141,6 +146,11 @@ impl H {
             .unwrap()
     }
 
+    fn approval_payload(&self, id: i64) -> Value {
+        let payload = self.scalar(&format!("SELECT payload FROM approvals WHERE id = {id}"));
+        serde_json::from_str(payload.as_str().unwrap()).unwrap()
+    }
+
     fn events(&self, kind: &str) -> i64 {
         self.scalar(&format!(
             "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.node' AND json_extract(payload, '$.kind') = '{kind}'"
@@ -161,10 +171,7 @@ async fn work_is_approved_claimed_and_settled_by_its_receipt() {
     let e = h.err(&lead(), "node_dispatch", args.clone()).await;
     let UaError::ApprovalRequired { approval_id, tool } = e else { panic!("expected an approval") };
     assert_eq!(tool, "node_dispatch");
-    let payload: Value = serde_json::from_str(
-        h.scalar(&format!("SELECT payload FROM approvals WHERE id = {approval_id}")).as_str().unwrap(),
-    )
-    .unwrap();
+    let payload = h.approval_payload(approval_id);
     assert_eq!(payload["prompt"], "fix the build");
     assert_eq!(payload["cwd"], "/srv/work/repo");
     assert_eq!(payload["timeout_s"], 3600);
@@ -649,10 +656,7 @@ async fn follow_ups_reach_a_running_acp_session() {
         panic!("expected an approval: {parked:?}")
     };
     assert_eq!(tool, "node_followup");
-    let payload: Value = serde_json::from_str(
-        h.scalar(&format!("SELECT payload FROM approvals WHERE id = {approval_id}")).as_str().unwrap(),
-    )
-    .unwrap();
+    let payload = h.approval_payload(approval_id);
     assert_eq!(payload["summary"], format!("follow-up (queue) into {id} on {NODE}"));
     assert_eq!(payload["prompt"], "then open a PR");
     assert_eq!(payload["backend"], "acp:claude");
@@ -792,6 +796,108 @@ async fn routed_task(h: &H) -> i64 {
     let id = h.ok(&lead(), "task_add", json!({ "title": "Port the widget" })).await["id"].as_i64().unwrap();
     h.sql(&format!("UPDATE tasks SET worktree_path = '/srv/work/widget' WHERE id = {id}"));
     id
+}
+
+/// Check the parked preview against the actual claim, including the node's
+/// execution timeout (which is separate from the dispatch lease).
+#[tokio::test]
+async fn routed_start_delivers_the_preview_once_on_concurrent_retries() {
+    use sha2::{Digest, Sha256};
+
+    let h = H::new();
+    h.register_default().await;
+    let tid = routed_task(&h).await;
+    h.sql(&format!("UPDATE tasks SET notes = 'Preserve π and 🦀' WHERE id = {tid}"));
+    let builder = device();
+    let args = json!({
+        "task_id": tid, "agent": builder.label, "node": NODE, "backend": "acp:claude",
+        "node_timeout_s": 90, "lease_seconds": 1800,
+    });
+    let approval_id = h.park(&builder, "dispatch_task", &args).await;
+    let preview = h.approval_payload(approval_id);
+    assert_eq!(preview["task_id"], tid);
+    assert_eq!(preview["agent"], builder.label);
+    assert_eq!(preview["node"], NODE);
+    assert_eq!(preview["backend"], "acp:claude", "explicit backend overrides first advertised");
+    assert_eq!(preview["node_cwd"], "/srv/work/widget");
+    assert_eq!(preview["node_timeout_s"], 90);
+    assert_eq!(preview["prompt_source"], "task");
+    let prompt = preview["prompt_text"].as_str().unwrap();
+    assert!(prompt.contains("Port the widget"));
+    assert!(prompt.contains("Preserve π and 🦀"));
+    assert!(prompt.contains(preview["run_id"].as_str().unwrap()));
+    assert_eq!(preview["prompt_bytes"], prompt.len());
+    assert_eq!(preview["prompt_sha256"], hex::encode(Sha256::digest(prompt.as_bytes())));
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM node_dispatch"), 0);
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+
+    let retries = tokio::join!(
+        h.call(&builder, "dispatch_task", args.clone()),
+        h.call(&builder, "dispatch_task", args),
+    );
+    let launched = match retries {
+        (Ok(run), Err(UaError::Conflict(why))) | (Err(UaError::Conflict(why)), Ok(run)) => {
+            assert!(why.contains("already_claimed"), "{why}");
+            run
+        }
+        other => panic!("expected one launch and one busy task: {other:?}"),
+    };
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM dispatch_runs"), 1);
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM node_dispatch"), 1);
+    assert_eq!(h.scalar(&format!("SELECT status FROM approvals WHERE id = {approval_id}")), "consumed");
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'dispatch_task'"), 1);
+    let claim = h.claim().await;
+    let item = &claim["item"];
+    assert_eq!(item["item_id"], launched["item_id"]);
+    for key in ["task_id", "run_id", "agent", "node", "backend"] {
+        assert_eq!(item[key], preview[key], "{key}");
+    }
+    assert_eq!(item["cwd"], preview["node_cwd"]);
+    assert_eq!(item["timeout_s"], preview["node_timeout_s"]);
+    assert_eq!(item["prompt"], prompt);
+    assert!(h.claim().await["item"].is_null());
+}
+
+#[tokio::test]
+async fn routed_start_requires_a_fresh_preview_when_the_worktree_moves() {
+    let h = H::new();
+    h.register_default().await;
+    let tid = routed_task(&h).await;
+    let builder = device();
+    let args = json!({
+        "task_id": tid, "agent": builder.label, "node": NODE, "prompt": "Check π\nKeep this line.",
+    });
+    let approval_id = h.park(&builder, "dispatch_task", &args).await;
+    let original = h.approval_payload(approval_id);
+    assert_eq!(original["node_cwd"], "/srv/work/widget");
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+
+    // A sibling with a shared prefix is outside the advertised root.
+    h.sql(&format!("UPDATE tasks SET worktree_path = '/srv/work-other/widget' WHERE id = {tid}"));
+    let err = h.err(&builder, "dispatch_task", args.clone()).await;
+    assert_eq!(reason(&err), "approval_binding_changed");
+    assert!(err.to_string().contains("node_cwd"), "{err}");
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM dispatch_runs"), 0);
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM node_dispatch"), 0);
+    assert_eq!(h.scalar(&format!("SELECT status FROM approvals WHERE id = {approval_id}")), "approved");
+
+    let fresh_id = h
+        .scalar("SELECT id FROM approvals WHERE tool = 'dispatch_task' AND status = 'pending'")
+        .as_i64()
+        .unwrap();
+    let fresh = h.approval_payload(fresh_id);
+    assert_eq!(fresh["node_cwd"], "/srv/work");
+    assert_eq!(fresh["prompt_source"], "args");
+    assert_eq!(fresh["prompt"], args["prompt"]);
+    assert_eq!(fresh["prompt_sha256"], original["prompt_sha256"]);
+    assert_eq!(fresh["run_id"], original["run_id"]);
+    h.ok(&human(), "approval_resolve", json!({ "id": fresh_id, "decision": "approve" })).await;
+    let launched = h.ok(&builder, "dispatch_task", args).await;
+    let claim = h.claim().await;
+    let item = &claim["item"];
+    assert_eq!(item["item_id"], launched["item_id"]);
+    assert_eq!(item["cwd"], fresh["node_cwd"]);
+    assert_eq!(item["prompt"], fresh["prompt"]);
 }
 
 #[tokio::test]

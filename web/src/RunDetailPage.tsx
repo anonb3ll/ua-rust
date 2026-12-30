@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment } from "react";
+import { dispatchStop } from "./dispatchStop";
 import {
   asText,
   formatDetailFields,
@@ -8,6 +9,7 @@ import {
   isValidRunId,
   parseTaskId,
   runDetailQuery,
+  type RunRow,
 } from "./runs";
 
 export function RunDetailPage({ id }: { id: string }) {
@@ -53,37 +55,29 @@ export function RunDetailPage({ id }: { id: string }) {
         </div>
       </div>
 
-      {detail.isError && (
-        <>
-          <h1 className="text-2xl font-semibold">Run unavailable</h1>
-          <p role="alert" className="my-3 text-sm text-danger">
-            {detail.error.message}
-          </p>
-        </>
-      )}
-
       {detail.isPending ? (
         <p role="status" className="text-sm text-muted">
           Loading run <span className="font-mono">{trimmed}</span>…
         </p>
-      ) : !detail.isError && !run ? (
+      ) : detail.isError || !run ? (
         <>
           <h1 className="text-2xl font-semibold">Run unavailable</h1>
           <p role="alert" className="my-3 text-sm text-danger">
-            unknown run {JSON.stringify(trimmed)}
+            {detail.isError ? detail.error.message : `unknown run ${JSON.stringify(trimmed)}`}
           </p>
         </>
-      ) : run ? (
+      ) : (
         <RunDetailBody run={run} />
-      ) : null}
+      )}
     </>
   );
 }
 
-function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & Record<string, unknown>> }) {
+function RunDetailBody({ run }: { run: RunRow }) {
   const runId = asText(run.run_id);
   const kind = asText(run.kind);
   const status = asText(run.status);
+  const stop = dispatchStop(run);
   const agent = asText(run.agent);
   const startedAt = asText(run.started_at);
   const endedAt = asText(run.ended_at);
@@ -114,6 +108,9 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
       <p className="mt-2 flex flex-wrap items-center gap-1.5 text-sm">
         <span className="chip">{kind}</span>
         <span className="chip">{status}</span>
+        {stop && (
+          <span className={stop.confirmed ? "chip chip-ok" : "chip chip-warn"}>{stop.label}</span>
+        )}
         {abandoned && (
           <span className="chip chip-bad">
             abandoned{abandonReason ? `: ${abandonReason}` : ""}
@@ -124,12 +121,18 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
           {endedAt ? (
             <>
               {" "}
-              · ended <time dateTime={endedAt}>{endedAt}</time>
+              · {stop?.recorded ?? "ended"} <time dateTime={endedAt}>{endedAt}</time>
             </>
           ) : null}{" "}
           · {evidenceCount} ledger event(s)
         </span>
       </p>
+
+      {stop && !stop.confirmed && (
+        <p role="status" className="mt-2 text-sm text-warn">
+          Work may still be running. The hub blocks another dispatch for this task until the stop is confirmed.
+        </p>
+      )}
 
       <div className="mt-3 grid gap-1 text-sm">
         {taskId !== null && (
