@@ -60,9 +60,14 @@ store is merged; until then the hub's environment is the only source.
 | `dispatch_cancel` | The run's agent, or an operator. The run records `cancelled_by`, and the cancel event says whether it acted for another agent. |
 | `dispatch_retry_cancellation`, `dispatch_confirm_cancellation` | An operator (a verified human), under a profile that lists the tools. |
 
-The shipped operator profile allowlist does not include `dispatch_task` or
-`dispatch_cancel`. A session that enforces profiles must therefore be a
-human, or run with a wider profile, to reach these tools.
+The shipped `operator` profile allowlist includes `dispatch_cancel` (plus
+`dispatch_confirm_cancellation`, `dispatch_retry_cancellation`, and
+`dispatch_kill_switch`), but does not include `dispatch_task`. Because
+authenticated HTTP and browser sessions enforce their configured profile
+(`enforce_profile = true`), a verified human running under `operator` cannot
+call `dispatch_task` — the caller must also hold a profile that admits
+`dispatch_task`, such as `coordinator` (which `ua init` writes for the initial
+hub owner).
 
 `dispatch_task` and `dispatch_resume` also run the governance claim gate
 before any approval is asked for: a paused, terminated or retired target
