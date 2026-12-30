@@ -7,7 +7,7 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RunDetailPage } from "./RunDetailPage";
 import {
@@ -23,6 +23,7 @@ import {
   validateRunsSearch,
 } from "./runs";
 import { RunsPage } from "./RunsPage";
+import { taskDetailQuery } from "./tasks";
 
 interface ToolCall {
   url: string;
@@ -199,7 +200,7 @@ function openApp(initialPath: string) {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return { router };
+  return { client, router };
 }
 
 it("redacts every secret-shaped key at any depth matching ui/mod.rs", () => {
@@ -412,6 +413,67 @@ it("hides a prior stop confirmation when the refresh is denied", async () => {
   expect(await screen.findByText("Run access denied")).toBeTruthy();
   expect(screen.queryByText("Stop confirmed")).toBeNull();
   expect(screen.queryByRole("region", { name: "Details" })).toBeNull();
+});
+
+const reviewRunId = "run-42-r2";
+const reviewTask = { status: "waiting_review", waiting_review_run_id: reviewRunId };
+
+function mockFinishedDispatch(readTask: () => [number, unknown]) {
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [200, { run: sampleRun(String(args.run_id), { kind: "dispatch", status: "finished" }) }];
+    }
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "42") {
+      return readTask();
+    }
+    return [404, { message: "unexpected tool" }];
+  };
+}
+
+it("links a finished dispatch awaiting review to its task drawer", async () => {
+  mockFinishedDispatch(() => [200, { task: reviewTask }]);
+  openApp(`/ui/app/runs/${reviewRunId}`);
+
+  const link = await screen.findByRole("link", { name: "Awaiting review" });
+  expect(link.getAttribute("href")).toBe("/ui/app/work?task=42");
+  expect(calls.map((c) => c.tool)).toEqual(["run_get", "platform_object_get"]);
+});
+
+it("leaves the review link off an older attempt of the same task", async () => {
+  mockFinishedDispatch(() => [200, { task: reviewTask }]);
+  const { client } = openApp("/ui/app/runs/run-42-r1");
+
+  await act(async () => {
+    await waitFor(() => expect(client.getQueryState(taskDetailQuery(42).queryKey)?.status).toBe("success"));
+  });
+  expect(screen.getByRole("heading", { name: "Run run-42-r1" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Awaiting review" })).toBeNull();
+});
+
+it.each([403, 404])("keeps run detail usable when task detail returns %i", async (status) => {
+  mockFinishedDispatch(() => [status, { message: "Task unavailable" }]);
+  const { client } = openApp(`/ui/app/runs/${reviewRunId}`);
+
+  await waitFor(() => expect(client.getQueryState(taskDetailQuery(42).queryKey)?.status).toBe("error"));
+  expect(screen.getByRole("region", { name: "Details" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "#42" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Awaiting review" })).toBeNull();
+});
+
+it("clears the review link when Refresh finds that the review has been resolved", async () => {
+  let taskStatus = "waiting_review";
+  mockFinishedDispatch(() => [200, { task: { ...reviewTask, status: taskStatus } }]);
+  const { client } = openApp(`/ui/app/runs/${reviewRunId}`);
+  expect(await screen.findByRole("link", { name: "Awaiting review" })).toBeTruthy();
+
+  taskStatus = "done";
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(client.getQueryData(taskDetailQuery(42).queryKey)?.task.status).toBe("done"));
+  });
+  expect(screen.queryByRole("link", { name: "Awaiting review" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Details" })).toBeTruthy();
 });
 
 it("renders RunDetailPage with summary, evidence count, cross-links, redacted alphabetical details, and zero localStorage caching", async () => {
@@ -691,5 +753,5 @@ it("shows empty-answer notice, refusal notice, and local-harness notice cleanly 
   openApp("/ui/app/runs/run-local-1");
   const localRegion = await screen.findByRole("region", { name: "Run answer" });
   expect(within(localRegion).getByText(/local harness run \(codex\)/i)).toBeTruthy();
-  expect(calls.map((c) => c.tool)).toEqual(["run_get"]);
+  await waitFor(() => expect(calls.map((c) => c.tool)).toEqual(["run_get", "platform_object_get"]));
 });
