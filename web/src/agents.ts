@@ -27,7 +27,7 @@ import {
   type SessionRow,
 } from "./coord";
 import { asText, isTruthy, parseTaskId, type RunListResponse, type RunRow } from "./runs";
-import type { Priority } from "./tasks";
+import type { Priority, TaskObjectResponse } from "./tasks";
 
 /** Non-agent node backends excluded from dispatch_task routing (`dispatch/tools.rs`). */
 const NON_RUNNABLE_BACKENDS = new Set(["acceptance", "command"]);
@@ -280,14 +280,34 @@ export interface AgentConversationThread {
 }
 
 export interface AgentMessagesData {
+  rows: AgentMessageRow[];
   threads: AgentConversationThread[];
   totalMessages: number;
   inboundError: Error | null;
   outboundError: Error | null;
 }
 
+export interface PartitionedAgentMessages {
+  directThreads: AgentConversationThread[];
+  allThreads: AgentConversationThread[];
+  otherCount: number;
+}
+
 export const AGENT_MESSAGES_LIMIT = 50;
 export const AGENT_OPEN_TASKS_LIMIT = 200;
+
+/**
+ * Mint an ASCII idempotency / message key valid for both `task_add`/`task_update`
+ * (`idempotency_key`, <= 200 chars, not starting with `handoff:`) and `message_send`
+ * (`message_id`, `[A-Za-z0-9._:-]`, not starting with `ts:`).
+ */
+export function mintActionKey(prefix: string): string {
+  const suffix =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${suffix}`;
+}
 
 /** Lazy read of open tasks for the inline Assign task panel. */
 export function agentOpenTasksQuery() {
@@ -325,14 +345,15 @@ export function agentMessagesQuery(agent: string) {
       rethrowIfUnauthorized(toRes, fromRes);
       const inbound = toPanelResult(toRes);
       const outbound = toPanelResult(fromRes);
-      const rows: AgentMessageRow[] = [];
-      if (inbound.ok) rows.push(...(inbound.data.messages ?? []));
-      if (outbound.ok) rows.push(...(outbound.data.messages ?? []));
+      const rawRows: AgentMessageRow[] = [];
+      if (inbound.ok) rawRows.push(...(inbound.data.messages ?? []));
+      if (outbound.ok) rawRows.push(...(outbound.data.messages ?? []));
+      const rows = dedupeAgentMessages(rawRows);
       const threads = groupAgentMessages(rows);
-      const totalMessages = threads.reduce((sum, t) => sum + t.messages.length, 0);
       return {
+        rows,
         threads,
-        totalMessages,
+        totalMessages: rows.length,
         inboundError: inbound.ok ? null : inbound.error,
         outboundError: outbound.ok ? null : outbound.error,
       };
@@ -340,11 +361,7 @@ export function agentMessagesQuery(agent: string) {
   });
 }
 
-/**
- * Deduplicate merged `to_agent` and `from_agent` rows and group into
- * conversations ordered newest-thread-first, chronological inside each thread.
- */
-export function groupAgentMessages(rows: AgentMessageRow[]): AgentConversationThread[] {
+export function dedupeAgentMessages(rows: AgentMessageRow[]): AgentMessageRow[] {
   const seen = new Map<string, AgentMessageRow>();
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]!;
@@ -355,9 +372,60 @@ export function groupAgentMessages(rows: AgentMessageRow[]): AgentConversationTh
       seen.set(key, row);
     }
   }
+  return Array.from(seen.values());
+}
+
+/** True when `m` is directly between `personLabel` and `agentLabel`. */
+export function isDirectConversationMessage(
+  m: AgentMessageRow,
+  agentLabel: string,
+  personLabel: string,
+): boolean {
+  if (!personLabel) return false;
+  const from = asText(m.from_agent).trim();
+  const to = asText(m.to_agent).trim();
+  return (from === agentLabel && to === personLabel) || (from === personLabel && to === agentLabel);
+}
+
+/**
+ * Only offer Reply on messages this agent sent to the signed-in person, so a
+ * reply never claims to answer a third agent while actually sending to this one.
+ */
+export function canReplyToAgentMessage(
+  m: AgentMessageRow,
+  agentLabel: string,
+  personLabel: string,
+): boolean {
+  if (!personLabel) return false;
+  const mid = asText(m.message_id).trim();
+  if (!mid) return false;
+  return asText(m.from_agent).trim() === agentLabel && asText(m.to_agent).trim() === personLabel;
+}
+
+/** Split deduplicated messages into the person's own conversation vs all mail involving the agent. */
+export function partitionAgentMessages(
+  rows: AgentMessageRow[],
+  agentLabel: string,
+  personLabel: string,
+): PartitionedAgentMessages {
+  const deduped = dedupeAgentMessages(rows);
+  const directRows = deduped.filter((m) => isDirectConversationMessage(m, agentLabel, personLabel));
+  return {
+    directThreads: groupAgentMessages(directRows),
+    allThreads: groupAgentMessages(deduped),
+    otherCount: deduped.length - directRows.length,
+  };
+}
+
+/**
+ * Deduplicate merged `to_agent` and `from_agent` rows and group into
+ * conversations ordered newest-thread-first, chronological inside each thread.
+ */
+export function groupAgentMessages(rows: AgentMessageRow[]): AgentConversationThread[] {
+  const deduped = dedupeAgentMessages(rows);
 
   const byConversation = new Map<string, AgentMessageRow[]>();
-  for (const row of seen.values()) {
+  for (const row of deduped) {
     const cid = asText(row.conversation_id).trim() || asText(row.message_id).trim() || `seq-${asInt(row.seq)}`;
     const list = byConversation.get(cid) ?? [];
     list.push(row);
@@ -381,6 +449,51 @@ export function groupAgentMessages(rows: AgentMessageRow[]): AgentConversationTh
     return b.conversationId.localeCompare(a.conversationId);
   });
   return threads;
+}
+
+/**
+ * Check whether assigning `task` to `targetAgent` would assign over another
+ * agent or target a closed task.
+ */
+export function assessTaskAssignmentConflict(
+  task: Pick<CompactTaskRow, "id" | "status" | "claimed_by" | "next_owner">,
+  targetAgent: string,
+): string[] {
+  const warnings: string[] = [];
+  const id = parseTaskId(task.id);
+  const label = id !== null ? `Task #${id}` : "This task";
+  const status = asText(task.status).trim().toLowerCase();
+  const claimedBy = asText(task.claimed_by).trim();
+  const nextOwner = asText(task.next_owner).trim();
+
+  if (status === "done" || status === "cancelled") {
+    warnings.push(`${label} is already ${status}.`);
+  }
+  if (claimedBy && claimedBy !== targetAgent) {
+    warnings.push(`${label} is currently claimed by ${claimedBy}.`);
+  }
+  if (nextOwner && nextOwner !== targetAgent) {
+    warnings.push(`${label} is already assigned to ${nextOwner}.`);
+  }
+  return warnings;
+}
+
+/** Look up one task by id before assigning when it is not in the loaded open-tasks page. */
+export async function fetchTaskForAssignCheck(taskId: number): Promise<CompactTaskRow> {
+  const res = await callTool<TaskObjectResponse>("platform_object_get", {
+    kind: "task",
+    id: taskId,
+  });
+  return {
+    id: res.task.id,
+    title: res.task.title,
+    status: res.task.status,
+    claimed_by: res.task.claimed_by,
+    next_owner: res.task.next_owner,
+    waiting_on: res.task.waiting_on,
+    updated_at: res.task.updated_at,
+    completed_at: res.task.completed_at,
+  };
 }
 
 /**
@@ -476,6 +589,7 @@ export interface SendAgentMessageInput {
   toAgent: string;
   act: AgentMessageAct;
   body: string;
+  messageId?: string;
   toSession?: string;
   taskId?: number | null;
   replyTo?: string;
@@ -496,6 +610,8 @@ export async function sendAgentMessage(
     body: input.body,
     expects_reply: Boolean(input.expectsReply),
   };
+  const messageId = input.messageId?.trim();
+  if (messageId) args.message_id = messageId;
   const session = input.toSession?.trim();
   if (session) args.to_session = session;
   if (typeof input.taskId === "number" && Number.isSafeInteger(input.taskId) && input.taskId > 0) {
@@ -537,7 +653,7 @@ export interface AssignResult {
 
 /**
  * Assign an existing task to `agent` by setting `next_owner` (never claiming)
- * and sending one message naming the task.
+ * and sending one message naming the task, using caller-owned idempotency keys.
  */
 export async function assignExistingTaskToAgent(input: {
   agent: string;
@@ -545,9 +661,15 @@ export async function assignExistingTaskToAgent(input: {
   taskTitle?: string | null;
   note?: string;
   toSession?: string;
+  updateKey: string;
+  messageKey: string;
 }): Promise<AssignResult> {
   try {
-    await callTool("task_update", { id: input.taskId, next_owner: input.agent });
+    await callTool("task_update", {
+      id: input.taskId,
+      next_owner: input.agent,
+      idempotency_key: input.updateKey,
+    });
   } catch (err) {
     throw new AssignStepError(
       "update",
@@ -568,6 +690,7 @@ export async function assignExistingTaskToAgent(input: {
       toAgent: input.agent,
       act: "request",
       body,
+      messageId: input.messageKey,
       taskId: input.taskId,
       toSession: input.toSession,
       expectsReply: true,
@@ -588,7 +711,8 @@ export async function assignExistingTaskToAgent(input: {
 
 /**
  * Create a new task, assign `next_owner` (never claiming), and send one
- * message naming the new task.
+ * message naming the new task, using caller-owned idempotency keys so retries
+ * never create duplicate tasks or messages.
  */
 export async function createAndAssignTaskToAgent(input: {
   agent: string;
@@ -598,10 +722,14 @@ export async function createAndAssignTaskToAgent(input: {
   notes?: string;
   message?: string;
   toSession?: string;
+  addKey: string;
+  updateKey: string;
+  messageKey: string;
 }): Promise<AssignResult> {
   const addArgs: Record<string, unknown> = {
     title: input.title.trim(),
     priority: input.priority,
+    idempotency_key: input.addKey,
   };
   const notes = input.notes?.trim();
   if (notes) addArgs.notes = notes;
@@ -617,7 +745,11 @@ export async function createAndAssignTaskToAgent(input: {
   }
 
   try {
-    await callTool("task_update", { id: taskId, next_owner: input.agent });
+    await callTool("task_update", {
+      id: taskId,
+      next_owner: input.agent,
+      idempotency_key: input.updateKey,
+    });
   } catch (err) {
     throw new AssignStepError("update", taskId, err instanceof Error ? err : new Error(String(err)));
   }
@@ -634,6 +766,7 @@ export async function createAndAssignTaskToAgent(input: {
       toAgent: input.agent,
       act: "request",
       body,
+      messageId: input.messageKey,
       taskId,
       toSession: input.toSession,
       expectsReply: true,
@@ -645,6 +778,60 @@ export async function createAndAssignTaskToAgent(input: {
     };
   } catch (err) {
     throw new AssignStepError("message", taskId, err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+/**
+ * Resume an in-progress assignment once a task already exists (never calls
+ * `task_add` again).
+ */
+export async function continueAssignFromStep(input: {
+  agent: string;
+  taskId: number;
+  created: boolean;
+  nextStep: "update" | "message";
+  body: string;
+  toSession?: string;
+  updateKey: string;
+  messageKey: string;
+}): Promise<AssignResult> {
+  if (input.nextStep === "update") {
+    try {
+      await callTool("task_update", {
+        id: input.taskId,
+        next_owner: input.agent,
+        idempotency_key: input.updateKey,
+      });
+    } catch (err) {
+      throw new AssignStepError(
+        "update",
+        input.taskId,
+        err instanceof Error ? err : new Error(String(err)),
+      );
+    }
+  }
+
+  try {
+    const sent = await sendAgentMessage({
+      toAgent: input.agent,
+      act: "request",
+      body: input.body,
+      messageId: input.messageKey,
+      taskId: input.taskId,
+      toSession: input.toSession,
+      expectsReply: true,
+    });
+    return {
+      taskId: input.taskId,
+      created: input.created,
+      delivery: describeMessageDelivery(sent),
+    };
+  } catch (err) {
+    throw new AssignStepError(
+      "message",
+      input.taskId,
+      err instanceof Error ? err : new Error(String(err)),
+    );
   }
 }
 

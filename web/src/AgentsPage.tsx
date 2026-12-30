@@ -15,16 +15,23 @@ import {
   agentsKeys,
   type AssignResult,
   AssignStepError,
+  assessTaskAssignmentConflict,
   assignExistingTaskToAgent,
   buildAgentsBoard,
+  canReplyToAgentMessage,
+  continueAssignFromStep,
   createAndAssignTaskToAgent,
   type DeliveryNotice,
   defaultAssignMessage,
   describeMessageDelivery,
+  fetchTaskForAssignCheck,
   type JoinedAgent,
+  mintActionKey,
   normalizeAgentSenderKind,
+  partitionAgentMessages,
   sendAgentMessage,
 } from "./agents";
+import { fetchSession } from "./api";
 import {
   asInt,
   formatMessageRecipient,
@@ -107,6 +114,19 @@ function messageStateBadge(m: AgentMessageRow): { label: string; chip: string } 
     return { label: "read", chip: "chip" };
   }
   return { label: "in mailbox", chip: "chip chip-warn" };
+}
+
+function threadHeadingLabel(messages: AgentMessageRow[]): string {
+  const taskIds = new Set<number>();
+  for (const m of messages) {
+    const tid = parseTaskId(m.task_id);
+    if (tid !== null) taskIds.add(tid);
+  }
+  if (taskIds.size === 1) {
+    const [only] = taskIds;
+    return `Conversation about task #${only}`;
+  }
+  return "Conversation";
 }
 
 export function AgentsPage() {
@@ -623,6 +643,37 @@ function AgentCard({
   );
 }
 
+interface AssignDraftKeys {
+  addKey: string;
+  updateKey: string;
+  messageKey: string;
+}
+
+function newAssignDraftKeys(): AssignDraftKeys {
+  return {
+    addKey: mintActionKey("ui-task-add"),
+    updateKey: mintActionKey("ui-task-assign"),
+    messageKey: mintActionKey("ui-assign-msg"),
+  };
+}
+
+interface PendingContinuation {
+  taskId: number;
+  created: boolean;
+  nextStep: "update" | "message";
+  body: string;
+  toSession?: string;
+  updateKey: string;
+  messageKey: string;
+  error: Error;
+}
+
+interface OverrideConfirmation {
+  taskId: number;
+  taskTitle: string | null;
+  warnings: string[];
+}
+
 function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
   const client = useQueryClient();
   const openTasksQuery = useQuery(agentOpenTasksQuery());
@@ -635,17 +686,26 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
   const [notes, setNotes] = useState("");
   const [newMessage, setNewMessage] = useState("");
   const [toSession, setToSession] = useState("");
+  const [draftKeys, setDraftKeys] = useState<AssignDraftKeys>(() => newAssignDraftKeys());
   const [submitting, setSubmitting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [stepError, setStepError] = useState<{
-    error: AssignStepError;
-    created: boolean;
-    retryBody: string;
-  } | null>(null);
+  const [lookupError, setLookupError] = useState<Error | null>(null);
+  const [overrideConfirm, setOverrideConfirm] = useState<OverrideConfirmation | null>(null);
+  const [addFailedError, setAddFailedError] = useState<Error | null>(null);
+  const [pendingTask, setPendingTask] = useState<PendingContinuation | null>(null);
   const [result, setResult] = useState<AssignResult | null>(null);
 
   const openTasks = openTasksQuery.data?.tasks ?? [];
   const openTasksTruncated = isTruthy(openTasksQuery.data?.truncated);
+
+  /** Rotate keys only when the user edits the draft or after a finished operation. */
+  function markDraftChanged() {
+    setDraftKeys(newAssignDraftKeys());
+    setValidationError(null);
+    setLookupError(null);
+    setOverrideConfirm(null);
+    setAddFailedError(null);
+  }
 
   function invalidateAfterAssign() {
     void client.invalidateQueries({ queryKey: agentsKeys.board() });
@@ -654,10 +714,67 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
     void client.invalidateQueries({ queryKey: taskKeys.all });
   }
 
+  function buildAssignBody(taskId: number, taskTitle: string | null, customText: string): string {
+    const trimmed = customText.trim();
+    if (!trimmed) return defaultAssignMessage(taskId, taskTitle);
+    return trimmed.includes(`#${taskId}`) ? trimmed : `Task #${taskId}: ${trimmed}`;
+  }
+
+  async function runExistingAssign(taskId: number, taskTitle: string | null) {
+    const body = buildAssignBody(taskId, taskTitle, note);
+    setSubmitting(true);
+    setOverrideConfirm(null);
+    setLookupError(null);
+    setAddFailedError(null);
+    setResult(null);
+    try {
+      const res = await assignExistingTaskToAgent({
+        agent: agent.label,
+        taskId,
+        taskTitle,
+        note: note.trim(),
+        toSession: toSession || undefined,
+        updateKey: draftKeys.updateKey,
+        messageKey: draftKeys.messageKey,
+      });
+      setResult(res);
+      setNote("");
+      setPendingTask(null);
+      setDraftKeys(newAssignDraftKeys());
+      invalidateAfterAssign();
+    } catch (err) {
+      const wrapped =
+        err instanceof AssignStepError
+          ? err
+          : new AssignStepError(
+              "update",
+              taskId,
+              err instanceof Error ? err : new Error(String(err)),
+            );
+      setPendingTask({
+        taskId,
+        created: false,
+        nextStep: wrapped.step === "message" ? "message" : "update",
+        body,
+        toSession: toSession || undefined,
+        updateKey: draftKeys.updateKey,
+        messageKey: draftKeys.messageKey,
+        error: wrapped.causeError,
+      });
+      if (wrapped.step === "message") {
+        invalidateAfterAssign();
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (pendingTask) return;
     setValidationError(null);
-    setStepError(null);
+    setLookupError(null);
+    setAddFailedError(null);
     setResult(null);
 
     if (mode === "existing") {
@@ -666,43 +783,29 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
         setValidationError("Select an open task or enter a valid positive task number.");
         return;
       }
-      const matched = openTasks.find((t) => parseTaskId(t.id) === parsedId);
-      const taskTitle = matched ? asText(matched.title) : null;
-      const trimmedNote = note.trim();
-      const retryBody = trimmedNote
-        ? trimmedNote.includes(`#${parsedId}`)
-          ? trimmedNote
-          : `Task #${parsedId}: ${trimmedNote}`
-        : defaultAssignMessage(parsedId, taskTitle);
 
-      setSubmitting(true);
-      try {
-        const res = await assignExistingTaskToAgent({
-          agent: agent.label,
-          taskId: parsedId,
-          taskTitle,
-          note: trimmedNote,
-          toSession: toSession || undefined,
-        });
-        setResult(res);
-        setNote("");
-        invalidateAfterAssign();
-      } catch (err) {
-        const wrapped =
-          err instanceof AssignStepError
-            ? err
-            : new AssignStepError(
-                "update",
-                parsedId,
-                err instanceof Error ? err : new Error(String(err)),
-              );
-        setStepError({ error: wrapped, created: false, retryBody });
-        if (wrapped.step === "message") {
-          invalidateAfterAssign();
+      // Inspect the task before assigning so we warn when assigning over someone or onto a closed task.
+      let taskToCheck = openTasks.find((t) => parseTaskId(t.id) === parsedId) ?? null;
+      if (!taskToCheck) {
+        setSubmitting(true);
+        try {
+          taskToCheck = await fetchTaskForAssignCheck(parsedId);
+        } catch (err) {
+          setLookupError(err instanceof Error ? err : new Error(String(err)));
+          setSubmitting(false);
+          return;
         }
-      } finally {
         setSubmitting(false);
       }
+
+      const warnings = assessTaskAssignmentConflict(taskToCheck, agent.label);
+      const taskTitle = asText(taskToCheck.title).trim() || null;
+      if (warnings.length > 0) {
+        setOverrideConfirm({ taskId: parsedId, taskTitle, warnings });
+        return;
+      }
+
+      await runExistingAssign(parsedId, taskTitle);
       return;
     }
 
@@ -711,6 +814,8 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
       setValidationError("Enter a title for the new task.");
       return;
     }
+
+    // Keep the existing draftKeys across retries (including lost responses on task_add).
     setSubmitting(true);
     try {
       const res = await createAndAssignTaskToAgent({
@@ -721,29 +826,38 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
         notes: notes.trim() || undefined,
         message: newMessage.trim() || undefined,
         toSession: toSession || undefined,
+        addKey: draftKeys.addKey,
+        updateKey: draftKeys.updateKey,
+        messageKey: draftKeys.messageKey,
       });
       setResult(res);
       setTitle("");
       setNotes("");
       setNewMessage("");
+      setPendingTask(null);
+      setDraftKeys(newAssignDraftKeys());
       invalidateAfterAssign();
     } catch (err) {
       const wrapped =
         err instanceof AssignStepError
           ? err
           : new AssignStepError("add", null, err instanceof Error ? err : new Error(String(err)));
-      const tid = wrapped.taskId;
-      const trimmedMsg = newMessage.trim();
-      const retryBody =
-        tid !== null
-          ? trimmedMsg
-            ? trimmedMsg.includes(`#${tid}`)
-              ? trimmedMsg
-              : `Task #${tid}: ${trimmedMsg}`
-            : defaultAssignMessage(tid, trimmedTitle)
-          : trimmedMsg;
-      setStepError({ error: wrapped, created: wrapped.step !== "add", retryBody });
-      if (wrapped.step !== "add") {
+      if (wrapped.step === "add" || wrapped.taskId === null) {
+        // task_add failed or response was lost: keep the exact same draftKeys so retry replays safely.
+        setAddFailedError(wrapped.causeError);
+      } else {
+        // Task already exists on the hub: lock to "continue from the failed step" only.
+        const body = buildAssignBody(wrapped.taskId, trimmedTitle, newMessage);
+        setPendingTask({
+          taskId: wrapped.taskId,
+          created: true,
+          nextStep: wrapped.step,
+          body,
+          toSession: toSession || undefined,
+          updateKey: draftKeys.updateKey,
+          messageKey: draftKeys.messageKey,
+          error: wrapped.causeError,
+        });
         invalidateAfterAssign();
       }
     } finally {
@@ -751,42 +865,56 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
     }
   }
 
-  async function handleRetryMessageOnly() {
-    if (!stepError || stepError.error.taskId === null) return;
-    const taskId = stepError.error.taskId;
-    const wasCreated = stepError.created;
-    const body = stepError.retryBody;
+  async function handleContinuePending() {
+    if (!pendingTask) return;
     setSubmitting(true);
     setValidationError(null);
     try {
-      const sent = await sendAgentMessage({
-        toAgent: agent.label,
-        act: "request",
-        body,
-        taskId,
-        toSession: toSession || undefined,
-        expectsReply: true,
+      const res = await continueAssignFromStep({
+        agent: agent.label,
+        taskId: pendingTask.taskId,
+        created: pendingTask.created,
+        nextStep: pendingTask.nextStep,
+        body: pendingTask.body,
+        toSession: pendingTask.toSession,
+        updateKey: pendingTask.updateKey,
+        messageKey: pendingTask.messageKey,
       });
-      setStepError(null);
-      setResult({
-        taskId,
-        created: wasCreated,
-        delivery: describeMessageDelivery(sent),
-      });
+      setResult(res);
+      setPendingTask(null);
+      setTitle("");
+      setNotes("");
+      setNewMessage("");
+      setNote("");
+      setDraftKeys(newAssignDraftKeys());
       invalidateAfterAssign();
     } catch (err) {
-      setStepError({
-        error: new AssignStepError(
-          "message",
-          taskId,
-          err instanceof Error ? err : new Error(String(err)),
-        ),
-        created: wasCreated,
-        retryBody: body,
+      const wrapped =
+        err instanceof AssignStepError
+          ? err
+          : new AssignStepError(
+              pendingTask.nextStep,
+              pendingTask.taskId,
+              err instanceof Error ? err : new Error(String(err)),
+            );
+      setPendingTask({
+        ...pendingTask,
+        nextStep: wrapped.step === "message" ? "message" : "update",
+        error: wrapped.causeError,
       });
+      if (wrapped.step === "message") {
+        invalidateAfterAssign();
+      }
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function handleAbandonPending() {
+    setPendingTask(null);
+    setAddFailedError(null);
+    setOverrideConfirm(null);
+    setDraftKeys(newAssignDraftKeys());
   }
 
   return (
@@ -798,8 +926,8 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
         <div>
           <h4 className="font-semibold">Assign a task to {agent.label}</h4>
           <p className="mt-0.5 text-xs text-muted">
-            Sets <code>next_owner</code> and sends one message naming the task. Does not claim the
-            task — {agent.label} still claims under its own label.
+            Assigns the task to {agent.label} and sends one message naming it. It starts when{" "}
+            {agent.label} claims it.
           </p>
         </div>
         <button type="button" className="btn" onClick={onClose}>
@@ -807,247 +935,356 @@ function AgentAssignPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () 
         </button>
       </div>
 
-      <div className="mb-3 flex flex-wrap gap-2" role="tablist" aria-label="Assignment mode">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "existing"}
-          className={mode === "existing" ? "btn btn-primary" : "btn"}
-          onClick={() => {
-            setMode("existing");
-            setValidationError(null);
-          }}
-        >
-          Existing task
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "new"}
-          className={mode === "new" ? "btn btn-primary" : "btn"}
-          onClick={() => {
-            setMode("new");
-            setValidationError(null);
-          }}
-        >
-          New task
-        </button>
-      </div>
-
-      <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-3">
-        {mode === "existing" ? (
-          <>
-            {openTasksQuery.isError && (
-              <p role="alert" className="text-xs text-warn">
-                Could not load open tasks ({openTasksQuery.error.message}) — enter a task number
-                directly below.
-              </p>
-            )}
-            <div className="grid gap-3 sm:grid-cols-3">
-              <label className="grid gap-1 text-xs text-muted sm:col-span-2">
-                Open task
-                <select
-                  name="open_task"
-                  className="field"
-                  value={openTasks.some((t) => String(t.id) === selectedTaskId) ? selectedTaskId : ""}
-                  disabled={openTasksQuery.isPending || openTasks.length === 0}
-                  onChange={(e) => setSelectedTaskId(e.target.value)}
-                >
-                  <option value="">
-                    {openTasksQuery.isPending
-                      ? "Loading open tasks…"
-                      : openTasks.length === 0
-                        ? "No open tasks returned"
-                        : "Choose an open task…"}
-                  </option>
-                  {openTasks.map((t) => {
-                    const tid = String(t.id);
-                    const nextOwner = asText(t.next_owner).trim();
-                    return (
-                      <option key={tid} value={tid}>
-                        #{tid} · {asText(t.title)}
-                        {nextOwner ? ` [next: ${nextOwner}]` : ""}
-                      </option>
-                    );
-                  })}
-                </select>
-              </label>
-              <label className="grid gap-1 text-xs text-muted">
-                Task #
-                <input
-                  type="text"
-                  name="task_id"
-                  inputMode="numeric"
-                  className="field"
-                  value={selectedTaskId}
-                  placeholder="e.g. 42"
-                  onChange={(e) => setSelectedTaskId(e.target.value)}
-                />
-              </label>
-            </div>
-            {openTasksTruncated && (
-              <p className="text-xs text-muted">
-                Open tasks list was truncated; enter a task number directly if yours is not listed.
-              </p>
-            )}
-            <label className="grid gap-1 text-xs text-muted">
-              Message to agent (optional)
-              <textarea
-                name="assign_note"
-                rows={2}
-                className="field"
-                value={note}
-                placeholder="Leave blank to send a default assignment message naming the task."
-                onChange={(e) => setNote(e.target.value)}
-              />
-            </label>
-          </>
-        ) : (
-          <>
-            <label className="grid gap-1 text-xs text-muted">
-              Title
-              <input
-                type="text"
-                name="title"
-                className="field"
-                value={title}
-                placeholder="Short one-line summary"
-                onChange={(e) => setTitle(e.target.value)}
-              />
-            </label>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="grid gap-1 text-xs text-muted">
-                Priority
-                <select
-                  name="priority"
-                  className="field"
-                  value={priority}
-                  onChange={(e) => setPriority(e.target.value as Priority)}
-                >
-                  {PRIORITIES.map((p) => (
-                    <option key={p} value={p}>
-                      {PRIORITY_LABEL[p]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="grid gap-1 text-xs text-muted">
-                Project (optional)
-                <input
-                  type="text"
-                  name="project"
-                  className="field"
-                  value={project}
-                  placeholder="default"
-                  onChange={(e) => setProject(e.target.value)}
-                />
-              </label>
-            </div>
-            <label className="grid gap-1 text-xs text-muted">
-              Notes (optional)
-              <textarea
-                name="notes"
-                rows={3}
-                className="field"
-                value={notes}
-                placeholder="Scope, files, acceptance criteria"
-                onChange={(e) => setNotes(e.target.value)}
-              />
-            </label>
-            <label className="grid gap-1 text-xs text-muted">
-              Message to agent (optional)
-              <textarea
-                name="new_assign_message"
-                rows={2}
-                className="field"
-                value={newMessage}
-                placeholder="Leave blank to send a default assignment message naming the new task."
-                onChange={(e) => setNewMessage(e.target.value)}
-              />
-            </label>
-          </>
-        )}
-
-        {agent.sessions.length > 0 && (
-          <label className="grid gap-1 text-xs text-muted">
-            Deliver notification to
-            <select
-              name="assign_session"
-              className="field"
-              value={toSession}
-              onChange={(e) => setToSession(e.target.value)}
-            >
-              <option value="">Any session ({agent.label} label mailbox)</option>
-              {agent.sessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  Session {s.id} ({asText(s.activity) || (isTruthy(s.live) ? "live" : "quiet")})
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-
-        {validationError && (
-          <p role="alert" className="text-xs text-danger">
-            {validationError}
-          </p>
-        )}
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
-            {submitting
-              ? "Working…"
-              : mode === "existing"
-                ? "Assign & message"
-                : "Create, assign & message"}
-          </button>
-        </div>
-      </form>
-
-      {stepError && (
-        <div className="mt-3 rounded border border-warn bg-surface p-3 text-sm">
-          {stepError.error.step === "update" && stepError.created && stepError.error.taskId !== null && (
-            <p className="mb-1 text-warn">
+      {pendingTask ? (
+        <div className="rounded border border-warn bg-surface p-3 text-sm">
+          {pendingTask.nextStep === "update" ? (
+            <p className="mb-2 text-warn">
+              {pendingTask.created ? (
+                <>
+                  Task{" "}
+                  <Link to="/work" search={{ task: pendingTask.taskId }}>
+                    #{pendingTask.taskId}
+                  </Link>{" "}
+                  was created, but assigning it to {agent.label} did not finish.
+                </>
+              ) : (
+                <>
+                  Assigning task{" "}
+                  <Link to="/work" search={{ task: pendingTask.taskId }}>
+                    #{pendingTask.taskId}
+                  </Link>{" "}
+                  to {agent.label} did not finish.
+                </>
+              )}
+            </p>
+          ) : (
+            <p className="mb-2 text-warn">
               Task{" "}
-              <Link to="/work" search={{ task: stepError.error.taskId }}>
-                #{stepError.error.taskId}
+              <Link to="/work" search={{ task: pendingTask.taskId }}>
+                #{pendingTask.taskId}
               </Link>{" "}
-              was created, but setting <code>next_owner</code> for {agent.label} did not complete.
+              is assigned to {agent.label}. It starts when {agent.label} claims it, but the message
+              to {agent.label} did not send.
             </p>
           )}
-          {stepError.error.step === "message" && stepError.error.taskId !== null && (
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <p className="text-warn">
-                Task{" "}
-                <Link to="/work" search={{ task: stepError.error.taskId }}>
-                  #{stepError.error.taskId}
-                </Link>{" "}
-                is assigned to {agent.label} (<code>next_owner</code> set; not claimed), but the
-                notification message did not send.
-              </p>
-              <button
-                type="button"
-                className="btn"
-                disabled={submitting}
-                onClick={() => void handleRetryMessageOnly()}
-              >
-                Retry message only
-              </button>
-            </div>
-          )}
-          <Problem error={stepError.error.causeError} />
+          <Problem error={pendingTask.error} />
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submitting}
+              onClick={() => void handleContinuePending()}
+            >
+              {submitting
+                ? "Working…"
+                : pendingTask.nextStep === "update"
+                  ? `Continue assigning task #${pendingTask.taskId}`
+                  : `Send message for task #${pendingTask.taskId}`}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={submitting}
+              onClick={handleAbandonPending}
+            >
+              Start over
+            </button>
+          </div>
         </div>
+      ) : (
+        <>
+          <div className="mb-3 flex flex-wrap gap-2" role="tablist" aria-label="Assignment mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "existing"}
+              className={mode === "existing" ? "btn btn-primary" : "btn"}
+              onClick={() => {
+                if (mode !== "existing") {
+                  setMode("existing");
+                  markDraftChanged();
+                }
+              }}
+            >
+              Existing task
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "new"}
+              className={mode === "new" ? "btn btn-primary" : "btn"}
+              onClick={() => {
+                if (mode !== "new") {
+                  setMode("new");
+                  markDraftChanged();
+                }
+              }}
+            >
+              New task
+            </button>
+          </div>
+
+          <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-3">
+            {mode === "existing" ? (
+              <>
+                {openTasksQuery.isError && (
+                  <p role="alert" className="text-xs text-warn">
+                    Could not load open tasks ({openTasksQuery.error.message}) — enter a task number
+                    directly below.
+                  </p>
+                )}
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="grid gap-1 text-xs text-muted sm:col-span-2">
+                    Open task
+                    <select
+                      name="open_task"
+                      className="field"
+                      value={
+                        openTasks.some((t) => String(t.id) === selectedTaskId) ? selectedTaskId : ""
+                      }
+                      disabled={openTasksQuery.isPending || openTasks.length === 0}
+                      onChange={(e) => {
+                        setSelectedTaskId(e.target.value);
+                        markDraftChanged();
+                      }}
+                    >
+                      <option value="">
+                        {openTasksQuery.isPending
+                          ? "Loading open tasks…"
+                          : openTasks.length === 0
+                            ? "No open tasks returned"
+                            : "Choose an open task…"}
+                      </option>
+                      {openTasks.map((t) => {
+                        const tid = String(t.id);
+                        const nextOwner = asText(t.next_owner).trim();
+                        const claimedBy = asText(t.claimed_by).trim();
+                        const tag = claimedBy
+                          ? ` (claimed by ${claimedBy})`
+                          : nextOwner
+                            ? ` (assigned to ${nextOwner})`
+                            : "";
+                        return (
+                          <option key={tid} value={tid}>
+                            #{tid} · {asText(t.title)}
+                            {tag}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  <label className="grid gap-1 text-xs text-muted">
+                    Task #
+                    <input
+                      type="text"
+                      name="task_id"
+                      inputMode="numeric"
+                      className="field"
+                      value={selectedTaskId}
+                      placeholder="e.g. 42"
+                      onChange={(e) => {
+                        setSelectedTaskId(e.target.value);
+                        markDraftChanged();
+                      }}
+                    />
+                  </label>
+                </div>
+                {openTasksTruncated && (
+                  <p className="text-xs text-muted">
+                    Open tasks list was truncated; enter a task number directly if yours is not
+                    listed.
+                  </p>
+                )}
+                <label className="grid gap-1 text-xs text-muted">
+                  Message to agent (optional)
+                  <textarea
+                    name="assign_note"
+                    rows={2}
+                    className="field"
+                    value={note}
+                    placeholder="Leave blank to send a default assignment message naming the task."
+                    onChange={(e) => {
+                      setNote(e.target.value);
+                      markDraftChanged();
+                    }}
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <label className="grid gap-1 text-xs text-muted">
+                  Title
+                  <input
+                    type="text"
+                    name="title"
+                    className="field"
+                    value={title}
+                    placeholder="Short one-line summary"
+                    onChange={(e) => {
+                      setTitle(e.target.value);
+                      markDraftChanged();
+                    }}
+                  />
+                </label>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="grid gap-1 text-xs text-muted">
+                    Priority
+                    <select
+                      name="priority"
+                      className="field"
+                      value={priority}
+                      onChange={(e) => {
+                        setPriority(e.target.value as Priority);
+                        markDraftChanged();
+                      }}
+                    >
+                      {PRIORITIES.map((p) => (
+                        <option key={p} value={p}>
+                          {PRIORITY_LABEL[p]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="grid gap-1 text-xs text-muted">
+                    Project (optional)
+                    <input
+                      type="text"
+                      name="project"
+                      className="field"
+                      value={project}
+                      placeholder="default"
+                      onChange={(e) => {
+                        setProject(e.target.value);
+                        markDraftChanged();
+                      }}
+                    />
+                  </label>
+                </div>
+                <label className="grid gap-1 text-xs text-muted">
+                  Notes (optional)
+                  <textarea
+                    name="notes"
+                    rows={3}
+                    className="field"
+                    value={notes}
+                    placeholder="Scope, files, acceptance criteria"
+                    onChange={(e) => {
+                      setNotes(e.target.value);
+                      markDraftChanged();
+                    }}
+                  />
+                </label>
+                <label className="grid gap-1 text-xs text-muted">
+                  Message to agent (optional)
+                  <textarea
+                    name="new_assign_message"
+                    rows={2}
+                    className="field"
+                    value={newMessage}
+                    placeholder="Leave blank to send a default assignment message naming the new task."
+                    onChange={(e) => {
+                      setNewMessage(e.target.value);
+                      markDraftChanged();
+                    }}
+                  />
+                </label>
+              </>
+            )}
+
+            {agent.sessions.length > 0 && (
+              <details className="rounded border border-line bg-surface px-3 py-2">
+                <summary className="cursor-pointer text-xs font-medium text-muted select-none">
+                  More options
+                </summary>
+                <div className="mt-2">
+                  <label className="grid gap-1 text-xs text-muted">
+                    Deliver notification to
+                    <select
+                      name="assign_session"
+                      className="field"
+                      value={toSession}
+                      onChange={(e) => {
+                        setToSession(e.target.value);
+                        markDraftChanged();
+                      }}
+                    >
+                      <option value="">Any session ({agent.label} mailbox)</option>
+                      {agent.sessions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          Session {s.id} (
+                          {asText(s.activity) || (isTruthy(s.live) ? "live" : "quiet")})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </details>
+            )}
+
+            {validationError && (
+              <p role="alert" className="text-xs text-danger">
+                {validationError}
+              </p>
+            )}
+            <Problem error={lookupError} />
+            <Problem error={addFailedError} />
+
+            {overrideConfirm ? (
+              <div
+                role="alert"
+                aria-label="Confirm reassigning task"
+                className="rounded border border-warn bg-surface p-3 text-xs"
+              >
+                <p className="font-semibold text-warn">Check before assigning:</p>
+                <ul className="mt-1 list-disc pl-4 text-fg">
+                  {overrideConfirm.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={submitting}
+                    onClick={() =>
+                      void runExistingAssign(overrideConfirm.taskId, overrideConfirm.taskTitle)
+                    }
+                  >
+                    {submitting ? "Working…" : `Assign to ${agent.label} anyway`}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={submitting}
+                    onClick={() => setOverrideConfirm(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="submit" className="btn btn-primary" disabled={submitting}>
+                  {submitting
+                    ? "Working…"
+                    : mode === "existing"
+                      ? "Assign & message"
+                      : "Create, assign & message"}
+                </button>
+              </div>
+            )}
+          </form>
+        </>
       )}
 
       {result && (
         <div className="mt-3 grid gap-2">
           <p role="status" className="text-sm font-medium text-ok">
-            Task{" "}
+            {result.created ? "Created and assigned " : "Assigned "}
             <Link to="/work" search={{ task: result.taskId }}>
-              #{result.taskId}
+              task #{result.taskId}
             </Link>{" "}
-            {result.created ? "created and " : ""}assigned to {agent.label} (
-            <code>next_owner</code> set; not claimed).
+            to {agent.label}. It starts when {agent.label} claims it.
           </p>
           <DeliveryNoticeBox notice={result.delivery} />
         </div>
@@ -1065,6 +1302,12 @@ interface ReplyTarget {
 
 function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: () => void }) {
   const client = useQueryClient();
+  const sessionQuery = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+    staleTime: 60_000,
+  });
+  const currentIdentity = asText(sessionQuery.data?.identity).trim();
   const messagesQuery = useQuery(agentMessagesQuery(agent.label));
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
   const [act, setAct] = useState<AgentMessageAct>("request");
@@ -1073,14 +1316,23 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
   const [expectsReply, setExpectsReply] = useState(true);
   const [body, setBody] = useState("");
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null);
+  const [sendKey, setSendKey] = useState<string>(() => mintActionKey("ui-msg"));
+  const [showAllMail, setShowAllMail] = useState(false);
   const [sending, setSending] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [sendError, setSendError] = useState<Error | null>(null);
   const [lastDelivery, setLastDelivery] = useState<DeliveryNotice | null>(null);
 
+  /** Rotate `message_id` only after a successful send or when the draft changes. */
+  function markDraftChanged() {
+    setSendKey(mintActionKey("ui-msg"));
+    setValidationError(null);
+    setSendError(null);
+  }
+
   function startReply(m: AgentMessageRow, conversationId: string) {
+    if (!canReplyToAgentMessage(m, agent.label, currentIdentity)) return;
     const mid = asText(m.message_id).trim();
-    if (!mid) return;
     const tid = parseTaskId(m.task_id);
     setReplyTarget({
       messageId: mid,
@@ -1091,7 +1343,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
     if (tid !== null && taskIdText.trim() === "") {
       setTaskIdText(String(tid));
     }
-    setValidationError(null);
+    markDraftChanged();
     bodyRef.current?.focus();
   }
 
@@ -1122,6 +1374,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
         toAgent: agent.label,
         act,
         body: trimmedBody,
+        messageId: sendKey,
         toSession: toSession || undefined,
         taskId: parsedTaskId,
         replyTo: replyTarget?.messageId,
@@ -1131,8 +1384,10 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
       setLastDelivery(describeMessageDelivery(sent));
       setBody("");
       setReplyTarget(null);
+      setSendKey(mintActionKey("ui-msg"));
       void client.invalidateQueries({ queryKey: agentsKeys.messages(agent.label) });
     } catch (err) {
+      // Keep sendKey intact so retrying the same send replays idempotently on the hub.
       setSendError(err instanceof Error ? err : new Error(String(err)));
     } finally {
       setSending(false);
@@ -1142,6 +1397,15 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
   const data = messagesQuery.data;
   const bothFailed = Boolean(data?.inboundError && data?.outboundError);
   const partialError = !bothFailed ? (data?.inboundError ?? data?.outboundError ?? null) : null;
+  const partitioned = data
+    ? partitionAgentMessages(data.rows, agent.label, currentIdentity)
+    : null;
+  const visibleThreads = partitioned
+    ? showAllMail || !currentIdentity
+      ? partitioned.allThreads
+      : partitioned.directThreads
+    : [];
+  const otherCount = partitioned && currentIdentity ? partitioned.otherCount : 0;
 
   return (
     <section
@@ -1182,62 +1446,20 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
         {replyTarget && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-raised px-2.5 py-1.5 text-xs">
             <span>
-              Replying to <strong>{replyTarget.fromAgent}</strong>{" "}
-              <code className="text-muted">{replyTarget.messageId}</code>
+              Replying to <strong>{replyTarget.fromAgent}</strong>
             </span>
-            <button type="button" className="btn" onClick={() => setReplyTarget(null)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setReplyTarget(null);
+                markDraftChanged();
+              }}
+            >
               Cancel reply
             </button>
           </div>
         )}
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          <label className="grid gap-1 text-xs text-muted">
-            Type
-            <select
-              name="act"
-              className="field"
-              value={act}
-              onChange={(e) => setAct(e.target.value as AgentMessageAct)}
-            >
-              {AGENT_MESSAGE_ACTS.map((a) => (
-                <option key={a} value={a}>
-                  {MESSAGE_ACT_LABEL[a]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="grid gap-1 text-xs text-muted">
-            Task # (optional)
-            <input
-              type="text"
-              name="message_task_id"
-              inputMode="numeric"
-              className="field"
-              value={taskIdText}
-              placeholder="none"
-              onChange={(e) => setTaskIdText(e.target.value)}
-            />
-          </label>
-          {agent.sessions.length > 0 && (
-            <label className="grid gap-1 text-xs text-muted">
-              Deliver to
-              <select
-                name="to_session"
-                className="field"
-                value={toSession}
-                onChange={(e) => setToSession(e.target.value)}
-              >
-                <option value="">Any session ({agent.label} label mailbox)</option>
-                {agent.sessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    Session {s.id} ({asText(s.activity) || (isTruthy(s.live) ? "live" : "quiet")})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-        </div>
 
         <label className="grid gap-1 text-xs text-muted">
           Message
@@ -1248,22 +1470,93 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
             className="field"
             value={body}
             placeholder={`Write a message to ${agent.label}…`}
-            onChange={(e) => setBody(e.target.value)}
+            onChange={(e) => {
+              setBody(e.target.value);
+              markDraftChanged();
+            }}
           />
         </label>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="flex items-center gap-2 text-xs text-fg">
-            <input
-              type="checkbox"
-              name="expects_reply"
-              checked={expectsReply}
-              onChange={(e) => setExpectsReply(e.target.checked)}
-            />
-            <span>Expects reply</span>
-          </label>
+        <details className="rounded border border-line bg-raised px-3 py-2">
+          <summary className="cursor-pointer text-xs font-medium text-muted select-none">
+            More options
+          </summary>
+          <div className="mt-2 grid gap-3">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="grid gap-1 text-xs text-muted">
+                Type
+                <select
+                  name="act"
+                  className="field"
+                  value={act}
+                  onChange={(e) => {
+                    setAct(e.target.value as AgentMessageAct);
+                    markDraftChanged();
+                  }}
+                >
+                  {AGENT_MESSAGE_ACTS.map((a) => (
+                    <option key={a} value={a}>
+                      {MESSAGE_ACT_LABEL[a]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="grid gap-1 text-xs text-muted">
+                Task # (optional)
+                <input
+                  type="text"
+                  name="message_task_id"
+                  inputMode="numeric"
+                  className="field"
+                  value={taskIdText}
+                  placeholder="none"
+                  onChange={(e) => {
+                    setTaskIdText(e.target.value);
+                    markDraftChanged();
+                  }}
+                />
+              </label>
+              {agent.sessions.length > 0 && (
+                <label className="grid gap-1 text-xs text-muted">
+                  Deliver to
+                  <select
+                    name="to_session"
+                    className="field"
+                    value={toSession}
+                    onChange={(e) => {
+                      setToSession(e.target.value);
+                      markDraftChanged();
+                    }}
+                  >
+                    <option value="">Any session ({agent.label} mailbox)</option>
+                    {agent.sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Session {s.id} (
+                        {asText(s.activity) || (isTruthy(s.live) ? "live" : "quiet")})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-xs text-fg">
+              <input
+                type="checkbox"
+                name="expects_reply"
+                checked={expectsReply}
+                onChange={(e) => {
+                  setExpectsReply(e.target.checked);
+                  markDraftChanged();
+                }}
+              />
+              <span>Expects reply</span>
+            </label>
+          </div>
+        </details>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <button type="submit" className="btn btn-primary" disabled={sending}>
-            {sending ? "Sending…" : replyTarget ? "Send reply" : "Send message"}
+            {sending ? "Sending…" : replyTarget ? "Send reply" : "Send"}
           </button>
         </div>
 
@@ -1277,9 +1570,20 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
       </form>
 
       <div>
-        <h5 className="mb-2 text-xs font-semibold tracking-wide text-muted uppercase">
-          Recent threads
-        </h5>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h5 className="text-xs font-semibold tracking-wide text-muted uppercase">
+            {showAllMail ? `All mail with ${agent.label}` : `Your conversation with ${agent.label}`}
+          </h5>
+          {otherCount > 0 && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setShowAllMail((cur) => !cur)}
+            >
+              {showAllMail ? "Show only our conversation" : `Show all mail (${otherCount} other)`}
+            </button>
+          )}
+        </div>
 
         {messagesQuery.isPending ? (
           <p role="status" className="text-xs text-muted">
@@ -1304,19 +1608,21 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
                 incomplete.
               </p>
             )}
-            {data.threads.length === 0 ? (
-              <p className="text-xs text-muted">No messages with {agent.label} yet.</p>
+            {visibleThreads.length === 0 ? (
+              <p className="text-xs text-muted">
+                {showAllMail
+                  ? `No messages with ${agent.label} yet.`
+                  : `No messages between you and ${agent.label} yet.`}
+              </p>
             ) : (
               <div className="grid gap-3">
-                {data.threads.map((thread) => (
+                {visibleThreads.map((thread) => (
                   <div
                     key={thread.conversationId}
                     className="rounded border border-line bg-surface p-3"
                   >
                     <p className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-                      <span>
-                        Thread <code className="font-mono">{thread.conversationId}</code>
-                      </span>
+                      <span>{threadHeadingLabel(thread.messages)}</span>
                       <span>
                         {thread.messages.length}{" "}
                         {thread.messages.length === 1 ? "message" : "messages"}
@@ -1332,6 +1638,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
                         const createdAt = asText(m.created_at);
                         const taskId = parseTaskId(m.task_id);
                         const stateBadge = messageStateBadge(m);
+                        const allowReply = canReplyToAgentMessage(m, agent.label, currentIdentity);
                         return (
                           <li
                             key={mid || `${seq}-${idx}`}
@@ -1360,7 +1667,7 @@ function AgentMessagesPanel({ agent, onClose }: { agent: JoinedAgent; onClose: (
                                     {formatWhen(createdAt)}
                                   </time>
                                 )}
-                                {mid && (
+                                {allowReply && (
                                   <button
                                     type="button"
                                     className="btn"
@@ -1406,15 +1713,13 @@ function DeliveryNoticeBox({ notice }: { notice: DeliveryNotice }) {
       className={`rounded border ${borderClass} bg-surface p-3 text-xs`}
     >
       <p className={`font-medium ${headlineClass}`}>{notice.headline}</p>
-      <div className="mt-1 flex flex-wrap items-center gap-2 text-muted">
-        {notice.senderKind && (
+      {notice.senderKind && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-muted">
           <span className="chip" data-sender-kind={notice.senderKind}>
             sent as {notice.senderKind}
           </span>
-        )}
-        {notice.seq !== null && <span>seq {notice.seq}</span>}
-        {notice.messageId && <code className="font-mono">{notice.messageId}</code>}
-      </div>
+        </div>
+      )}
       {notice.details.length > 0 && (
         <ul className="mt-1.5 list-disc pl-4 text-muted">
           {notice.details.map((d, i) => (

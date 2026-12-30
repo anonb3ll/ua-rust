@@ -159,12 +159,15 @@ UI prints JSON.
   offline agents without work folded under one disclosure line, explicit
   partial-failure and truncation alerts that never mark an agent free or show a
   truncated task page as newest, inline click-only task assignment (`task_add`
-  / `task_update` `next_owner`, never claiming, paired with `message_send`),
-  inline agent messaging and read-only reply threads (`message_list` and
-  `message_send`, with server-stamped `sender_kind` badges and honest
-  live-session vs mailbox-pull delivery notices, loaded lazily only when a
-  panel is opened), and SSE live refresh over `/api/events/stream` (classic
-  `/ui/agents` remains available as fallback).
+  / `task_update` `next_owner`, never claiming, with per-draft idempotency keys,
+  reassign/closed-task confirmation, and paired `message_send`), inline agent
+  messaging and read-only reply threads (`message_list` and `message_send` with
+  per-send `message_id`, direct person-to-agent conversation shown first behind
+  a `Show all mail` toggle, replies restricted to messages the agent sent to the
+  signed-in person, server-stamped `sender_kind` badges, and honest live-session
+  vs mailbox-pull delivery notices, loaded lazily only when a panel is opened),
+  and SSE live refresh over `/api/events/stream` (classic `/ui/agents` remains
+  available as fallback).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
   expandable HTML-escaped bodies, trust levels, and task links (classic

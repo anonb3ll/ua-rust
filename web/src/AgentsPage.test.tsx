@@ -751,7 +751,7 @@ it("refreshes live board without re-fetching completed tasks on session events",
   }
 });
 
-it("assigns an existing open task via task_update(next_owner) and message_send without claiming or sending sender_kind", async () => {
+it("assigns an existing open task with idempotency keys, plain wording, and without claiming or sending sender_kind", async () => {
   answer = (tool, args) => {
     if (tool === "task_list" && args.status === "open") {
       return [
@@ -762,6 +762,7 @@ it("assigns an existing open task via task_update(next_owner) and message_send w
               id: 501,
               title: "Audit deployment checklist",
               status: "open",
+              claimed_by: null,
               next_owner: null,
               updated_at: "2026-12-30T01:00:00Z",
             },
@@ -815,8 +816,15 @@ it("assigns an existing open task via task_update(next_owner) and message_send w
 
   const panel = await within(card1).findByRole("region", { name: "Assign task to builder-1" });
   await waitFor(() => {
-    expect(within(panel).getByRole("option", { name: /#501 · Audit deployment checklist/ })).toBeTruthy();
+    expect(
+      within(panel).getByRole("option", { name: /#501 · Audit deployment checklist/ }),
+    ).toBeTruthy();
   });
+
+  // Session choice is tucked under collapsed "More options" by default, and no raw "next_owner" jargon appears.
+  const moreOptions = within(panel).getByText("More options").closest("details")!;
+  expect(moreOptions.open).toBe(false);
+  expect(panel.textContent).not.toContain("next_owner");
 
   fireEvent.change(within(panel).getByLabelText("Open task"), { target: { value: "501" } });
   fireEvent.change(within(panel).getByLabelText("Message to agent (optional)"), {
@@ -825,24 +833,29 @@ it("assigns an existing open task via task_update(next_owner) and message_send w
   fireEvent.click(within(panel).getByRole("button", { name: "Assign & message" }));
 
   await waitFor(() => {
-    expect(within(panel).getByText(/assigned to builder-1/)).toBeTruthy();
+    expect(panel.textContent).toContain(
+      "Assigned task #501 to builder-1. It starts when builder-1 claims it.",
+    );
   });
+  expect(panel.textContent).not.toContain("next_owner");
 
   // Never calls task_claim.
   expect(calls.some((c) => c.tool === "task_claim")).toBe(false);
 
   const updateCall = calls.find((c) => c.tool === "task_update");
-  expect(updateCall?.args).toEqual({ id: 501, next_owner: "builder-1" });
+  expect(updateCall?.args.id).toBe(501);
+  expect(updateCall?.args.next_owner).toBe("builder-1");
+  expect(typeof updateCall?.args.idempotency_key).toBe("string");
+  expect(String(updateCall?.args.idempotency_key).length).toBeGreaterThan(5);
   expect(updateCall?.csrf).toBe("csrf-agents-1");
 
   const sendCall = calls.find((c) => c.tool === "message_send");
-  expect(sendCall?.args).toEqual({
-    to_agent: "builder-1",
-    act: "request",
-    body: "Task #501: Please take this next.",
-    task_id: 501,
-    expects_reply: true,
-  });
+  expect(sendCall?.args.to_agent).toBe("builder-1");
+  expect(sendCall?.args.act).toBe("request");
+  expect(sendCall?.args.body).toBe("Task #501: Please take this next.");
+  expect(sendCall?.args.task_id).toBe(501);
+  expect(sendCall?.args.expects_reply).toBe(true);
+  expect(typeof sendCall?.args.message_id).toBe("string");
   expect("sender_kind" in (sendCall?.args ?? {})).toBe(false);
   expect(sendCall?.csrf).toBe("csrf-agents-1");
 
@@ -853,12 +866,98 @@ it("assigns an existing open task via task_update(next_owner) and message_send w
   expect(deliveryStatus.querySelector("[data-sender-kind='person']")?.textContent).toContain(
     "sent as person",
   );
-  expect(within(panel).getByRole("link", { name: "#501" }).getAttribute("href")).toBe(
+  expect(within(panel).getByRole("link", { name: "task #501" }).getAttribute("href")).toBe(
     "/ui/app/work?task=501",
   );
 });
 
-it("creates and assigns a new task, handles 202 ApprovalPending on notification, and retries message only without duplicating the task", async () => {
+it("reuses the same idempotency_key on a lost task_add response and produces one task and one message", async () => {
+  const createdByKey = new Map<string, number>();
+  let nextTaskId = 700;
+  let addCalls = 0;
+
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [200, { tasks: [] }];
+    }
+    if (tool === "task_add") {
+      addCalls += 1;
+      const key = String(args.idempotency_key ?? "");
+      let id = createdByKey.get(key);
+      if (id === undefined) {
+        id = nextTaskId++;
+        createdByKey.set(key, id);
+      }
+      // First response is lost after server committed the task.
+      if (addCalls === 1) {
+        return [502, { message: "gateway timeout (response lost)" }];
+      }
+      return [200, { id }];
+    }
+    if (tool === "task_update") {
+      return [200, { id: args.id, next_owner: args.next_owner, status: "open" }];
+    }
+    if (tool === "message_send") {
+      return [
+        200,
+        {
+          accepted: true,
+          message_id: "hub-msg-700",
+          seq: 500,
+          act: args.act,
+          conversation_id: "conv-700",
+          to_agent: args.to_agent,
+          task_id: args.task_id,
+          sender_kind: "person",
+          availability: {
+            agent: args.to_agent,
+            availability: "available",
+            reason: "live_session",
+            registry_state: "active",
+            liveness: "live_session",
+            live_session: true,
+          },
+          delivery: { state: "admitted", mode: "mailbox_pull", appended: "no" },
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card1).getByRole("button", { name: "Assign task" }));
+  const panel = await within(card1).findByRole("region", { name: "Assign task to builder-1" });
+
+  fireEvent.click(within(panel).getByRole("tab", { name: "New task" }));
+  fireEvent.change(within(panel).getByLabelText("Title"), {
+    target: { value: "Idempotent creation test" },
+  });
+  fireEvent.click(within(panel).getByRole("button", { name: "Create, assign & message" }));
+
+  // First attempt loses the response after server created task #700.
+  await waitFor(() => {
+    expect(within(panel).getByRole("alert").textContent).toContain("response lost");
+  });
+
+  // Retrying sends the EXACT same idempotency_key -> server replays task #700 -> one task, one message.
+  fireEvent.click(within(panel).getByRole("button", { name: "Create, assign & message" }));
+  await waitFor(() => {
+    expect(panel.textContent).toContain(
+      "Created and assigned task #700 to builder-1. It starts when builder-1 claims it.",
+    );
+  });
+
+  const taskAddCalls = calls.filter((c) => c.tool === "task_add");
+  expect(taskAddCalls).toHaveLength(2);
+  expect(taskAddCalls[0]!.args.idempotency_key).toBe(taskAddCalls[1]!.args.idempotency_key);
+  expect(createdByKey.size).toBe(1);
+  expect(calls.filter((c) => c.tool === "message_send")).toHaveLength(1);
+  expect(calls.some((c) => c.tool === "task_claim")).toBe(false);
+});
+
+it("locks to continue-from-failed-step once a task exists and reuses the same message_id on retry", async () => {
+  let updateAttempts = 0;
   let sendAttempts = 0;
   answer = (tool, args) => {
     if (tool === "task_list" && args.status === "open") {
@@ -868,6 +967,10 @@ it("creates and assigns a new task, handles 202 ApprovalPending on notification,
       return [200, { id: 612 }];
     }
     if (tool === "task_update") {
+      updateAttempts += 1;
+      if (updateAttempts === 1) {
+        return [500, { message: "temporary database lock" }];
+      }
       return [200, { id: args.id, next_owner: args.next_owner, status: "open" }];
     }
     if (tool === "message_send") {
@@ -920,38 +1023,148 @@ it("creates and assigns a new task, handles 202 ApprovalPending on notification,
   fireEvent.change(within(panel).getByLabelText("Title"), {
     target: { value: "Verify stale agent wake path" },
   });
-  fireEvent.change(within(panel).getByLabelText("Priority"), { target: { value: "high" } });
-  fireEvent.change(within(panel).getByLabelText("Project (optional)"), {
-    target: { value: "ua-rust" },
-  });
   fireEvent.click(within(panel).getByRole("button", { name: "Create, assign & message" }));
 
-  // First attempt parks on message_send -> shows created/assigned task link + approval link + Retry message only.
+  // Step 2 (task_update) fails: create button is gone; only "Continue assigning task #612" is offered.
   await waitFor(() => {
-    expect(within(panel).getByText(/is assigned to builder-stale/)).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: "Continue assigning task #612" })).toBeTruthy();
   });
-  expect(within(panel).getByRole("link", { name: "#612" }).getAttribute("href")).toBe(
-    "/ui/app/work?task=612",
-  );
+  expect(within(panel).queryByRole("button", { name: "Create, assign & message" })).toBeNull();
+  expect(calls.filter((c) => c.tool === "task_add")).toHaveLength(1);
+
+  // Continuing runs task_update (same key) -> succeeds, then message_send parks 202.
+  fireEvent.click(within(panel).getByRole("button", { name: "Continue assigning task #612" }));
+  await waitFor(() => {
+    expect(within(panel).getByRole("button", { name: "Send message for task #612" })).toBeTruthy();
+  });
   expect(within(panel).getByRole("link", { name: "Open the approval" }).getAttribute("href")).toBe(
     "/ui/app/approvals/901",
   );
   expect(calls.filter((c) => c.tool === "task_add")).toHaveLength(1);
-  expect(calls.some((c) => c.tool === "task_claim")).toBe(false);
+  const updateCalls = calls.filter((c) => c.tool === "task_update");
+  expect(updateCalls).toHaveLength(2);
+  expect(updateCalls[0]!.args.idempotency_key).toBe(updateCalls[1]!.args.idempotency_key);
 
-  // Clicking "Retry message only" sends only message_send and does NOT create a second task.
-  fireEvent.click(within(panel).getByRole("button", { name: "Retry message only" }));
+  // Continuing message sends ONLY message_send with the exact same message_id.
+  fireEvent.click(within(panel).getByRole("button", { name: "Send message for task #612" }));
   await waitFor(() => {
-    expect(within(panel).getByText(/created and assigned to builder-stale/)).toBeTruthy();
+    expect(panel.textContent).toContain("Created and assigned task #612 to builder-stale");
   });
   expect(calls.filter((c) => c.tool === "task_add")).toHaveLength(1);
+  const sendCalls = calls.filter((c) => c.tool === "message_send");
+  expect(sendCalls).toHaveLength(2);
+  expect(sendCalls[0]!.args.message_id).toBe(sendCalls[1]!.args.message_id);
+
   const delivery = within(panel).getByRole("status", { name: "Message delivery status" });
   expect(delivery.textContent).toContain("no live session");
   expect(delivery.textContent).toContain("next checks its inbox");
   expect(delivery.textContent).toContain("last heartbeat is stale");
 });
 
-it("loads reply threads with sender_kind badges, sends threaded replies, and preserves drafts on 403", async () => {
+it("warns and requires confirmation before assigning over another agent or onto a closed typed task", async () => {
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            {
+              id: 502,
+              title: "Already assigned elsewhere",
+              status: "open",
+              claimed_by: null,
+              next_owner: "builder-2",
+              updated_at: "2026-12-30T01:00:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === 888) {
+      return [
+        200,
+        {
+          uri: "unified-agent://tasks/888",
+          task: {
+            id: 888,
+            title: "Finished work held by builder-2",
+            status: "done",
+            claimed_by: "builder-2",
+            next_owner: null,
+            updated_at: "2026-12-29T12:00:00Z",
+          },
+        },
+      ];
+    }
+    if (tool === "task_update") {
+      return [200, { id: args.id, next_owner: args.next_owner, status: "open" }];
+    }
+    if (tool === "message_send") {
+      return [
+        200,
+        {
+          accepted: true,
+          message_id: "msg-override",
+          seq: 510,
+          act: args.act,
+          to_agent: args.to_agent,
+          task_id: args.task_id,
+          sender_kind: "person",
+          availability: {
+            agent: args.to_agent,
+            availability: "available",
+            reason: "live_session",
+            registry_state: "active",
+            liveness: "live_session",
+            live_session: true,
+          },
+          delivery: { state: "admitted", mode: "mailbox_pull", appended: "no" },
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+  fireEvent.click(within(card1).getByRole("button", { name: "Assign task" }));
+  const panel = await within(card1).findByRole("region", { name: "Assign task to builder-1" });
+
+  // 1. Open task in list already assigned to builder-2 -> warns and does NOT call task_update yet.
+  await waitFor(() => {
+    expect(
+      within(panel).getByRole("option", {
+        name: /#502 · Already assigned elsewhere \(assigned to builder-2\)/,
+      }),
+    ).toBeTruthy();
+  });
+  fireEvent.change(within(panel).getByLabelText("Open task"), { target: { value: "502" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Assign & message" }));
+
+  const warn1 = await within(panel).findByRole("alert", { name: "Confirm reassigning task" });
+  expect(warn1.textContent).toContain("Task #502 is already assigned to builder-2.");
+  expect(calls.some((c) => c.tool === "task_update")).toBe(false);
+
+  // Cancel and instead type a task # not in the open list (#888, closed & claimed by builder-2).
+  fireEvent.click(within(warn1).getByRole("button", { name: "Cancel" }));
+  fireEvent.change(within(panel).getByLabelText("Task #"), { target: { value: "888" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Assign & message" }));
+
+  const warn2 = await within(panel).findByRole("alert", { name: "Confirm reassigning task" });
+  expect(warn2.textContent).toContain("Task #888 is already done.");
+  expect(warn2.textContent).toContain("Task #888 is currently claimed by builder-2.");
+  expect(calls.some((c) => c.tool === "platform_object_get" && c.args.id === 888)).toBe(true);
+  expect(calls.some((c) => c.tool === "task_update")).toBe(false);
+
+  // Confirming proceeds with task_update and message_send.
+  fireEvent.click(within(warn2).getByRole("button", { name: "Assign to builder-1 anyway" }));
+  await waitFor(() => {
+    expect(panel.textContent).toContain("Assigned task #888 to builder-1");
+  });
+  expect(calls.filter((c) => c.tool === "task_update")).toHaveLength(1);
+});
+
+it("shows direct conversation first, restricts Reply to agent->person messages, keeps options collapsed, and reuses message_id on retry", async () => {
   let rejectNextSend = false;
   answer = (tool, args) => {
     if (tool === "message_list" && args.to_agent === "builder-1") {
@@ -972,6 +1185,18 @@ it("loads reply threads with sender_kind badges, sends threaded replies, and pre
               body: "Please check shard 4.",
               read_at: "2026-12-30T01:31:00Z",
               delivery: { state: "read" },
+            },
+            {
+              message_id: "msg-other-1",
+              seq: 8,
+              created_at: "2026-12-30T01:25:00Z",
+              from_agent: "builder-2",
+              sender_kind: "agent",
+              to_agent: "builder-1",
+              act: "inform",
+              conversation_id: "conv-peer",
+              body: "Peer agent chatter.",
+              delivery: { state: "admitted" },
             },
             {
               message_id: "msg-hub-1",
@@ -1067,22 +1292,48 @@ it("loads reply threads with sender_kind badges, sends threaded replies, and pre
   ).toBe(false);
   expect(within(panel).getByText(/never marks them read/)).toBeTruthy();
 
-  // Renders person, agent, and hub sender_kind badges and <bdi> untrusted body framing.
+  // Simple by default: "More options" is collapsed, and no raw conversation/message IDs appear in visible text.
+  const moreOptions = within(panel).getByText("More options").closest("details")!;
+  expect(moreOptions.open).toBe(false);
+  expect(panel.textContent).not.toContain("conv-alpha");
+  expect(panel.textContent).not.toContain("msg-2");
+
+  // Default view shows ONLY direct conversation between operator and builder-1 (hides builder-2 & hub-node mail).
+  expect(within(panel).getByText("Please check shard 4.")).toBeTruthy();
+  expect(within(panel).getByText("Shard 4 is green now.")).toBeTruthy();
+  expect(within(panel).queryByText("Peer agent chatter.")).toBeNull();
+  expect(within(panel).queryByText("Node notice.")).toBeNull();
+
+  // Expand "Show all mail (2 other)": shows other mail with hub/agent badges,
+  // yet Reply is STILL offered ONLY on builder-1 -> operator (NOT on operator -> builder-1, builder-2 -> builder-1, or hub-node -> builder-1).
+  fireEvent.click(within(panel).getByRole("button", { name: "Show all mail (2 other)" }));
+  expect(within(panel).getByText("Peer agent chatter.")).toBeTruthy();
+  expect(within(panel).getByText("Node notice.")).toBeTruthy();
   expect(panel.querySelector("[data-sender-kind='person']")?.textContent).toBe("person");
   expect(panel.querySelector("[data-sender-kind='agent']")?.textContent).toBe("agent");
   expect(panel.querySelector("[data-sender-kind='hub']")?.textContent).toBe("hub");
   expect(within(panel).getByText("Shard 4 is green now.").tagName).toBe("BDI");
 
-  // Click Reply on builder-1's reply (msg-2), which sits second inside conv-alpha (the newest thread).
+  expect(within(panel).getAllByRole("button", { name: "Reply" })).toHaveLength(1);
+  const peerItem = within(panel).getByText("Peer agent chatter.").closest("li")!;
+  expect(within(peerItem).queryByRole("button", { name: "Reply" })).toBeNull();
+  const sentItem = within(panel).getByText("Please check shard 4.").closest("li")!;
+  expect(within(sentItem).queryByRole("button", { name: "Reply" })).toBeNull();
+
+  // Click Reply on builder-1's reply (msg-2).
   const msg2Item = within(panel).getByText("Shard 4 is green now.").closest("li")!;
   fireEvent.click(within(msg2Item).getByRole("button", { name: "Reply" }));
   expect(within(panel).getByText(/Replying to/)).toBeTruthy();
-  expect(within(panel).getByText("msg-2")).toBeTruthy();
+  expect(panel.textContent).not.toContain("msg-2");
 
   const textarea = within(panel).getByLabelText("Message") as HTMLTextAreaElement;
   fireEvent.change(textarea, { target: { value: "Great, please open the PR." } });
 
-  // First test 403 refusal: shows alert and preserves draft text.
+  // Open More options to pick a specific session before sending.
+  fireEvent.click(within(panel).getByText("More options"));
+  fireEvent.change(within(panel).getByLabelText("Deliver to"), { target: { value: "sess-1" } });
+
+  // First test 403 refusal: shows alert, preserves draft text, and keeps the same message_id on retry.
   rejectNextSend = true;
   fireEvent.click(within(panel).getByRole("button", { name: "Send reply" }));
   await waitFor(() => {
@@ -1092,26 +1343,25 @@ it("loads reply threads with sender_kind badges, sends threaded replies, and pre
   });
   expect(textarea.value).toBe("Great, please open the PR.");
 
-  // Now allow send: submits reply_to, conversation_id, task_id, session, and NEVER sender_kind.
+  // Retry succeeds with the EXACT same message_id and NEVER sends sender_kind.
   rejectNextSend = false;
-  fireEvent.change(within(panel).getByLabelText("Deliver to"), { target: { value: "sess-1" } });
   fireEvent.click(within(panel).getByRole("button", { name: "Send reply" }));
 
   await waitFor(() => {
     expect(within(panel).getByRole("status", { name: "Message delivery status" })).toBeTruthy();
   });
   const sentCalls = calls.filter((c) => c.tool === "message_send");
-  const okSend = sentCalls[sentCalls.length - 1]!;
-  expect(okSend.args).toEqual({
-    to_agent: "builder-1",
-    act: "request",
-    body: "Great, please open the PR.",
-    to_session: "sess-1",
-    task_id: 42,
-    reply_to: "msg-2",
-    conversation_id: "conv-alpha",
-    expects_reply: true,
-  });
+  expect(sentCalls).toHaveLength(2);
+  expect(sentCalls[0]!.args.message_id).toBe(sentCalls[1]!.args.message_id);
+  const okSend = sentCalls[1]!;
+  expect(okSend.args.to_agent).toBe("builder-1");
+  expect(okSend.args.act).toBe("request");
+  expect(okSend.args.body).toBe("Great, please open the PR.");
+  expect(okSend.args.to_session).toBe("sess-1");
+  expect(okSend.args.task_id).toBe(42);
+  expect(okSend.args.reply_to).toBe("msg-2");
+  expect(okSend.args.conversation_id).toBe("conv-alpha");
+  expect(okSend.args.expects_reply).toBe(true);
   expect("sender_kind" in okSend.args).toBe(false);
   expect(textarea.value).toBe("");
 });
@@ -1165,7 +1415,7 @@ it("allows messaging an offline agent from the folded disclosure with honest mai
   fireEvent.change(within(panel).getByLabelText("Message"), {
     target: { value: "Check in when you resume." },
   });
-  fireEvent.click(within(panel).getByRole("button", { name: "Send message" }));
+  fireEvent.click(within(panel).getByRole("button", { name: "Send" }));
 
   const status = await within(panel).findByRole("status", { name: "Message delivery status" });
   expect(status.textContent).toContain("agent is paused");
