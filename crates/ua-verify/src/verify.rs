@@ -2532,17 +2532,88 @@ impl Run<'_> {
         fn non_empty(s: Option<&str>) -> Option<&str> {
             s.map(str::trim).filter(|v| !v.is_empty())
         }
-        fn unanimous<T: Copy + Eq>(iter: impl IntoIterator<Item = Option<T>>) -> Option<T> {
-            let mut agreed: Option<T> = None;
-            for item in iter.into_iter().flatten() {
-                match agreed {
-                    None => agreed = Some(item),
-                    Some(prev) if prev == item => {}
-                    Some(_) => return None,
+        let check_receipt_bindings = |aid: i64,
+                                      source_label: &str,
+                                      r_run: Option<&str>,
+                                      r_att: Option<i64>,
+                                      bindings: &[(Option<&str>, Option<i64>)]|
+         -> Step<()> {
+            if let Some(rr) = r_run {
+                let mut seen_runs: Vec<&str> = bindings.iter().filter_map(|(r, _)| *r).collect();
+                seen_runs.sort_unstable();
+                seen_runs.dedup();
+                if !seen_runs.is_empty() && !seen_runs.contains(&rr) {
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: run_id {rr:?} contradicts {source_label} run_id(s) \
+                             {seen_runs:?}"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "source": source_label,
+                            "field": "run_id",
+                            "receipt_run_id": rr,
+                            "observed_run_ids": seen_runs,
+                        })),
+                    ));
                 }
             }
-            agreed
-        }
+            if let Some(ra) = r_att {
+                let mut seen_atts: Vec<i64> = bindings.iter().filter_map(|(_, a)| *a).collect();
+                seen_atts.sort_unstable();
+                seen_atts.dedup();
+                if !seen_atts.is_empty() && !seen_atts.contains(&ra) {
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: attempt {ra} contradicts {source_label} attempt(s) \
+                             {seen_atts:?}"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "source": source_label,
+                            "field": "attempt",
+                            "receipt_attempt": ra,
+                            "observed_attempts": seen_atts,
+                        })),
+                    ));
+                }
+            }
+            if let (Some(rr), Some(ra)) = (r_run, r_att) {
+                let non_empty_bindings: Vec<(Option<&str>, Option<i64>)> =
+                    bindings.iter().copied().filter(|(r, a)| r.is_some() || a.is_some()).collect();
+                if !non_empty_bindings.is_empty()
+                    && !non_empty_bindings
+                        .iter()
+                        .any(|(br, ba)| br.is_none_or(|x| x == rr) && ba.is_none_or(|x| x == ra))
+                {
+                    let observed: Vec<Value> = non_empty_bindings
+                        .iter()
+                        .map(|(br, ba)| json!({ "run_id": br, "attempt": ba }))
+                        .collect();
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: (run_id={rr:?}, attempt={ra}) matches no compatible \
+                             {source_label} binding ({observed:?})"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "source": source_label,
+                            "field": "run_id_attempt_pair",
+                            "receipt_run_id": rr,
+                            "receipt_attempt": ra,
+                            "observed_bindings": observed,
+                        })),
+                    ));
+                }
+            }
+            Ok(())
+        };
         let event_in_org = |ev_org: &str, row_org: &str| {
             ev_org == row_org || (row_org != DEFAULT_ORG && ev_org == DEFAULT_ORG)
         };
@@ -2767,60 +2838,31 @@ impl Run<'_> {
             }
 
             // 2b. Receipt vs hash-verified `agent.dispatch.transition` citing `approval_id`.
-            // Guard against multi-attempt citation (`#3475` R5): only refuse when
-            // all matching transitions citing this approval agree on the field.
+            // Membership + pair compatibility (`#3475` R5): a receipt matching any
+            // observed transition binding passes, while a fabricated value (matching
+            // none) or cross-pair splice `(A, 2)` beside `(A, 1)` and `(B, 2)` refuses.
             if let Some(raw) = raw_aid
                 && let Some(trs) = transitions_by_aid.get(&raw)
             {
-                let matching: Vec<&EventBinding> =
-                    trs.iter().filter(|t| event_in_org(&t.org_id, &r.org_id)).collect();
-                let agreed_run = unanimous(matching.iter().map(|t| non_empty(t.run_id.as_deref())));
-                let agreed_att = unanimous(matching.iter().map(|t| t.attempt));
-                if let (Some(rr), Some(er)) = (r_run, agreed_run)
-                    && rr != er
-                {
-                    return Err(refuse_both(
-                        On::Receipts,
-                        "receipt_attempt_contradiction",
-                        format!(
-                            "approvals/{aid}.json: run_id {rr:?} contradicts hash-verified \
-                             agent.dispatch.transition run_id {er:?}"
-                        ),
-                        Some(json!({
-                            "approval_id": aid,
-                            "field": "run_id",
-                            "receipt_run_id": rr,
-                            "event_run_id": er,
-                        })),
-                    ));
-                }
-                if let (Some(ra), Some(ea)) = (r_att, agreed_att)
-                    && ra != ea
-                {
-                    return Err(refuse_both(
-                        On::Receipts,
-                        "receipt_attempt_contradiction",
-                        format!(
-                            "approvals/{aid}.json: attempt {ra} contradicts hash-verified \
-                             agent.dispatch.transition attempt {ea}"
-                        ),
-                        Some(json!({
-                            "approval_id": aid,
-                            "field": "attempt",
-                            "receipt_attempt": ra,
-                            "event_attempt": ea,
-                        })),
-                    ));
-                }
+                let tr_bindings: Vec<(Option<&str>, Option<i64>)> = trs
+                    .iter()
+                    .filter(|t| event_in_org(&t.org_id, &r.org_id))
+                    .map(|t| (non_empty(t.run_id.as_deref()), t.attempt))
+                    .collect();
+                check_receipt_bindings(
+                    aid,
+                    "hash-verified agent.dispatch.transition",
+                    r_run,
+                    r_att,
+                    &tr_bindings,
+                )?;
             }
 
             // 3. Receipt vs covered artifact(s) in `artifacts/index.json` (and their
-            //    recorded/revised bindings). Guard against multi-cover across runs
-            //    or attempts (`#3475` R5): only refuse when covered artifacts agree
-            //    unanimously on the field and disagree with the receipt.
-            let mut cov_runs: Vec<Option<&str>> = Vec::new();
-            let mut cov_atts: Vec<Option<i64>> = Vec::new();
-            let mut first_cov_art: Option<&ArtifactEntry> = None;
+            //    recorded/revised bindings). Membership + pair compatibility (`#3475` R5):
+            //    a multi-cover receipt matching one covered artifact's binding passes,
+            //    while a fabricated value or cross-artifact `(run_id, attempt)` splice refuses.
+            let mut cov_bindings: Vec<(Option<&str>, Option<i64>)> = Vec::new();
             for cov in &r.covers {
                 let Some(art) = artifact_by_key
                     .get(&(cov.id.as_str(), cov.revision))
@@ -2829,63 +2871,29 @@ impl Run<'_> {
                 else {
                     continue;
                 };
-                if first_cov_art.is_none() {
-                    first_cov_art = Some(art);
-                }
-                cov_runs.push(non_empty(art.run_id.as_deref()));
-                cov_runs.push(non_empty(art.recorded_run_id.as_deref()));
-                cov_atts.push(art.attempt);
-                cov_atts.push(art.recorded_attempt);
-                if let Some(revs) = revised_by_id.get(&art.revision_id) {
-                    for rev in revs.iter().filter(|rev| event_in_org(&rev.org_id, &r.org_id)) {
-                        cov_runs.push(non_empty(rev.run_id.as_deref()));
-                        cov_atts.push(rev.attempt);
+                let base_run =
+                    non_empty(art.run_id.as_deref()).or_else(|| non_empty(art.recorded_run_id.as_deref()));
+                let base_att = art.attempt.or(art.recorded_attempt);
+                let matching_revs: Vec<&EventBinding> = revised_by_id
+                    .get(&art.revision_id)
+                    .map(|revs| revs.iter().filter(|rev| event_in_org(&rev.org_id, &r.org_id)).collect())
+                    .unwrap_or_default();
+                if matching_revs.is_empty() {
+                    if base_run.is_some() || base_att.is_some() {
+                        cov_bindings.push((base_run, base_att));
+                    }
+                } else {
+                    for rev in matching_revs {
+                        let eff_run = base_run.or_else(|| non_empty(rev.run_id.as_deref()));
+                        let eff_att = base_att.or(rev.attempt);
+                        if eff_run.is_some() || eff_att.is_some() {
+                            cov_bindings.push((eff_run, eff_att));
+                        }
                     }
                 }
             }
-            if let Some(art) = first_cov_art {
-                if let (Some(rr), Some(ar)) = (r_run, unanimous(cov_runs))
-                    && rr != ar
-                {
-                    return Err(refuse_both(
-                        On::Receipts,
-                        "receipt_attempt_contradiction",
-                        format!(
-                            "approvals/{aid}.json: run_id {rr:?} contradicts covered artifact {} rev {} \
-                             run_id {ar:?}",
-                            art.id, art.revision
-                        ),
-                        Some(json!({
-                            "approval_id": aid,
-                            "artifact_id": art.id,
-                            "revision_id": art.revision_id,
-                            "field": "run_id",
-                            "receipt_run_id": rr,
-                            "artifact_run_id": ar,
-                        })),
-                    ));
-                }
-                if let (Some(ra), Some(aa)) = (r_att, unanimous(cov_atts))
-                    && ra != aa
-                {
-                    return Err(refuse_both(
-                        On::Receipts,
-                        "receipt_attempt_contradiction",
-                        format!(
-                            "approvals/{aid}.json: attempt {ra} contradicts covered artifact {} rev {} \
-                             attempt {aa}",
-                            art.id, art.revision
-                        ),
-                        Some(json!({
-                            "approval_id": aid,
-                            "artifact_id": art.id,
-                            "revision_id": art.revision_id,
-                            "field": "attempt",
-                            "receipt_attempt": ra,
-                            "artifact_attempt": aa,
-                        })),
-                    ));
-                }
+            if !cov_bindings.is_empty() {
+                check_receipt_bindings(aid, "covered artifact", r_run, r_att, &cov_bindings)?;
             }
         }
         Ok(())

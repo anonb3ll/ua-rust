@@ -18172,7 +18172,7 @@ fn r5_multi_attempt_transitions_and_multi_cover_receipts_do_not_falsely_refuse()
                 json!({
                     "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 2,
                     "rev_no": 2, "kind": "commit", "identity": sha2,
-                    "run_id": "run-r5", "attempt": 2, "fence": 2, "binding_origin": "live_run"
+                    "run_id": "run-r5-b", "attempt": 2, "fence": 2, "binding_origin": "live_run"
                 }),
             )
             .by("builder-1"),
@@ -18296,7 +18296,74 @@ fn r5_multi_attempt_transitions_and_multi_cover_receipts_do_not_falsely_refuse()
             .by("builder-1"),
         )?;
 
-        // Approval 11: releases BOTH rev 1 (attempt 1) and rev 2 (attempt 2) -> multi-cover.
+        // Approval 13: cited by two different `(run_id, attempt)` transitions:
+        // `(run-r5, 1)` and `(run-r5-b, 2)`. A receipt with `(run-r5, 1)` passes,
+        // while a cross-pair splice `(run-r5, 2)` or fabricated `(run-r5, 5)` refuses.
+        let p13 = ua_core::canonical::to_string(&json!({ "task_id": 1, "run_id": "run-r5", "pair": true }));
+        let d13 = sha256_hex(p13.as_bytes());
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at, run_id) \
+             VALUES (13, 'default', 'dispatch_task', ?1, 'builder-1', 'consumed', 'operator', 'ui', \
+             '2026-11-20T00:01:03Z', '2026-11-20T00:01:13Z', '2026-11-20T00:01:13Z', 'run-r5')",
+            params![p13],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.requested",
+                json!({
+                    "approval_id": 13, "tool": "dispatch_task", "requested_by": "builder-1",
+                    "requested_by_kind": "agent", "requested_by_id": "a-1", "payload_sha256": d13
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.approval.resolved",
+                json!({
+                    "approval_id": 13, "tool": "dispatch_task", "decision": "approve",
+                    "resolved_by": "operator", "resolved_by_kind": "user", "resolved_by_id": "u-1",
+                    "resolver_is_requester": false, "transport": "ui", "payload_sha256": d13,
+                    "expires_at": "2026-11-21T00:01:13Z"
+                }),
+            )
+            .by("operator"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5", "task_id": 1,
+                    "agent_label": "builder-1", "state": "claimed", "run_state": "claimed",
+                    "fence": 1, "attempt": 1, "retry_count": 0, "approval_id": 13,
+                    "timestamp": "2026-11-20T00:01:17Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.dispatch.transition",
+                json!({
+                    "org_id": "default", "actor_label": "builder-1", "run_id": "run-r5-b", "task_id": 1,
+                    "agent_label": "builder-1", "state": "resumed", "run_state": "claimed",
+                    "fence": 2, "attempt": 2, "retry_count": 1, "approval_id": 13,
+                    "timestamp": "2026-11-20T00:02:17Z"
+                }),
+            )
+            .by("builder-1"),
+        )?;
+
+        // Approval 11: releases BOTH rev 1 (`run-r5`, attempt 1) and rev 2 (`run-r5-b`, attempt 2) -> multi-cover.
         let p11 = ua_core::canonical::to_string(&json!({ "deliverable_id": 1, "revisions": [1, 2] }));
         let d11 = sha256_hex(p11.as_bytes());
         tx.execute(
@@ -18382,15 +18449,16 @@ fn r5_multi_attempt_transitions_and_multi_cover_receipts_do_not_falsely_refuse()
         ua_verify::verify_bundle_with_options(&b1, &ua_trust, &ua_verify::VerifyOptions::extended(None)).ok
     );
 
-    // 2. Setting receipt 10 attempt = 1 (matches resolved event, disagrees with attempt-2
-    //    transition) and receipt 11 attempt = 1 (covers rev 1 attempt 1 + rev 2 attempt 2)
-    //    MUST NOT falsely refuse because cited transitions / covered artifacts disagree
-    //    among themselves.
+    // 2. Setting receipt 10 to `(run-r5, 1)` (one of `{(run-r5, 1), (run-r5, 2)}`),
+    //    receipt 13 to `(run-r5, 1)` (one of `{(run-r5, 1), (run-r5-b, 2)}`), and
+    //    receipt 11 to `(run-r5, 1)` (covers rev 1 `(run-r5, 1)` + rev 2 `(run-r5-b, 2)`)
+    //    MUST pass in both Core and Extended.
     let multi_ok = out.path().join("r5-multi-ok");
     copy_dir_recursive(&b1, &multi_ok);
-    for aid in [10i64, 11] {
+    for aid in [10i64, 11, 13] {
         let rp = multi_ok.join(format!("approvals/{aid}.json"));
         let mut r: ApprovalReceipt = read_json(&rp);
+        r.run_id = Some("run-r5".into());
         r.attempt = Some(1);
         r.receipt_id = r.compute_receipt_id_for_format(BUNDLE_FORMAT_V5).unwrap();
         std::fs::write(&rp, to_jcs_bytes(&r).unwrap()).unwrap();
@@ -18400,7 +18468,7 @@ fn r5_multi_attempt_transitions_and_multi_cover_receipts_do_not_falsely_refuse()
         ua_verify::verify_bundle_with_options(&multi_ok, &ua_trust, &ua_verify::VerifyOptions::core());
     assert!(
         v_multi_core.ok,
-        "multi-attempt transitions + multi-cover receipt must pass Core: {v_multi_core:?}"
+        "multi-attempt transitions + multi-cover receipt matching an observed pair must pass Core: {v_multi_core:?}"
     );
     let v_multi_ext = ua_verify::verify_bundle_with_options(
         &multi_ok,
@@ -18409,25 +18477,43 @@ fn r5_multi_attempt_transitions_and_multi_cover_receipts_do_not_falsely_refuse()
     );
     assert!(
         v_multi_ext.ok,
-        "multi-attempt transitions + multi-cover receipt must pass Extended: {v_multi_ext:?}"
+        "multi-attempt transitions + multi-cover receipt matching an observed pair must pass Extended: {v_multi_ext:?}"
     );
 
-    // 3. Editing single-transition approval 12 receipt to attempt 2 contradicts its
-    //    unanimous transition binding (`attempt: 1`), so check 2b STILL refuses exit 1
-    //    (`receipt_attempt_contradiction`).
-    let bad_single = out.path().join("r5-bad-single");
-    copy_dir_recursive(&b1, &bad_single);
-    let rp12 = bad_single.join("approvals/12.json");
-    let mut r12_bad: ApprovalReceipt = read_json(&rp12);
-    r12_bad.attempt = Some(2);
-    r12_bad.receipt_id = r12_bad.compute_receipt_id_for_format(BUNDLE_FORMAT_V5).unwrap();
-    std::fs::write(&rp12, to_jcs_bytes(&r12_bad).unwrap()).unwrap();
-    remanifest_v5(&bad_single);
-    let v_bad =
-        ua_verify::verify_bundle_with_options(&bad_single, &ua_trust, &ua_verify::VerifyOptions::core());
-    assert_eq!(
-        (v_bad.exit_code, v_bad.reason.as_deref()),
-        (1, Some("receipt_attempt_contradiction")),
-        "contradicting a unanimous single-transition binding must still refuse: {v_bad:?}"
-    );
+    // 3. Membership + pair-compatibility refusals (Core AND Extended):
+    //    - multi-attempt transitions (approval 10): fabricated attempt 5 beside {1, 2} refuses
+    //    - multi-cover receipt (approval 11): fabricated attempt 5 beside {1, 2} refuses
+    //    - multi-run transitions (approval 13): cross-pair splice `(run-r5, 2)` beside
+    //      `{(run-r5, 1), (run-r5-b, 2)}` refuses
+    //    - multi-cover receipt (approval 11): cross-pair splice `(run-r5, 2)` beside
+    //      `{(run-r5, 1), (run-r5-b, 2)}` refuses
+    //    - single-transition approval 12: attempt 2 beside {1} refuses
+    for (case_name, aid, run_override, attempt_override) in [
+        ("multi_attempt_fabricated_5", 10i64, "run-r5", 5i64),
+        ("multi_cover_fabricated_5", 11, "run-r5", 5),
+        ("multi_run_pair_splice", 13, "run-r5", 2),
+        ("multi_cover_pair_splice", 11, "run-r5", 2),
+        ("single_transition_attempt_2", 12, "run-r5", 2),
+    ] {
+        let dir = out.path().join(format!("r5-bad-{case_name}"));
+        copy_dir_recursive(&b1, &dir);
+        let rp = dir.join(format!("approvals/{aid}.json"));
+        let mut r: ApprovalReceipt = read_json(&rp);
+        r.run_id = Some(run_override.into());
+        r.attempt = Some(attempt_override);
+        r.receipt_id = r.compute_receipt_id_for_format(BUNDLE_FORMAT_V5).unwrap();
+        std::fs::write(&rp, to_jcs_bytes(&r).unwrap()).unwrap();
+        remanifest_v5(&dir);
+        for (prof, opts) in [
+            ("core", ua_verify::VerifyOptions::core()),
+            ("extended", ua_verify::VerifyOptions::extended(None)),
+        ] {
+            let v = ua_verify::verify_bundle_with_options(&dir, &ua_trust, &opts);
+            assert_eq!(
+                (v.exit_code, v.reason.as_deref()),
+                (1, Some("receipt_attempt_contradiction")),
+                "{case_name} ({prof}) must refuse exit 1 receipt_attempt_contradiction: {v:?}"
+            );
+        }
+    }
 }
