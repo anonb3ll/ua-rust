@@ -1745,3 +1745,168 @@ async fn a_waiting_claim_does_not_poll_the_writer_for_held_work() {
     assert_eq!(got["item"]["item_id"], held);
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
 }
+
+/// Contract test for the Python 0.3.2 node client: `node_register` advertises
+/// `node_claim_op_v1` in `hub_features` (without it the node refuses to claim)
+/// and `node_claim` with `claim_op` returns the exact disposition keys the
+/// node parses (`id`, `state`, `reason`, `item_id`, `attempt`, `executable`).
+#[tokio::test]
+async fn register_advertises_claim_op_feature_and_disposition_fields() {
+    let h = H::new();
+    let reg = h
+        .ok(
+            &device(),
+            "node_register",
+            json!({
+                "node": NODE,
+                "facts": {
+                    "backends": ["codex", "agy"],
+                    "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work", "exists": true }],
+                },
+            }),
+        )
+        .await;
+    let features: Vec<&str> = reg["hub_features"]
+        .as_array()
+        .expect("hub_features array")
+        .iter()
+        .map(|v| v.as_str().expect("feature string"))
+        .collect();
+    assert_eq!(
+        features,
+        vec![
+            "node_code_sha",
+            "node_claim_op_v1",
+            "acp_session_mcp",
+            "node_wake_v3",
+            "node_wake_live_sessions",
+        ]
+    );
+
+    let assert_disposition_keys = |disp: &Value| {
+        let obj = disp.as_object().expect("claim_op disposition object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["attempt", "executable", "id", "item_id", "reason", "state"]);
+    };
+
+    let now_s = jiff::Timestamp::now().as_second();
+
+    // 1. Empty queue: claim closes with no_claim / no_item.
+    let op_empty = "11111111111111111111111111111111";
+    let empty = h
+        .ok(
+            &device(),
+            "node_claim",
+            json!({
+                "node": NODE,
+                "wait_s": 0,
+                "claim_op": { "id": op_empty, "mode": "claim", "issued_at": now_s },
+            }),
+        )
+        .await;
+    assert_eq!(empty["item"], Value::Null);
+    assert_disposition_keys(&empty["claim_op"]);
+    assert_eq!(empty["claim_op"]["id"], op_empty);
+    assert_eq!(empty["claim_op"]["state"], "no_claim");
+    assert_eq!(empty["claim_op"]["reason"], "no_item");
+    assert_eq!(empty["claim_op"]["item_id"], Value::Null);
+    assert_eq!(empty["claim_op"]["attempt"], Value::Null);
+    assert_eq!(empty["claim_op"]["executable"], false);
+
+    // 2. Reconcile an unknown pending journal op (e.g. after node restart).
+    let op_unknown = "22222222222222222222222222222222";
+    let rec_unknown = h
+        .ok(
+            &device(),
+            "node_claim",
+            json!({
+                "node": NODE,
+                "wait_s": 0,
+                "claim_op": { "id": op_unknown, "mode": "reconcile", "issued_at": now_s - 6000 },
+            }),
+        )
+        .await;
+    assert_eq!(rec_unknown["item"], Value::Null);
+    assert_disposition_keys(&rec_unknown["claim_op"]);
+    assert_eq!(rec_unknown["claim_op"]["id"], op_unknown);
+    assert_eq!(rec_unknown["claim_op"]["state"], "no_claim");
+    assert_eq!(rec_unknown["claim_op"]["reason"], "reconciled_unknown");
+    assert_eq!(rec_unknown["claim_op"]["item_id"], Value::Null);
+    assert_eq!(rec_unknown["claim_op"]["attempt"], Value::Null);
+    assert_eq!(rec_unknown["claim_op"]["executable"], false);
+
+    // 3. Bound claim returns executable=true and matching item_id + attempt.
+    let item_id = h.queue(json!({ "backend": "agy" })).await;
+    let op_bound = "33333333333333333333333333333333";
+    let bound = h
+        .ok(
+            &device(),
+            "node_claim",
+            json!({
+                "node": NODE,
+                "wait_s": 0,
+                "claim_op": { "id": op_bound, "mode": "claim", "issued_at": now_s },
+            }),
+        )
+        .await;
+    assert_disposition_keys(&bound["claim_op"]);
+    assert_eq!(bound["claim_op"]["id"], op_bound);
+    assert_eq!(bound["claim_op"]["state"], "bound");
+    assert_eq!(bound["claim_op"]["reason"], Value::Null);
+    assert_eq!(bound["claim_op"]["item_id"], item_id);
+    assert_eq!(bound["claim_op"]["attempt"], 1);
+    assert_eq!(bound["claim_op"]["executable"], true);
+    assert_eq!(bound["item"]["item_id"], item_id);
+    assert_eq!(bound["item"]["attempt"], 1);
+
+    // 4. Reconcile while still claimed returns the same executable binding.
+    let rec_live = h
+        .ok(
+            &device(),
+            "node_claim",
+            json!({
+                "node": NODE,
+                "wait_s": 0,
+                "claim_op": { "id": op_bound, "mode": "reconcile", "issued_at": now_s },
+            }),
+        )
+        .await;
+    assert_disposition_keys(&rec_live["claim_op"]);
+    assert_eq!(rec_live["claim_op"]["state"], "bound");
+    assert_eq!(rec_live["claim_op"]["reason"], Value::Null);
+    assert_eq!(rec_live["claim_op"]["item_id"], item_id);
+    assert_eq!(rec_live["claim_op"]["attempt"], 1);
+    assert_eq!(rec_live["claim_op"]["executable"], true);
+    assert_eq!(rec_live["item"]["item_id"], item_id);
+
+    // 5. After receipt is posted, reconcile reports executable=false + receipt_stored.
+    h.ok(
+        &device(),
+        "node_receipt",
+        json!({
+            "node": NODE,
+            "item_id": item_id,
+            "receipt": { "status": "finished", "attempt": 1, "text": "done" },
+        }),
+    )
+    .await;
+    let rec_done = h
+        .ok(
+            &device(),
+            "node_claim",
+            json!({
+                "node": NODE,
+                "wait_s": 0,
+                "claim_op": { "id": op_bound, "mode": "reconcile", "issued_at": now_s },
+            }),
+        )
+        .await;
+    assert_disposition_keys(&rec_done["claim_op"]);
+    assert_eq!(rec_done["claim_op"]["state"], "bound");
+    assert_eq!(rec_done["claim_op"]["reason"], "receipt_stored");
+    assert_eq!(rec_done["claim_op"]["item_id"], item_id);
+    assert_eq!(rec_done["claim_op"]["attempt"], 1);
+    assert_eq!(rec_done["claim_op"]["executable"], false);
+    assert_eq!(rec_done["item"], Value::Null);
+}

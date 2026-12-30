@@ -39,7 +39,7 @@
 //! Every change is ledgered on `agent.node` in the same transaction.
 
 pub(crate) mod acceptance;
-mod claim;
+pub(crate) mod claim;
 pub(crate) mod command;
 pub mod credentials;
 mod receipt;
