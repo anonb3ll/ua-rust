@@ -342,7 +342,7 @@ async fn limits_that_are_off_change_no_answer() {
             h.get("/api/board").await,
             h.get("/api/nodes").await,
             h.get("/ui/messages").await,
-            h.get("/ui/kg/entities/none").await,
+            h.get("/api/runs/none").await,
         ] {
             out.push((resp.status(), settled(&text_body(resp).await)));
         }
@@ -485,11 +485,6 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/api/nodes",
         "/ui/agents",
         "/ui/messages",
-        "/ui/kg",
-        "/ui/kg?q=x",
-        "/ui/kg/review",
-        "/ui/kg/graph",
-        "/ui/kg/graph?mode=kg_path&from=a&to=b",
     ] {
         h.advance(1);
         let resp = h.get(path).await;
@@ -499,12 +494,12 @@ async fn a_request_of_many_calls_is_charged_once() {
         assert_eq!(h.running(), (0, 0), "{path}");
         assert_eq!(h.drain().await, 0, "{path} cost nothing");
     }
-    // A page of one thing, which is not there.
+    // A missing resource still spends its one request permit.
     h.advance(1);
-    let resp = h.get("/ui/kg/entities/none").await;
+    let resp = h.get("/api/runs/none").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert!(!text_body(resp).await.contains(REFUSED_TEXT));
-    assert_eq!(h.drain().await, 0, "a page of nothing cost nothing");
+    assert_eq!(h.drain().await, 0, "a 404 lookup cost nothing");
     let sessions = h.count("agent_sessions");
     let register = json!({
         "external_session_id": "claude_code:1", "wake": true, "include_context_pack": true,
@@ -529,6 +524,12 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/memory",
         "/ui/memory?q=cache",
         "/ui/memory/1",
+        "/ui/kg",
+        "/ui/kg?q=x",
+        "/ui/kg/entities/none",
+        "/ui/kg/review",
+        "/ui/kg/graph",
+        "/ui/kg/graph?mode=kg_path&from=a&to=b",
         "/ui/activity",
         "/ui/activity?verify=1",
         "/ui/runs",
