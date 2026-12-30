@@ -15,6 +15,7 @@ import {
   runKeys,
   type RunRow,
 } from "./runs";
+import { taskDetailQuery } from "./tasks";
 
 export function RunDetailPage({ id }: { id: string }) {
   const client = useQueryClient();
@@ -25,6 +26,25 @@ export function RunDetailPage({ id }: { id: string }) {
     ...runDetailQuery(trimmed),
     enabled: validId,
   });
+
+  const run = detail.data?.run;
+  const reviewTaskId =
+    !detail.isError && run?.kind === "dispatch" && run.status === "finished"
+      ? parseTaskId(run.task_id)
+      : null;
+  const taskDetail = useQuery({
+    ...taskDetailQuery(reviewTaskId ?? 0),
+    enabled: reviewTaskId !== null,
+    staleTime: 0,
+  });
+  const reviewTask = taskDetail.data?.task;
+  const awaitingReview =
+    reviewTaskId !== null &&
+    taskDetail.isSuccess &&
+    !taskDetail.isFetching &&
+    reviewTask?.status === "waiting_review" &&
+    !!run?.run_id &&
+    reviewTask.waiting_review_run_id === run.run_id;
 
   if (!validId) {
     return (
@@ -40,7 +60,6 @@ export function RunDetailPage({ id }: { id: string }) {
     );
   }
 
-  const run = detail.data?.run;
   const nodeItemId = run ? resolveNodeItemIdForRun(run) : null;
 
   return (
@@ -56,6 +75,9 @@ export function RunDetailPage({ id }: { id: string }) {
             disabled={detail.isFetching}
             onClick={() => {
               void detail.refetch();
+              if (reviewTaskId !== null) {
+                void taskDetail.refetch();
+              }
               if (nodeItemId) {
                 void client.invalidateQueries({ queryKey: runKeys.nodeItem(nodeItemId) });
               }
@@ -78,13 +100,13 @@ export function RunDetailPage({ id }: { id: string }) {
           </p>
         </>
       ) : (
-        <RunDetailBody run={run} />
+        <RunDetailBody run={run} awaitingReview={awaitingReview} />
       )}
     </>
   );
 }
 
-function RunDetailBody({ run }: { run: RunRow }) {
+function RunDetailBody({ run, awaitingReview }: { run: RunRow; awaitingReview: boolean }) {
   const runId = asText(run.run_id);
   const kind = asText(run.kind);
   const status = asText(run.status);
@@ -123,6 +145,11 @@ function RunDetailBody({ run }: { run: RunRow }) {
       <p className="mt-2 flex flex-wrap items-center gap-1.5 text-sm">
         <span className="chip">{kind}</span>
         <span className="chip">{status}</span>
+        {awaitingReview && taskId !== null && (
+          <Link to="/work" search={{ task: taskId }} className="chip chip-warn underline">
+            Awaiting review
+          </Link>
+        )}
         {runCountLabel && <span className="chip">{runCountLabel}</span>}
         {stop && (
           <span className={stop.confirmed ? "chip chip-ok" : "chip chip-warn"}>{stop.label}</span>

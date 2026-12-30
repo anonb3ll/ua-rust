@@ -1,0 +1,8 @@
+enabled: true
+ceiling:
+  requests_per_second: 4
+  request_burst: 8
+  writes_per_second: 3
+  write_burst: 4
+  in_flight: 4
+  writes_in_flight: 2

@@ -1286,9 +1286,10 @@ fn run_cmd_check(ctx: &ToolCtx, a: CheckArgs) -> UaResult<Value> {
 }
 
 /// Force the approval gate for a dangerous command unless the registry
-/// already gated this call because `run_cmd` is in `approval_tools`.
+/// already gated this call (via `approval_tools` or a policy
+/// `require_approval` rule).
 async fn force_gate(ctx: &ToolCtx, payload: Value) -> UaResult<()> {
-    if ctx.hub.cfg().approval_tools.iter().any(|t| t == "run_cmd") {
+    if crate::registry::registry_gated() || ctx.hub.cfg().approval_tools.iter().any(|t| t == "run_cmd") {
         return Ok(());
     }
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());

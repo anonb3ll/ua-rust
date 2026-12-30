@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Synthetic report checks. Does not start the benchmark."""
 
+import hashlib
 from pathlib import Path
 import runpy
 import unittest
 
 CHECK = runpy.run_path(str(Path(__file__).with_name("mixed-fairness.py")))
 compare = CHECK["compare"]
+
+
+def evidence(mode):
+    document = CHECK["LIMITS_FILE"].read_bytes() if mode == "on" else b"enabled: false\n"
+    return dict(intended=mode, effective=mode, document=document.decode(),
+                sha256=hashlib.sha256(document).hexdigest())
 
 
 def report(clients):
@@ -35,9 +42,13 @@ def report(clients):
     phase = dict(settings, orgs=10, clients=36 + clients if clients else 40, mode="paced",
                  buckets=[dict(bucket_index=i, calls=600) for i in range(10)], by_org=rows,
                  wal=dict(before_bytes=0, after_bytes=0, peak_bytes=CHECK["LIMIT"]))
+    phase.update(org_limits=evidence("on"), pre_warmup_idle_s=2,
+                 cpu=dict(scope="hub plus generator (in-process)", user_s=1, sys_s=1,
+                          utilization=0.5, cores_busy=2, steal_pct=0))
     meta = dict(revision="a"*40, worktree_dirty=False, build_profile="release", features=[],
                 host=dict(cpu_model="fixture", cpu_count=4, os="linux", arch="x86_64"),
                 sqlite_version="fixture")
+    meta["runner"] = {"class": "test", "instance": str(clients), "image": "linux", "image_version": "1"}
     return dict(schema="ua-bench-mixed/1", meta=meta, seed=dict(errors={}), workload=work, phases=[phase])
 
 
@@ -55,6 +66,37 @@ class Fairness(unittest.TestCase):
         output = compare(*self.runs)["captured_checks"]["A3b"]
         self.assertEqual(len(output["peer_useful_ratios"]), 9)
         self.assertEqual(output["aggregate_useful_ratio"], 1)
+
+    def test_limits_must_match_requested_arm_and_each_other(self):
+        self.phase["org_limits"] = evidence("off")
+        with self.assertRaisesRegex(ValueError, "changed limits"):
+            compare(*self.runs)
+        for run in self.runs:
+            run["phases"][0]["org_limits"] = evidence("off")
+        self.assertEqual(compare(*self.runs, expected_mode="off")["org_limits"], "off")
+        with self.assertRaisesRegex(ValueError, "unexpected limits arm"):
+            compare(*self.runs, expected_mode="on")
+
+    def test_missing_or_forged_limits_evidence(self):
+        limits = self.phase.pop("org_limits")
+        with self.assertRaises(KeyError):
+            compare(*self.runs)
+        for change in [dict(effective="off"), dict(sha256="a"*64), dict(document=""),
+                       dict(document="x", sha256=hashlib.sha256(b"x").hexdigest())]:
+            self.phase["org_limits"] = dict(limits, **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare(*self.runs)
+
+    def test_checkout_runner_and_cpu_evidence(self):
+        meta = self.runs[2]["meta"]
+        for row, key, value in [(meta, "worktree_dirty", None), (meta, "worktree_dirty", True),
+                                (meta["runner"], "class", "other"), (meta["runner"], "instance", ""),
+                                (self.phase["cpu"], "scope", "hub"), (self.phase["cpu"], "steal_pct", None)]:
+            original = row[key]
+            row[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare(*self.runs)
+            row[key] = original
 
     def test_checkpoint_cannot_hide_peak(self):
         self.phase["wal"]["peak_bytes"] += 1

@@ -2745,10 +2745,12 @@ it("disables card Start, Assign task, and Message buttons while Start is in flig
   fireEvent.click(within(panel).getByRole("button", { name: "Preview start" }));
   await within(panel).findByRole("region", { name: "Node dispatch" });
 
-  // Before confirming, the card action buttons remain enabled.
-  expect(assignBtn.disabled).toBe(false);
-  expect(messageBtn.disabled).toBe(false);
-  expect(startBtn.disabled).toBe(false);
+  // Before confirming, the card action buttons remain enabled once preview finishes.
+  await waitFor(() => {
+    expect(assignBtn.disabled).toBe(false);
+    expect(messageBtn.disabled).toBe(false);
+    expect(startBtn.disabled).toBe(false);
+  });
 
   // While Confirm & start is in flight, all three card buttons are disabled and clicking them keeps the Start panel mounted.
   fireEvent.click(within(panel).getByRole("button", { name: "Confirm & start" }));
@@ -2974,4 +2976,107 @@ it("lets the owner pick a reported repo or root for a task with no worktree_path
   const alertSummary = await within(panel2).findByRole("alert");
   expect(alertSummary.textContent).toContain("no valid absolute working directory");
   expect(calls.some((c) => c.tool === "dispatch_task")).toBe(false);
+});
+
+it("explains before the click when the active profile lacks Start, Assign task, or Message and disables unavailable controls (#3483)", async () => {
+  sessionReply = {
+    ...ownerStartSession(),
+    profile: "operator",
+    enforce_profile: true,
+    ui_capabilities: {
+      dispatch_task: false,
+      dispatch_cancel: true,
+      task_add: false,
+      task_update: false,
+      message_send: false,
+      task_review_accept: false,
+      task_review_send_back: false,
+    },
+  };
+  const calls: string[] = [];
+  answer = (tool, args) => {
+    calls.push(tool);
+    return startBaseAnswer(tool, args);
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  const actionsSlot = card.querySelector('[data-slot="agent-actions"]') as HTMLElement;
+  const assignBtn = within(actionsSlot).getByRole("button", { name: "Assign task" }) as HTMLButtonElement;
+  const messageBtn = within(actionsSlot).getByRole("button", { name: "Message" }) as HTMLButtonElement;
+  await waitFor(() => {
+    const banner = document.querySelector('[data-slot="agents-profile-note"]');
+    expect(banner?.textContent).toContain("operator");
+    expect(banner?.textContent).toContain("dispatch_task");
+    expect(banner?.textContent).toContain('[profiles] operator = "coordinator"');
+    expect(assignBtn.disabled).toBe(true);
+    // Message panel remains openable so profiles with message_list can still read mail; only Send is disabled.
+    expect(messageBtn.disabled).toBe(false);
+    expect(within(actionsSlot).queryByRole("button", { name: "Start" })).toBeNull();
+  });
+
+  const startNote = card.querySelector('[data-slot="start-policy-note"]');
+  expect(startNote?.textContent).toContain("operator");
+  expect(startNote?.textContent).toContain('[profiles] operator = "coordinator"');
+
+  fireEvent.click(assignBtn);
+  fireEvent.click(messageBtn);
+  const msgPanel = await within(card).findByRole("region", { name: "Messages with builder-1" });
+  const sendBtn = within(msgPanel).getByRole("button", { name: "Send" }) as HTMLButtonElement;
+  expect(sendBtn.disabled).toBe(true);
+  const sendNote = msgPanel.querySelector('[data-slot="message-send-profile-note"]');
+  expect(sendNote?.textContent).toContain("operator");
+  expect(sendNote?.textContent).toContain("message_send");
+  expect(sendNote?.textContent).toContain('[profiles] operator = "coordinator"');
+  fireEvent.click(sendBtn);
+  expect(calls.some((t) => ["dispatch_task", "task_add", "task_update", "message_send"].includes(t))).toBe(false);
+});
+
+it("hides Stop and shows a pre-click profile hint when the profile lacks dispatch_cancel (#3483)", async () => {
+  sessionReply = {
+    ...ownerStartSession(),
+    profile: "custom-readonly",
+    enforce_profile: true,
+    ui_capabilities: {
+      dispatch_task: true,
+      dispatch_cancel: false,
+      task_add: true,
+      task_update: true,
+      message_send: true,
+      task_review_accept: true,
+      task_review_send_back: true,
+    },
+  };
+  answer = (tool, args) => {
+    if (tool === "run_list") {
+      return [
+        200,
+        {
+          runs: [
+            {
+              run_id: "run-live-no-stop",
+              kind: "dispatch",
+              agent: "builder-1",
+              task_id: 42,
+              status: "running",
+              started_at: "2026-12-30T01:30:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    return startBaseAnswer(tool, args);
+  };
+
+  openAgents();
+  const card = await screen.findByRole("article", { name: "builder-1" });
+  const dispatchSlot = card.querySelector('[data-slot="hub-dispatch-runs"]') as HTMLElement;
+  expect(dispatchSlot).not.toBeNull();
+  await waitFor(() => {
+    expect(within(dispatchSlot).queryByRole("button", { name: /Stop/i })).toBeNull();
+    const stopNote = dispatchSlot.querySelector('[data-slot="stop-profile-note"]');
+    expect(stopNote?.textContent).toContain("custom-readonly");
+    expect(stopNote?.textContent).toContain("dispatch_cancel");
+    expect(stopNote?.textContent).toContain('[profiles] operator = "coordinator"');
+  });
 });

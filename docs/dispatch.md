@@ -60,9 +60,14 @@ store is merged; until then the hub's environment is the only source.
 | `dispatch_cancel` | The run's agent, or an operator. The run records `cancelled_by`, and the cancel event says whether it acted for another agent. |
 | `dispatch_retry_cancellation`, `dispatch_confirm_cancellation` | An operator (a verified human), under a profile that lists the tools. |
 
-The shipped operator profile allowlist does not include `dispatch_task` or
-`dispatch_cancel`. A session that enforces profiles must therefore be a
-human, or run with a wider profile, to reach these tools.
+The shipped `operator` profile allowlist includes `dispatch_cancel` (plus
+`dispatch_confirm_cancellation`, `dispatch_retry_cancellation`, and
+`dispatch_kill_switch`), but does not include `dispatch_task`. Because
+authenticated HTTP and browser sessions enforce their configured profile
+(`enforce_profile = true`), a verified human running under `operator` cannot
+call `dispatch_task` — the caller must also hold a profile that admits
+`dispatch_task`, such as `coordinator` (which `ua init` writes for the initial
+hub owner).
 
 `dispatch_task` and `dispatch_resume` also run the governance claim gate
 before any approval is asked for: a paused, terminated or retired target
@@ -105,9 +110,15 @@ A pass that no longer matches what would run is reported as
 `approval_binding_changed` only when it is within the pass TTL and among the
 requester's 50 latest approved `dispatch_task` passes.
 
-Because the tool gates itself, adding `dispatch_task` to `approval_tools` or
-to a policy `require_approval` rule adds a second approval of the raw
-arguments.
+Because `dispatch_task` and `dispatch_resume` declare `gates_in_handler` and
+own their resolved-payload approval gates, adding them to `approval_tools` or
+matching them with a policy `require_approval` rule (including `preset:
+balanced`'s `preset-balanced-approve-dispatch` rule) does not park a second
+raw-argument approval: the registry forwards the matched policy rule name and
+admission policy digest into the handler's gate so the single expanded-payload
+approval still carries policy attribution, policy-digest drift refusal, and
+separation-of-duties checks. Policy `deny`, `default_action: deny`, and
+`rate_limit` rules still apply at admission before the handler runs.
 
 **Opt-in hub-owner self-approval (`#3467`, default off).** By default,
 `approval_resolve` in `default` requires a human approver distinct from the
