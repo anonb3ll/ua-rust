@@ -1032,7 +1032,20 @@ token issuance off until these proofs pass.
   HTTP, UI, CLI, Slack all resolve through it). Every existing resolver rule
   holds (`not_human`, `self_approval`, `resolver_mismatch`, Slack's
   `can_approve`). In `default`, approving and a human's deny or revoke keep
-  the verified-human rule. In any other organization, a decision by someone
+  the verified-human rule, with one opt-in exception (`#3467`,
+  `approval_owner_dispatch_self_approve_enabled = true`, default `false`,
+  enforced at resolve and consume so turning it off disables only self-approval
+  while preserving the independent-approver path): a verified hub owner with a
+  direct Control Center browser request (`UiSessionFence` carrying the
+  cookie-boundary direct self-approval capability, stripped across nested and
+  spawned calls) may approve their own pending one-shot `dispatch_task` request
+  (same `user` principal pair) when the live policy document names no
+  separation-of-duties rule covering `dispatch_task` and matches the non-null
+  park-time policy digest, recorded as `self_approved: true` on the resolved
+  event.
+  Decision-side browser proof is enforced; the request side is not proven to
+  come from a browser, and every other tool, non-browser credential or
+  reusable pass keeps `self_approval`. In any other organization, a decision by someone
   other than the requester is made by its own people through their membership
   role (`#3102`): a verified person session with a user principal, an active
   membership in the organization, and a role in the organization's
@@ -2006,7 +2019,7 @@ token issuance off until these proofs pass.
     last heartbeat, and its own retired node names; no `other_org_*`
     count). Neutral hub lines, `DORMANT` "not available to this
     organization" whatever the hub holds, for `hub_auth`, `http_bind`,
-    `approval_gating`, `vault`, `workspace_root`, `database`, `schema`,
+    `approval_gating`, `vault`, `workspace_root`, `database`, `store_writer`, `schema`,
     `notify_webhook`, `slack`, `search_provider` and `policy_file`. The hub skips these
     checks for other organizations. The neutral lines conceal the
     listener port and auth state, approval counts, Slack

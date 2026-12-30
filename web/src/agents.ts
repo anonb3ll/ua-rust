@@ -2015,7 +2015,7 @@ export function describeDispatchCancelResult(
     if (reason === "cancellation_in_progress") {
       return {
         tone: "neutral",
-        headline: `Cancellation is already in progress for ${runId}.`,
+        headline: `Stop requested for ${runId} — cancellation is already in progress.`,
         stopped: ["No duplicate stop signal was sent."],
         notStopped: [
           termination
@@ -2128,7 +2128,7 @@ export function describeDispatchCancelResult(
   if (termination === "kill_unconfirmed") {
     return {
       tone: "warn",
-      headline: `Stop signalled for ${runId} — process may still be running.`,
+      headline: `Stop requested for ${runId} — process may still be running.`,
       stopped: [
         "Marked the run cancelled on the hub, revoked the run credential, and signalled the process group.",
       ],
@@ -2145,7 +2145,7 @@ export function describeDispatchCancelResult(
   if (termination === "not_ours") {
     return {
       tone: "warn",
-      headline: `Cancelled ${runId} on hub — process was not signalled.`,
+      headline: `Stop requested for ${runId} — process was not signalled.`,
       stopped: ["Marked the run cancelled on the hub and revoked the run credential."],
       notStopped: [
         "No process was signalled because the hub could not prove ownership of the process group; cessation is unconfirmed and the task slot stays held.",
@@ -2159,7 +2159,7 @@ export function describeDispatchCancelResult(
 
   return {
     tone: "warn",
-    headline: `Cancelled ${runId} on hub — cessation not confirmed.`,
+    headline: `Stop requested for ${runId} — cessation not confirmed.`,
     stopped: ["Marked the run cancelled on the hub and revoked the run credential."],
     notStopped: [
       termination

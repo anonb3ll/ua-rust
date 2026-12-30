@@ -1868,10 +1868,10 @@ function HubDispatchRunRow({
           {run.evidenceRef && <span className="font-mono text-muted">{run.evidenceRef}</span>}
         </div>
 
-        {allowStop && (
+        {(alreadyStopping || allowStop) && (
           <div>
             {alreadyStopping ? (
-              <span className="chip chip-warn">Cancellation requested</span>
+              <span className="chip chip-warn">Stop requested</span>
             ) : !confirmOpen ? (
               <button
                 type="button"

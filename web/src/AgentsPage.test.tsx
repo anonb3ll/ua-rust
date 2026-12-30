@@ -2387,7 +2387,7 @@ it("shows Stop only for live hub-dispatched runs (never manual sessions), keeps 
   // Finished dispatch run never gets a Stop button; already-stopping run shows chip instead of button.
   expect(within(card1).queryByRole("button", { name: "Stop run-finished-1" })).toBeNull();
   expect(within(card1).queryByRole("button", { name: "Stop run-already-stopping" })).toBeNull();
-  expect(within(card1).getByText("Cancellation requested")).toBeTruthy();
+  expect(within(card1).getByText("Stop requested")).toBeTruthy();
 
   // Remote node run cancellation transitions run to cancelled on refetch, yet StopNoticeBox stays visible!
   fireEvent.click(within(card1).getByRole("button", { name: "Stop run-live-node" }));

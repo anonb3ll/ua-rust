@@ -34,9 +34,10 @@ use crate::dsse::{
     verify_predicate_matches_bundle, verify_statement_binds_manifest,
 };
 use crate::extended::{
-    DeferredFinding, PolicyTimeline, bundle_complete_from_genesis, config_policy_events,
-    integrity_basis_extended, labels_equal, normalize_decision, verify_artifact_traces, verify_computations,
-    verify_evidence_rows, verify_org_chain_extended, verify_policy_revisions,
+    DeferredFinding, OWNER_SELF_APPROVED_PHRASE, PolicyTimeline, bundle_complete_from_genesis,
+    config_policy_events, integrity_basis_extended, labels_equal, normalize_decision,
+    owner_dispatch_self_approval_permitted, reusable_approval_ids, verify_artifact_traces,
+    verify_computations, verify_evidence_rows, verify_org_chain_extended, verify_policy_revisions,
     verify_receipts_and_cross_links_extended,
 };
 use crate::jcs::{BundleJcsFailure, verify_v4_bundle_file_jcs};
@@ -1342,7 +1343,7 @@ impl Run<'_> {
                 return Err(already_refused());
             }
         } else {
-            self.check_receipts(&manifest, &events, &receipts, &withheld)?;
+            self.check_receipts(&manifest, &events, &receipts, &withheld, &revisions)?;
         }
 
         if self.v.redacted_events > 0 {
@@ -2509,6 +2510,7 @@ impl Run<'_> {
         events: &[Event],
         receipts: &BTreeMap<i64, Receipt>,
         withheld: &Withheld,
+        revisions: &[PolicyRevision],
     ) -> Step<()> {
         let class = manifest.class;
         let v2 = matches!(
@@ -2747,7 +2749,10 @@ impl Run<'_> {
                 ));
             }
         }
+        let reusable_ids = reusable_approval_ids(events);
+        let timeline = PolicyTimeline::build(events, revisions);
         let mut approves = 0usize;
+        let mut owner_self_approves = 0usize;
         for (raw, idxs) in &resolved {
             let r = receipt_for.get(raw).copied();
             let req = requested.get(raw).map(|i| &payloads[i]);
@@ -2772,13 +2777,27 @@ impl Run<'_> {
                     },
                 };
                 if same {
-                    let aid = r.map_or(*raw, |r| r.approval_id);
-                    return Err(refuse(
-                        On::Sod,
-                        "receipt_sod_violation",
-                        format!("approval {aid} was approved by its own requester"),
-                        Some(json!({ "approval_id": aid, "field": "resolver" })),
-                    ));
+                    if owner_dispatch_self_approval_permitted(
+                        &events[*idx],
+                        *idx,
+                        p,
+                        *raw,
+                        r,
+                        manifest.org_id.as_deref(),
+                        &reusable_ids,
+                        revisions,
+                        &timeline,
+                    ) {
+                        owner_self_approves += 1;
+                    } else {
+                        let aid = r.map_or(*raw, |r| r.approval_id);
+                        return Err(refuse(
+                            On::Sod,
+                            "receipt_sod_violation",
+                            format!("approval {aid} was approved by its own requester"),
+                            Some(json!({ "approval_id": aid, "field": "resolver" })),
+                        ));
+                    }
                 }
             }
         }
@@ -2798,6 +2817,22 @@ impl Run<'_> {
         };
         self.v.separation_of_duties = if approves == 0 {
             Claim::new(Status::NotApplicable, "no approve resolution in clear in this bundle")
+        } else if owner_self_approves > 0 {
+            let independent = approves - owner_self_approves;
+            let basis = if independent == 0 {
+                format!(
+                    "{approves} approve(s): {owner_self_approves} dispatch_task approval(s) \
+                     {OWNER_SELF_APPROVED_PHRASE}; grading the claim (bound labels, pairs, policy) is \
+                     an extended check"
+                )
+            } else {
+                format!(
+                    "{approves} approve(s): {independent} not resolved by its requester, \
+                     {owner_self_approves} dispatch_task approval(s) {OWNER_SELF_APPROVED_PHRASE}; \
+                     grading the claim (bound labels, pairs, policy) is an extended check"
+                )
+            };
+            Claim::new(Status::Unverified, basis)
         } else {
             Claim::new(
                 Status::Unverified,

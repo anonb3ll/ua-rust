@@ -73,7 +73,7 @@ pub mod tool_calls;
 pub mod tool_outputs;
 pub mod workflows;
 
-pub use db::{Db, Fence, WriteTx};
+pub use db::{Db, Fence, WriteTx, WriterHealth};
 pub use ledger::{Event, EventInput};
 pub use lock::{HubLock, ServeLock};
 pub use schema::{NewerSchema, Part, Procedure, SchemaPart};
