@@ -84,12 +84,16 @@ to only read, an unknown one included.
 | Health, sign-in, OAuth, webhooks, static files, tool lists, MCP `initialize` and `tasks/cancel` | Nothing |
 
 A claim with no budget for its first look is refused at once, like any other
-write: no approval is spent and nothing is stored. One that runs out while it
-waits keeps trying, within the wait the runner asked for. If the wait ends
-while it is still refused, the answer is `organization_limited` and not an
-empty claim, so a runner can tell "no work" from "not allowed to look". That
-call did look before, so it is recorded; a `claim_op` stays open, and asking
-again under the same id continues it.
+write: no approval is spent and nothing is stored. It does not wait for the
+time the runner asked for, so a runner that asks again before
+`retry_after_seconds` has passed polls faster than an empty queue would let
+it. One that runs out while it waits keeps trying, within the wait the runner
+asked for. If the wait ends while it is still refused, the answer is
+`organization_limited` and not an empty claim, so a runner can tell "no work"
+from "not allowed to look". That call did look before, so it is recorded; a
+`claim_op` stays open, and asking again under the same id continues it. If
+the claim needed an approval, that call passed its gate and spent it: asking
+again needs a new one.
 
 `crates/ua-server/tests/it/route_guard.rs` lists every route and MCP method with
 how it reaches the budget; a new one without its row fails the test.

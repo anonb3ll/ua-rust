@@ -1136,6 +1136,32 @@ async fn a_claim_refused_at_the_end_of_its_wait_is_recorded_and_can_be_repeated(
     assert_eq!(h.err(&me, "node_claim", claim(0.0)).await.reason_code(), Some("rate_limited"));
 }
 
+/// A gated claim that ran out of budget while it waited did pass its gate:
+/// the approval is spent, the operation stays open under its id, and asking
+/// again needs a new approval.
+#[tokio::test]
+async fn a_gated_claim_refused_at_the_end_of_its_wait_has_spent_its_approval() {
+    let h = setup_with(Some(&limits(2, 1)), |_, cfg| cfg.approval_tools = vec!["node_claim".into()]);
+    let (me, op) = (dev(), human());
+    h.advance(2);
+    register(&h).await;
+    let id = pending(&h.err(&me, "node_claim", claim(0.5)).await);
+    h.ok(&op, "approval_resolve", json!({ "id": id, "decision": "approve" })).await;
+    h.drain(&me).await;
+    assert_eq!(claim_ops(&h), Vec::<Value>::new(), "a claim that only asked has looked");
+
+    // Budget for the first look and for none after it.
+    h.advance(1);
+    let e = h.err(&me, "node_claim", claim(0.5)).await;
+    assert_eq!(e.reason_code(), LIMITED, "{e:?}");
+    assert_eq!(claim_ops(&h), ["pending"]);
+    assert_eq!(h.running(&me), (0, 0));
+
+    h.advance(1);
+    assert_ne!(pending(&h.err(&me, "node_claim", claim(0.5)).await), id, "the approval was not spent");
+    assert_eq!(claim_ops(&h), ["pending"], "the same id opened a second operation");
+}
+
 // ---------------------------------------------------------------------------
 // What an organization sees of its limits.
 
