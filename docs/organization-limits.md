@@ -74,7 +74,7 @@ to only read, an unknown one included.
 | --- | --- |
 | A tool call over HTTP or MCP, or a route that makes one | That call: a read or a write |
 | `/api/tasks`, `/api/board`, `/api/nodes`, a `/ui` page | One read, however many calls it makes. A refused one records nothing |
-| A `/ui` action, `POST /api/inbox/session`, a memory search page, the agents page (it closes stale sessions) | One write |
+| A `/ui` action, `POST /api/inbox/session`, the agents page (it closes stale sessions) | One write |
 | `POST /api/approvals/request` | One write, held while the approval is filed. Asking for one of the [controls](#what-is-never-charged) costs nothing: the caps on open and hourly requests bound it |
 | An event stream | One read for its setup. It holds nothing while it delivers, and its authorization re-checks are free |
 | MCP `tools/call` | Its call. A task it creates keeps the slot until the work ends; for `dispatch_task` that is the end of the launch, not of the run |

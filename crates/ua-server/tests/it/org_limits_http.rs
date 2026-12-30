@@ -346,7 +346,9 @@ async fn limits_that_are_off_change_no_answer() {
         ] {
             out.push((resp.status(), settled(&text_body(resp).await)));
         }
-        for path in ["/api/events/stream", "/ui/activity/stream", "/api/events/stream?org_id=org-z"] {
+        for path in
+            ["/api/events/stream", "/api/events/stream?channels=task", "/api/events/stream?org_id=org-z"]
+        {
             let resp = h.get(path).await;
             let kind = resp.headers()[header::CONTENT_TYPE].to_str().unwrap().to_string();
             out.push((resp.status(), kind));
@@ -386,7 +388,6 @@ async fn every_http_error_mapper_answers_a_refusal_alike() {
         h.get("/api/runs").await,
         h.get("/api/work-proposals").await,
         h.get("/api/events/stream").await,
-        h.get("/ui/activity/stream").await,
         h.post("/api/approvals/request", json!({ "tool": "task_delete", "payload": { "id": 1 } })).await,
     ] {
         assert_limited(resp, "requests").await;
@@ -487,17 +488,12 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/runs",
         "/ui/routines",
         "/ui/costs",
-        "/ui/memory",
-        "/ui/memory?q=cache",
-        "/ui/memory?q=&tag=x",
         "/ui/kg",
         "/ui/kg?q=x",
         "/ui/kg/review",
         "/ui/kg/graph",
         "/ui/kg/graph?mode=kg_path&from=a&to=b",
         "/ui/computations",
-        "/ui/activity",
-        "/ui/activity?verify=1",
     ] {
         h.advance(1);
         let resp = h.get(path).await;
@@ -508,7 +504,7 @@ async fn a_request_of_many_calls_is_charged_once() {
         assert_eq!(h.drain().await, 0, "{path} cost nothing");
     }
     // Pages of one thing, which is not there.
-    for path in ["/ui/runs/none", "/ui/memory/1", "/ui/kg/entities/none", "/ui/computations/none"] {
+    for path in ["/ui/runs/none", "/ui/kg/entities/none", "/ui/computations/none"] {
         h.advance(1);
         let resp = h.get(path).await;
         assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
@@ -536,6 +532,11 @@ async fn a_request_of_many_calls_is_charged_once() {
         "/ui/plans",
         "/ui/plans/none",
         "/ui/delegations/1",
+        "/ui/memory",
+        "/ui/memory?q=cache",
+        "/ui/memory/1",
+        "/ui/activity",
+        "/ui/activity?verify=1",
         "/ui/app",
         "/ui/static/ui.css",
         "/healthz",
@@ -572,7 +573,7 @@ async fn an_open_hub_charges_its_one_organization() {
 #[tokio::test]
 async fn a_stream_pays_for_its_setup_and_holds_nothing_while_open() {
     let h = setup(&limits(1, 1));
-    for path in ["/api/events/stream?after_seq=0", "/ui/activity/stream"] {
+    for path in ["/api/events/stream?after_seq=0", "/api/events/stream?channel_prefix=task"] {
         assert_limited(h.get(path).await, "requests").await;
         h.advance(1);
         let open = h.get(path).await;
