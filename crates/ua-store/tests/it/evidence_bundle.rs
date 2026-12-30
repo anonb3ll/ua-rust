@@ -10357,6 +10357,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
 /// new helper there is seen here, with the same rule as
 /// [`ROWS_REGION_REFUSALS`].
 const ROW_CHECKS: &[&str] = &[
+    "check_attempt_contradictions",
     "check_egress",
     "check_hub_chain",
     "check_merkle",
@@ -15393,16 +15394,15 @@ fn inline_org_bundle_exceeding_max_bytes_fails_with_bundle_too_large() {
 /// over raw PAE).
 fn sign_v4_bundle_dir(dir: &Path, seed: [u8; 32]) {
     use ua_store::evidence_bundle::{
-        ATTESTATION_DSSE_FILE, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO,
-        build_v4_attestation_statement, sign_dsse_ed25519, to_jcs_bytes,
+        ATTESTATION_DSSE_FILE, DSSE_PAYLOAD_TYPE_IN_TOTO, build_v4_attestation_statement,
+        default_predicate_type_for_format, sign_dsse_ed25519, to_jcs_bytes,
     };
     let manifest_bytes = std::fs::read(dir.join("manifest.json")).unwrap();
     let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes).unwrap();
     let cp_file: BundleCheckpointFile =
         serde_json::from_slice(&std::fs::read(dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
-    let stmt =
-        build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE)
-            .unwrap();
+    let predicate_type = default_predicate_type_for_format(&manifest.format);
+    let stmt = build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, predicate_type).unwrap();
     let payload_bytes = to_jcs_bytes(&stmt).unwrap();
     let sk = SigningKey::from_bytes(&seed);
     let env = sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
@@ -16916,6 +16916,8 @@ fn owner_dispatch_self_approval_verifier_matrix_v3_v4_core_and_extended() {
             }
         }
     }
+}
+
 /// `#3475` (ua-store half): an interrupted-then-resumed run with one revision
 /// per attempt exports rev 1 under attempt 1, rev 2 under attempt 2, the
 /// pre-resume dispatch approval under attempt 1, the resume approval under
@@ -17298,5 +17300,153 @@ fn resumed_run_exports_each_revision_and_approval_with_its_own_attempt() {
         (prec4.run_id.as_deref(), prec4.attempt),
         (Some(run_id), None),
         "pre-fix frozen checkpoint must drop contradicted attempt=2 on approval 4"
+    );
+
+    // Helper: recompute manifest file digests (JCS) and re-sign DSSE attestation
+    // after a semantic edit on a v5 bundle so hashes and signatures are valid.
+    let remanifest_v5 = |dir: &Path| {
+        use ua_store::evidence_bundle::to_jcs_bytes;
+        let mp = dir.join("manifest.json");
+        let mut m: BundleManifest = read_json(&mp);
+        for (rel, digest) in m.files.iter_mut() {
+            let bytes = std::fs::read(dir.join(rel)).unwrap();
+            *digest = sha256_hex(&bytes);
+        }
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(&mp, to_jcs_bytes(&m).unwrap()).unwrap();
+        sign_v4_bundle_dir(dir, FIXTURE_KEY_SEED);
+    };
+
+    let ua_trust = ua_verify::Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() }),
+        ..ua_verify::Trust::default()
+    };
+
+    // Honest signed v5 bundle passes Core and Extended non-strict (and never triggers tamper).
+    sign_v4_bundle_dir(&b1, FIXTURE_KEY_SEED);
+    let v_core_ok = ua_verify::verify_bundle_with_options(&b1, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert!(v_core_ok.ok, "honest v5 resumed bundle must pass Core: {v_core_ok:?}");
+    let v_ext_ok =
+        ua_verify::verify_bundle_with_options(&b1, &ua_trust, &ua_verify::VerifyOptions::extended(None));
+    assert!(v_ext_ok.ok, "honest v5 resumed bundle must pass Extended: {v_ext_ok:?}");
+
+    // Legacy missing attempt (rev 3 has None/None, approval 4 has attempt=None):
+    // under `--require-proven-match` it must stay exit 2 (`proven_match_required`),
+    // NEVER a false tamper exit 1.
+    let v_pm_legacy = ua_verify::verify_bundle_with_options(
+        &b1,
+        &ua_trust,
+        &ua_verify::VerifyOptions::extended(None).with_require_proven_match(true),
+    );
+    assert_eq!(
+        (v_pm_legacy.exit_code, v_pm_legacy.reason.as_deref()),
+        (2, Some("proven_match_required")),
+        "missing attempt/merge on honest bundle must stay exit 2 incomplete, never tamper: {v_pm_legacy:?}"
+    );
+
+    // 1. Edit rev 1 artifact attempt 1 -> 2 (exact pre-fix drill bug) and recompute
+    //    hashes + re-sign -> refused exit 1 (`artifact_attempt_contradiction`) reporting
+    //    both values in Core, Extended, and `--require-proven-match`.
+    let bad_art_att = out.path().join("bad-art-att");
+    copy_dir_recursive(&b1, &bad_art_att);
+    let ap = bad_art_att.join("artifacts/index.json");
+    let mut edited_arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    edited_arts.iter_mut().find(|a| a.revision_id == 1).unwrap().attempt = Some(2);
+    std::fs::write(&ap, ua_store::evidence_bundle::to_jcs_bytes(&edited_arts).unwrap()).unwrap();
+    remanifest_v5(&bad_art_att);
+    for (label, opts) in [
+        ("core", ua_verify::VerifyOptions::core()),
+        ("extended", ua_verify::VerifyOptions::extended(None)),
+        ("proven_match", ua_verify::VerifyOptions::extended(None).with_require_proven_match(true)),
+    ] {
+        let v = ua_verify::verify_bundle_with_options(&bad_art_att, &ua_trust, &opts);
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("artifact_attempt_contradiction")),
+            "{label}: edited artifact attempt with recomputed hashes must refuse: {v:?}"
+        );
+        let detail = v.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains('2') && detail.contains('1'),
+            "{label}: detail must report both values: {detail}"
+        );
+        assert_ne!(
+            v.attempt_trace.as_ref().map(|t| t.result),
+            Some(ua_verify::TraceResult::ProvenMatch),
+            "{label}: contradicted bundle must never score proven-match"
+        );
+    }
+
+    // 2. Edit rev 1 artifact run_id (`run-2-drill` -> `run-other`) and recompute hashes ->
+    //    refused exit 1 (`artifact_attempt_contradiction`) reporting both run_ids.
+    let bad_art_run = out.path().join("bad-art-run");
+    copy_dir_recursive(&b1, &bad_art_run);
+    let ap = bad_art_run.join("artifacts/index.json");
+    let mut edited_arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    edited_arts.iter_mut().find(|a| a.revision_id == 1).unwrap().run_id = Some("run-other".into());
+    std::fs::write(&ap, ua_store::evidence_bundle::to_jcs_bytes(&edited_arts).unwrap()).unwrap();
+    remanifest_v5(&bad_art_run);
+    let v_run =
+        ua_verify::verify_bundle_with_options(&bad_art_run, &ua_trust, &ua_verify::VerifyOptions::core());
+    assert_eq!(
+        (v_run.exit_code, v_run.reason.as_deref()),
+        (1, Some("artifact_attempt_contradiction")),
+        "edited artifact run_id must refuse: {v_run:?}"
+    );
+    let d_run = v_run.detail.as_deref().unwrap_or("");
+    assert!(d_run.contains("run-other") && d_run.contains(run_id), "must report both run_ids: {d_run}");
+
+    // 3. Edit pre-resume approval 2 receipt attempt 1 -> 2, recompute receipt_id + hashes +
+    //    re-sign -> refused exit 1 (`receipt_attempt_contradiction`) in Core, Extended, and
+    //    `--require-proven-match`.
+    let bad_rec_att = out.path().join("bad-rec-att");
+    copy_dir_recursive(&b1, &bad_rec_att);
+    let rp = bad_rec_att.join("approvals/2.json");
+    let mut r2_edit: ApprovalReceipt = read_json(&rp);
+    r2_edit.attempt = Some(2);
+    r2_edit.receipt_id =
+        r2_edit.compute_receipt_id_for_format(ua_store::evidence_bundle::BUNDLE_FORMAT_V5).unwrap();
+    std::fs::write(&rp, ua_store::evidence_bundle::to_jcs_bytes(&r2_edit).unwrap()).unwrap();
+    remanifest_v5(&bad_rec_att);
+    for (label, opts) in [
+        ("core", ua_verify::VerifyOptions::core()),
+        ("extended", ua_verify::VerifyOptions::extended(None)),
+        ("proven_match", ua_verify::VerifyOptions::extended(None).with_require_proven_match(true)),
+    ] {
+        let v = ua_verify::verify_bundle_with_options(&bad_rec_att, &ua_trust, &opts);
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("receipt_attempt_contradiction")),
+            "{label}: edited approval receipt attempt must refuse: {v:?}"
+        );
+        let detail = v.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains('2') && detail.contains('1'),
+            "{label}: detail must report both values: {detail}"
+        );
+    }
+
+    // 4. Receipt vs covered artifact contradiction on `good_hub` (edit approvals/10.json
+    //    attempt 1 -> 2 with recomputed receipt_id + manifest + sig) -> refused exit 1
+    //    (`receipt_attempt_contradiction`) reporting both values; whereas setting attempt = None
+    //    (missing on one side) is NOT a contradiction and stays valid exit 0!
+    let good_cov_bad = out.path().join("good-cov-bad");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &good_cov_bad);
+    edit_receipt(&good_cov_bad, 10, |r| r.attempt = Some(2));
+    remanifest_and_resign(&good_cov_bad, &sk, false);
+    let v_cov_bad = verify_bundle_dir(&good_cov_bad, &trust).unwrap();
+    assert_eq!(
+        (v_cov_bad.exit_code, v_cov_bad.reason.as_deref()),
+        (1, Some("receipt_attempt_contradiction")),
+        "receipt attempt contradicting covered artifact must refuse: {v_cov_bad:?}"
+    );
+    let good_cov_none = out.path().join("good-cov-none");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &good_cov_none);
+    edit_receipt(&good_cov_none, 10, |r| r.attempt = None);
+    remanifest_and_resign(&good_cov_none, &sk, false);
+    let v_cov_none = verify_bundle_dir(&good_cov_none, &trust).unwrap();
+    assert!(
+        v_cov_none.ok,
+        "missing attempt on receipt must not be treated as a contradiction: {v_cov_none:?}"
     );
 }
