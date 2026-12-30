@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   createColumnHelper,
@@ -12,6 +12,7 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { fetchSession, profileCapabilityHint, sessionHasCapability } from "./api";
 import { CopyPrompt } from "./CopyPrompt";
 import { Problem } from "./Problem";
 import { TaskDrawer } from "./TaskDrawer";
@@ -196,6 +197,15 @@ function CreateTaskPanel({
   onCreated: (id: number) => void;
 }) {
   const client = useQueryClient();
+  const sessionQuery = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+    staleTime: 60_000,
+  });
+  const canAddTask = sessionHasCapability(sessionQuery.data, "task_add");
+  const addProfileHint = !canAddTask
+    ? profileCapabilityHint(sessionQuery.data, "Create task", ["task_add"])
+    : null;
   const [title, setTitle] = useState(isExample ? WELCOME_EXAMPLE.title : "");
   const [notes, setNotes] = useState(isExample ? WELCOME_EXAMPLE.notes : "");
   const [priority, setPriority] = useState<Priority>("med");
@@ -373,8 +383,18 @@ function CreateTaskPanel({
           </p>
         )}
         <Problem error={mutation.error} />
+        {addProfileHint && (
+          <p data-slot="task-add-profile-note" className="text-xs text-warn">
+            {addProfileHint}
+          </p>
+        )}
         <div>
-          <button type="submit" className="btn btn-primary" disabled={mutation.isPending}>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={mutation.isPending || !canAddTask}
+            title={addProfileHint ?? undefined}
+          >
             {mutation.isPending ? "Creating…" : "Create task"}
           </button>
         </div>
