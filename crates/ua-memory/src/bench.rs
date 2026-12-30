@@ -13,8 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::identity::Transport;
-use ua_core::{ActorKind, Caller, Config, Profile, UaError, UaResult};
+use ua_core::{Caller, Config, Profile, UaError, UaResult};
 use ua_store::{Db, ledger};
 
 use crate::save::{self, SaveRequest};
@@ -620,18 +619,7 @@ async fn count_memory_chunks(db: &Db) -> UaResult<usize> {
 }
 
 fn caller(label: &str) -> Caller {
-    Caller {
-        label: label.into(),
-        kind: ActorKind::Agent,
-        profile: Profile::Developer,
-        enforce_profile: false,
-        session_key: None,
-        transport: Transport::Cli,
-        org_id: ua_core::DEFAULT_ORG.to_string(),
-        principal_kind: None,
-        principal_id: None,
-        oauth: None,
-    }
+    Caller::unattended_run(label, Profile::Developer)
 }
 
 fn schema() -> Vec<ua_store::Part> {

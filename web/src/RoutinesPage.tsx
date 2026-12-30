@@ -18,9 +18,6 @@ export function RoutinesPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/ui/routines" className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

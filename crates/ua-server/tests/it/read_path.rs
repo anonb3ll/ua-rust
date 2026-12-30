@@ -48,7 +48,7 @@ async fn seed(hub: &TestHub) {
     }
 }
 
-const PAGES: [&str; 2] = ["/ui/kg", "/ui/computations"];
+const PAGES: [&str; 1] = ["/ui/kg"];
 
 #[tokio::test]
 async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {

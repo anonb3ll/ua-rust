@@ -8,7 +8,7 @@
 Operational numbers in `ua-rust` today are computed by bespoke SQL queries scattered across handlers:
 
 - `metrics_snapshot`, `perf_summary`, `delegation_stats`, and `check_anomalies` in `crates/ua-tools/src/families/observability.rs` (dispatched via `observability_manage`)
-- `rollup` in `crates/ua-cost/src/rollup.rs` backing `cost_rollup` in `crates/ua-tools/src/families/cost.rs` (and consumed by `/ui/costs` and `GET /api/costs`)
+- `rollup` in `crates/ua-cost/src/rollup.rs` backing `cost_rollup` in `crates/ua-tools/src/families/cost.rs` (and consumed by `/ui/app/costs` and `GET /api/costs`)
 - Control Center summary pages (`crates/ua-server/src/ui/`) and CLI reports (`ua usage`, `ua doctor`)
 
 When the UI, `ua doctor`, and an agent each compute "error rate", "approval queue age", or "cycle time" with separate queries — or worse, when an agent aggregates rows in prose — definitions drift, hidden-row scoping must be re-implemented per call site, and past numbers cannot be reproduced or audited.

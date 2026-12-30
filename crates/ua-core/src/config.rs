@@ -234,6 +234,9 @@ pub struct Config {
     pub approval_reusable_pass_default_max_uses: u32,
     /// Policy rules file (YAML).
     pub policy_file: Option<PathBuf>,
+    /// Per-organization admission limits file (YAML,
+    /// `docs/organization-limits.md`). Unset means no limits.
+    pub organization_limits_file: Option<PathBuf>,
     /// Opt-in gate refusing governed calls and policy authorizations when the
     /// live evaluated policy does not match the latest captured
     /// `config_revisions` (`kind = 'policy'`) row (default `false`; `#3416`, `#3397` Q1).
@@ -1220,6 +1223,7 @@ impl Default for Config {
             approval_reusable_pass_max_hours: 8.0,
             approval_reusable_pass_default_max_uses: 10,
             policy_file: None,
+            organization_limits_file: None,
             require_captured_policy: false,
             revoked_agents: Vec::new(),
             agent_scopes: BTreeMap::new(),
@@ -1907,6 +1911,7 @@ impl Config {
         self.canonicalize_profile_names();
         self.apply_oauth_profiles();
         self.policy_file = self.policy_file.map(|p| expand_tilde(&p));
+        self.organization_limits_file = self.organization_limits_file.map(|p| expand_tilde(&p));
         self.dash_docsets = self.dash_docsets.iter().map(|p| expand_tilde(p)).collect();
         for h in self.harnesses.values_mut() {
             h.workdir = h.workdir.as_deref().map(expand_tilde);

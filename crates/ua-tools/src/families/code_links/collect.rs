@@ -101,7 +101,7 @@ pub(super) async fn collect(
     };
     let raw = tokio::time::timeout(COLLECT_TIMEOUT, read).await.map_err(|_| UNAVAILABLE)??;
     // Parsing is CPU work.
-    tokio::task::spawn_blocking(move || split(raw)).await.map_err(|_| UNAVAILABLE)
+    ua_store::hold::spawn_blocking(move || split(raw)).await.map_err(|_| UNAVAILABLE)
 }
 
 fn split(raw: Raw) -> Collected {

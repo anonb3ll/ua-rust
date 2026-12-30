@@ -194,7 +194,15 @@ impl CallerProvenance {
 }
 
 /// The verified caller of one tool invocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Its fields decide what the hub lets it do, so where one is built or
+/// changed is a closed list: a credential becomes a caller in `ua-server`'s
+/// `caller_for`, and everything else goes through a named constructor below.
+/// `tests/it/caller_guard.rs` holds both the struct literals and every call to
+/// a constructor to exact counts outside test code.
+///
+/// It is not `Deserialize`: no input, stored or sent, can become a caller.
+#[derive(Debug, Clone, Serialize)]
 pub struct Caller {
     /// Identity label, e.g. `builder-1`. For anonymous callers this is the
     /// configured local default.
@@ -210,8 +218,7 @@ pub struct Caller {
     pub transport: Transport,
     /// The organization the caller acts in. Always [`DEFAULT_ORG`] until
     /// memberships exist (`docs/organization.md`); nothing reads it for
-    /// authority yet. Missing in serialized form means the default.
-    #[serde(default = "default_org")]
+    /// authority yet.
     pub org_id: String,
     /// The verified kind of [`Self::principal_id`] (condition D1 of
     /// `docs/identity-migration.md`): set only where a credential becomes a
@@ -219,25 +226,19 @@ pub struct Caller {
     /// type, never from a tool argument. `None` for a caller whose
     /// credential names no principal id (anonymous, stdio, the CLI, a
     /// person until memberships exist, a legacy row the backfill could not
-    /// resolve). Never deserialized: a serialized caller cannot carry one.
-    #[serde(default, skip_deserializing)]
+    /// resolve).
     pub principal_kind: Option<PrincipalKind>,
     /// The immutable id of the principal the credential is bound to
     /// (`agents.agent_id`, or `nodes.node_id` for a session credential that
     /// names no agent id). Set together with [`Self::principal_kind`], or
     /// neither: read it through [`Caller::principal`].
-    #[serde(default, skip_deserializing)]
     pub principal_id: Option<String>,
     /// Verified OAuth grant attribution (`#3425` Slice 2), set only where a
     /// verified OAuth `AuthIdentity` becomes a `Caller` (`ua-server`'s
-    /// `caller_for`). Never serialized or deserialized so non-OAuth wire shapes
-    /// stay byte-identical and external input cannot forge an OAuth grant.
-    #[serde(default, skip_serializing, skip_deserializing)]
+    /// `caller_for`). Never serialized, so non-OAuth wire shapes stay
+    /// byte-identical.
+    #[serde(skip_serializing)]
     pub oauth: Option<Box<CallerOAuth>>,
-}
-
-fn default_org() -> String {
-    DEFAULT_ORG.to_string()
 }
 
 /// The label of an unauthenticated local caller that configured none. It
@@ -282,6 +283,55 @@ impl Caller {
             principal_id: None,
             oauth: None,
         }
+    }
+
+    /// A built-in job of the hub acting for organization `org_id` under its
+    /// own label (the GitHub identity, the steering reactor): otherwise
+    /// [`Self::system_for`]. What such a label may do is its own narrow grant,
+    /// enforced by the registry.
+    pub fn system_job(label: impl Into<String>, org_id: impl Into<String>) -> Self {
+        Self { label: label.into(), ..Self::system_for(org_id) }
+    }
+
+    /// A run nobody attends, as an agent under `label` in the default
+    /// organization (an unattended routine, a memory benchmark). It carries
+    /// no human authority even when `label` is a human's, always enforces
+    /// `profile`, and names no verified principal, since no credential signed
+    /// it in.
+    pub fn unattended_run(label: impl Into<String>, profile: Profile) -> Self {
+        Self {
+            label: label.into(),
+            kind: ActorKind::Agent,
+            profile,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Internal,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+            oauth: None,
+        }
+    }
+
+    /// The same run fired by its human owner in person: it carries hub
+    /// authority. Only for a caller that has just checked that a verified
+    /// human owner is the one firing it.
+    pub fn attended_run(label: impl Into<String>, profile: Profile) -> Self {
+        Self { kind: ActorKind::Human, ..Self::unattended_run(label, profile) }
+    }
+
+    /// The hub owner at the hub host's own terminal: a local CLI caller that
+    /// carries hub authority. Only after the label was given explicitly,
+    /// found to be a hub owner's, and typed back.
+    pub fn confirmed_hub_owner(label: impl Into<String>) -> Self {
+        Self { kind: ActorKind::Human, ..Self::local(label, Transport::Cli) }
+    }
+
+    /// This caller with another tool surface. A profile grants no authority,
+    /// but it can show more tools, so the one site that changes a signed-in
+    /// caller's profile (the policy overlay) only ever narrows it.
+    pub fn with_profile(self, profile: Profile) -> Self {
+        Self { profile, ..self }
     }
 
     /// True when this caller was authenticated via an OAuth access token.
@@ -356,6 +406,52 @@ mod tests {
         );
     }
 
+    /// Each named constructor's authority: its kind, whether its profile is
+    /// enforced, its transport and organization, and no verified principal.
+    #[test]
+    fn the_named_constructors_carry_only_what_they_name() {
+        let facts = |c: &Caller| {
+            assert_eq!((c.principal(), c.is_oauth(), c.session_key.is_none()), (None, false, true), "{c:?}");
+            (c.label.clone(), c.kind, c.profile.clone(), c.enforce_profile, c.transport, c.org_id.clone())
+        };
+        let org = || DEFAULT_ORG.to_string();
+        assert_eq!(
+            facts(&Caller::system_job("reactor", "org-b")),
+            (
+                "reactor".into(),
+                ActorKind::System,
+                Profile::Coordinator,
+                false,
+                Transport::Internal,
+                "org-b".into()
+            )
+        );
+        assert_eq!(
+            facts(&Caller::unattended_run("ana", Profile::Operator)),
+            ("ana".into(), ActorKind::Agent, Profile::Operator, true, Transport::Internal, org())
+        );
+        assert_eq!(
+            facts(&Caller::attended_run("ana", Profile::Operator)),
+            ("ana".into(), ActorKind::Human, Profile::Operator, true, Transport::Internal, org())
+        );
+        assert_eq!(
+            facts(&Caller::confirmed_hub_owner("ana")),
+            ("ana".into(), ActorKind::Human, Profile::Developer, false, Transport::Cli, org())
+        );
+        // A changed profile changes nothing else, the principal included.
+        let mut c = Caller::local("builder-1", Transport::Http);
+        c.kind = ActorKind::Agent;
+        c.enforce_profile = true;
+        c.principal_kind = Some(PrincipalKind::Agent);
+        c.principal_id = Some("id-1".into());
+        let n = c.clone().with_profile(Profile::Reviewer);
+        assert_eq!(n.profile, Profile::Reviewer);
+        assert_eq!(
+            (n.label.as_str(), n.kind, n.enforce_profile, n.principal()),
+            ("builder-1", ActorKind::Agent, true, Some((PrincipalKind::Agent, "id-1")))
+        );
+    }
+
     #[test]
     fn the_actor_pair_is_both_halves_or_neither() {
         let mut c = Caller::local("builder-1", Transport::Http);
@@ -374,23 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn a_serialized_caller_never_carries_a_principal_back() {
-        let mut c = Caller::local("builder-1", Transport::Http);
-        c.principal_kind = Some(PrincipalKind::Agent);
-        c.principal_id = Some("id-1".into());
-        let v = serde_json::to_value(&c).unwrap();
-        let back: Caller = serde_json::from_value(v).unwrap();
-        assert_eq!(back.principal(), None);
-        let forged = serde_json::json!({
-            "label": "builder-1", "kind": "agent", "profile": "developer", "enforce_profile": true,
-            "session_key": null, "transport": "http", "principal_kind": "agent", "principal_id": "id-1",
-        });
-        let back: Caller = serde_json::from_value(forged).unwrap();
-        assert_eq!((back.principal_kind, back.principal_id), (None, None));
-    }
-
-    #[test]
-    fn caller_oauth_is_never_serialized_or_deserialized_and_validates_digest() {
+    fn caller_oauth_is_never_serialized_and_validates_digest() {
         let non_oauth = Caller::local("builder-1", Transport::Http);
         let non_oauth_json = serde_json::to_value(&non_oauth).unwrap();
         assert!(non_oauth_json.get("oauth").is_none());
@@ -408,15 +488,6 @@ mod tests {
         // Wire representation is byte-identical to non-OAuth callers.
         assert_eq!(serde_json::to_value(&with_oauth).unwrap(), non_oauth_json);
 
-        // Forged JSON cannot inject `oauth`.
-        let forged = serde_json::json!({
-            "label": "builder-1", "kind": "agent", "profile": "developer", "enforce_profile": true,
-            "session_key": null, "transport": "http",
-            "oauth": { "grant_id": "fam-1", "grant_digest": valid_digest, "client_id": "client-1" },
-        });
-        let back: Caller = serde_json::from_value(forged).unwrap();
-        assert_eq!(back.oauth, None);
-
         // Missing/blank/malformed grant digest or blank grant_id fails closed (`oauth_grant_missing`).
         for bad in [
             CallerOAuth { grant_id: "fam-1".into(), grant_digest: "".into(), client_id: "c".into() },
@@ -427,15 +498,6 @@ mod tests {
             c.oauth = Some(Box::new(bad));
             assert_eq!(c.oauth_grant_digest(), Err("oauth_grant_missing"));
         }
-    }
-
-    #[test]
-    fn a_serialized_caller_without_org_id_reads_as_the_default() {
-        let mut v = serde_json::to_value(Caller::local("builder-1", Transport::Http)).unwrap();
-        assert_eq!(v["org_id"], DEFAULT_ORG);
-        v.as_object_mut().unwrap().remove("org_id");
-        let back: Caller = serde_json::from_value(v).unwrap();
-        assert_eq!(back.org_id, DEFAULT_ORG);
     }
 
     #[test]

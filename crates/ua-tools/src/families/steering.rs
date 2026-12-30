@@ -25,7 +25,7 @@ pub use ua_store::steering::{
 /// The caller is pinned to `org_id`, carries `ActorKind::System`, and is
 /// strictly narrowed by [`grant_refusal`] inside `Registry::admit`.
 pub fn reactor_caller(org_id: &str) -> Caller {
-    Caller { label: STEERING_ACTOR.into(), ..Caller::system_for(org_id) }
+    Caller::system_job(STEERING_ACTOR, org_id)
 }
 
 /// Narrow grant enforced by `Registry::admit` for [`STEERING_ACTOR`].

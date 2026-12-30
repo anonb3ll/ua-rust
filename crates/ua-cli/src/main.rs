@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use ua_core::identity::Transport;
-use ua_core::{ActorKind, Caller, Config};
+use ua_core::{Caller, Config};
 use ua_server::AppState;
 use ua_tools::{Hub, builtin_registry};
 
@@ -283,11 +283,11 @@ fn local_caller_with(
     confirm: impl FnOnce(&str) -> bool,
 ) -> Caller {
     let explicit = label.is_some() && agent_env.is_none();
-    let mut c = Caller::local(label.unwrap_or_else(|| ua_core::identity::LOCAL_LABEL.into()), Transport::Cli);
-    if explicit && hub_owner(&c.label) && confirm(&c.label) {
-        c.kind = ActorKind::Human;
+    let label = label.unwrap_or_else(|| ua_core::identity::LOCAL_LABEL.into());
+    if explicit && hub_owner(&label) && confirm(&label) {
+        return Caller::confirmed_hub_owner(label);
     }
-    c
+    Caller::local(label, Transport::Cli)
 }
 
 /// Crates whose debug and trace logs are always dropped. rmcp logs whole
@@ -1284,6 +1284,8 @@ async fn warn_if_locked_out(state: &ua_server::AppState) {
 
 #[cfg(test)]
 mod tests {
+    use ua_core::ActorKind;
+
     use super::*;
 
     #[test]

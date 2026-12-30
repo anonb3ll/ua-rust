@@ -117,11 +117,6 @@ export interface SessionListResponse {
   sessions?: SessionRow[];
 }
 
-export interface AgentsPanelsData {
-  agents: PanelResult<AgentListResponse>;
-  sessions: PanelResult<SessionListResponse>;
-}
-
 export interface MessageTrust {
   level?: string | null;
 }
@@ -298,7 +293,6 @@ export const coordKeys = {
     ["plans", "panels", status, delegations] as const,
   planDetail: (planId: string) => ["plans", "detail", planId] as const,
   delegationDetail: (id: number) => ["delegations", "detail", id] as const,
-  agentsPanels: () => ["agents", "panels"] as const,
   messages: (agent?: string, unread?: boolean) =>
     ["messages", "list", agent ?? "", Boolean(unread)] as const,
 };
@@ -351,28 +345,6 @@ export function delegationDetailQuery(id: number) {
         { action: "get", params: { id } },
         signal,
       ),
-  });
-}
-
-/** Fetch `agent_list` and `session_list` in parallel so a refusal on one never blocks the other. */
-export function agentsPanelsQuery() {
-  return queryOptions({
-    queryKey: coordKeys.agentsPanels(),
-    queryFn: async ({ signal }): Promise<AgentsPanelsData> => {
-      const [agentsRes, sessionsRes] = await Promise.allSettled([
-        callTool<AgentListResponse>("agent_list", {}, signal),
-        callTool<SessionListResponse>(
-          "session_list",
-          { status: "open", limit: COORD_PAGE_SIZE },
-          signal,
-        ),
-      ]);
-      rethrowIfUnauthorized(agentsRes, sessionsRes);
-      return {
-        agents: toPanelResult(agentsRes),
-        sessions: toPanelResult(sessionsRes),
-      };
-    },
   });
 }
 

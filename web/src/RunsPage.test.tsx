@@ -247,13 +247,13 @@ it("redacts every secret-shaped key at any depth matching ui/mod.rs", () => {
   expect(fields.find((f) => f.key === "empty")?.value).toBe("");
 });
 
-it("calls run_list with limit 200 + CSRF, renders runs with abandoned chips, task links, run links and classic link", async () => {
+it("calls run_list with limit 200 + CSRF, renders runs with abandoned chips, task links, and run links without Classic view", async () => {
   openApp("/ui/app/runs");
 
   const runLink = await screen.findByRole("link", { name: "run-sess-1" });
   expect(runLink.getAttribute("href")).toBe("/ui/app/runs/run-sess-1");
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByText("abandoned: stale_heartbeat")).toBeTruthy();
   expect(screen.getByText("run-disp-2")).toBeTruthy();
 
@@ -333,7 +333,7 @@ it("renders RunDetailPage with summary, evidence count, cross-links, redacted al
   expect(await screen.findByRole("heading", { name: /Run node-item-7/ })).toBeTruthy();
   expect(screen.getByText(/2 ledger event\(s\)/)).toBeTruthy();
   expect(screen.getByRole("link", { name: "← Runs" }).getAttribute("href")).toBe("/ui/app/runs");
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs/node-item-7");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
   expect(screen.getByRole("link", { name: "#17" }).getAttribute("href")).toBe("/ui/app/delegations/17");
   expect(screen.getByRole("link", { name: "disp-parent-1" }).getAttribute("href")).toBe("/ui/app/runs/disp-parent-1");

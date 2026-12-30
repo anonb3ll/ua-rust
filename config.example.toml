@@ -141,6 +141,9 @@ approval_tools = ["git_merge_task"]
 # differs from the latest captured policy revision; recover with
 # `config_revision_manage(action="capture", kind="policy")`.
 # require_captured_policy = false
+# YAML file of request, write and in-flight limits per organization, applied by
+# `ua serve` only (docs/organization-limits.md). Unset means no limits.
+# organization_limits_file = "~/.ua-rust/organization-limits.yaml"
 # Agents revoked from every always-gated (prod) action.
 # revoked_agents = []
 

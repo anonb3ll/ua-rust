@@ -42,7 +42,7 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 use ua_store::{Procedure, SchemaPart, WriteTx};
 
 use crate::approvals::{self, GateOutcome};
-use crate::families::plans::{emit_for_org, parse_params, row_map, write_identity};
+use crate::families::plans::{emit_for_org_by, parse_params, row_map, write_identity};
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -314,11 +314,10 @@ fn transition_json(
 }
 
 /// Append `agent.cycle.updated` to the affected cycle's organization via
-/// [`emit_for_org`]. Each cycle event stays inside its own organization's
+/// [`emit_for_org_by`]. Each cycle event stays inside its own organization's
 /// ledger, carrying the full `stop_reason` and acting agent label.
 fn updated_event(
     tx: &mut WriteTx<'_>,
-    caller: &Caller,
     actor: &str,
     cycle: &Map<String, Value>,
     action: &str,
@@ -336,8 +335,7 @@ fn updated_event(
     if let (Some(p), Value::Object(e)) = (payload.as_object_mut(), extra) {
         p.extend(e);
     }
-    let ev_caller = Caller { label: actor.to_string(), ..caller.clone() };
-    emit_for_org(tx, org, &ev_caller, "agent.cycle.updated", payload)
+    emit_for_org_by(tx, org, actor, "agent.cycle.updated", payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +417,7 @@ async fn start(ctx: ToolCtx, a: StartArgs) -> UaResult<Value> {
         requested.map(|r| serde_json::to_string(&r.into_iter().collect::<Vec<_>>())).transpose()?;
     let id = new_cycle_id();
     let (task_id, plan_id, delegation_id, max_rework) = (a.task_id, a.plan_id, a.delegation_id, a.max_rework);
-    let (caller, org) = (ctx.caller.clone(), ctx.caller.org_id.clone());
+    let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -470,7 +468,7 @@ async fn start(ctx: ToolCtx, a: StartArgs) -> UaResult<Value> {
                 ],
             )?;
             let cycle = require_cycle(tx, &org, &id)?;
-            updated_event(tx, &caller, &actor, &cycle, "start", json!({}))?;
+            updated_event(tx, &actor, &cycle, "start", json!({}))?;
             Ok(json!({ "cycle": cycle, "created": true }))
         })
         .await
@@ -726,7 +724,6 @@ async fn transition(ctx: ToolCtx, a: TransitionArgs) -> UaResult<Value> {
 
     // Phase 2: revalidate against a fresh row and apply.
     let a2 = a.clone();
-    let caller = ctx.caller.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -776,7 +773,7 @@ async fn transition(ctx: ToolCtx, a: TransitionArgs) -> UaResult<Value> {
             let tid = tx.last_insert_rowid();
             let updated = require_cycle(tx, &org, &a2.cycle_id)?;
             let transition = transition_json(tx, &org, "id = ?1", &[&tid])?.unwrap_or(Value::Null);
-            updated_event(tx, &caller, &actor, &updated, "transition", json!({ "from_state": current }))?;
+            updated_event(tx, &actor, &updated, "transition", json!({ "from_state": current }))?;
             Ok(json!({ "cycle": updated, "transition": transition, "idempotent": false }))
         })
         .await
@@ -803,7 +800,7 @@ async fn kill(ctx: ToolCtx, a: KillArgs) -> UaResult<Value> {
         return Err(UaError::invalid("reason is required to kill a cycle"));
     }
     let actor = actor(&ctx.caller, &a.agent)?;
-    let (caller, org) = (ctx.caller.clone(), ctx.caller.org_id.clone());
+    let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -833,7 +830,7 @@ async fn kill(ctx: ToolCtx, a: KillArgs) -> UaResult<Value> {
                 params![a.cycle_id, current, key, actor, reason, now, org],
             )?;
             let updated = require_cycle(tx, &org, &a.cycle_id)?;
-            updated_event(tx, &caller, &actor, &updated, "kill", json!({ "killed_from": current }))?;
+            updated_event(tx, &actor, &updated, "kill", json!({ "killed_from": current }))?;
             Ok(json!({ "cycle": updated, "killed_from": current }))
         })
         .await
@@ -879,7 +876,7 @@ async fn record_usage(ctx: ToolCtx, a: UsageArgs) -> UaResult<Value> {
         return Err(UaError::invalid("usage_id must be nonempty and at most 128 characters"));
     }
     let verified = matches!(ctx.caller.kind, ActorKind::Agent | ActorKind::Human);
-    let (caller, org) = (ctx.caller.clone(), ctx.caller.org_id.clone());
+    let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -1011,7 +1008,7 @@ async fn record_usage(ctx: ToolCtx, a: UsageArgs) -> UaResult<Value> {
                 ],
             )?;
             let updated = require_cycle(tx, &org, &a.cycle_id)?;
-            updated_event(tx, &caller, &actor, &updated, "usage", json!({ "blocked": new_state == "blocked" }))?;
+            updated_event(tx, &actor, &updated, "usage", json!({ "blocked": new_state == "blocked" }))?;
             Ok(json!({ "cycle": updated, "blocked": new_state == "blocked", "reason": stop_reason }))
         })
         .await

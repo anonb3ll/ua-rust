@@ -29,6 +29,7 @@ pub mod evidence;
 pub mod evidence_bundle;
 pub mod graph;
 pub mod handoff_bindings;
+pub mod hold;
 pub mod identity;
 pub mod inbox_owed;
 pub mod kg;

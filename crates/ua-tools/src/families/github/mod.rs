@@ -252,7 +252,7 @@ pub fn github_caller() -> Caller {
 /// family: only a delivery verified by `org`'s own secret or a poll with
 /// `org`'s own token acts as it.
 pub(crate) fn github_caller_for(org: &str) -> Caller {
-    Caller { label: GITHUB_ACTOR.into(), profile: ua_core::Profile::Operator, ..Caller::system_for(org) }
+    Caller::system_job(GITHUB_ACTOR, org).with_profile(ua_core::Profile::Operator)
 }
 
 /// `task_update` arguments the GitHub identity may pass: a close with evidence.

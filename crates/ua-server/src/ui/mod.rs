@@ -12,14 +12,12 @@
 
 pub mod csrf;
 
-mod computations;
 mod coord;
-mod costs;
 mod kg;
-mod runs;
 mod spa;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use askama::Template;
 use askama_web::WebTemplate;
@@ -27,15 +25,18 @@ use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query};
 use axum::http::header::{HeaderMap, HeaderName};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_tools::Spend;
+use ua_tools::org_limits::{Permit, Work};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, session_key};
+use crate::limits;
 
 /// Every `/ui` route, with the CSRF middleware and the embedded assets.
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -55,10 +56,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/delegations/{id}", get(redirect_delegation_detail))
         .route("/ui/agents", get(coord::agents))
         .route("/ui/messages", get(coord::messages))
-        .route("/ui/runs", get(runs::runs))
-        .route("/ui/runs/{id}", get(runs::run))
-        .route("/ui/routines", get(runs::routines))
-        .route("/ui/costs", get(costs::page))
+        .route("/ui/runs", get(redirect_runs))
+        .route("/ui/runs/{id}", get(redirect_run_detail))
+        .route("/ui/routines", get(redirect_routines))
+        .route("/ui/costs", get(redirect_costs))
         .route("/ui/memory", get(redirect_memory))
         .route("/ui/memory/{id}", get(redirect_memory_note))
         .route("/ui/kg", get(kg::index))
@@ -68,9 +69,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/kg/review/merges", post(kg::review_merge))
         .route("/ui/kg/review/ontology/publish", post(kg::publish_ontology))
         .route("/ui/kg/graph", get(kg::graph))
-        .route("/ui/computations", get(computations::index))
-        .route("/ui/computations/{id}", get(computations::detail))
-        .route("/ui/computations/{id}/verify", post(computations::verify))
+        .route("/ui/computations", get(redirect_computations))
+        .route("/ui/computations/{id}", get(redirect_computation_detail))
         .route("/ui/activity", get(redirect_activity))
         .nest("/ui/static", assets)
         .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
@@ -203,6 +203,56 @@ async fn redirect_memory_note(headers: HeaderMap, Path(id): Path<String>, uri: U
     redirect_to_app(&headers, loc)
 }
 
+async fn redirect_runs(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/runs?{q}"),
+        _ => "/ui/app/runs".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_run_detail(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/runs/{seg}?{q}"),
+        _ => format!("/ui/app/runs/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_routines(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/routines?{q}"),
+        _ => "/ui/app/routines".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_costs(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/costs?{q}"),
+        _ => "/ui/app/costs".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_computations(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/computations?{q}"),
+        _ => "/ui/app/computations".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_computation_detail(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/computations/{seg}?{q}"),
+        _ => format!("/ui/app/computations/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
 async fn redirect_activity(headers: HeaderMap, uri: Uri) -> Response {
     let kept: Vec<&str> = uri
         .query()
@@ -251,6 +301,9 @@ pub struct Ui {
     pub csrf: String,
     pub session_csrf: Option<String>,
     pub flash: Option<String>,
+    /// The organization's budget for this one page or action: every call it
+    /// makes rides on it.
+    permit: Option<Arc<Permit>>,
 }
 
 impl FromRequestParts<AppState> for Ui {
@@ -273,11 +326,55 @@ impl FromRequestParts<AppState> for Ui {
         let approval = q.get("approval").and_then(|a| a.parse::<i64>().ok());
         let flash = q.get("flash").and_then(|f| flash_text(f, approval));
         let session_csrf = crate::login::csrf_token(&parts.extensions).map(str::to_string);
-        Ok(Self { state: state.clone(), caller, verified: id.verified, csrf, session_csrf, flash })
+        let work = page_work(parts);
+        let mut ui = Self {
+            state: state.clone(),
+            caller,
+            verified: id.verified,
+            csrf,
+            session_csrf,
+            flash,
+            permit: None,
+        };
+        let spend = Spend::Work { operation: parts.uri.path(), work };
+        match limits::request(state, &ui.caller, spend).await {
+            Ok(permit) => ui.permit = permit,
+            Err(e) => return Err(ui.refused(&e)),
+        }
+        Ok(ui)
     }
 }
 
+/// What the strongest call of a page needs. Every action (a POST) writes, and
+/// so does the agents page, whose session list first closes the sessions that
+/// went stale. Every other page only reads.
+fn page_work(parts: &Parts) -> Work {
+    let writes = parts.method == Method::POST || parts.uri.path() == "/ui/agents";
+    if writes { Work::Write } else { Work::Read }
+}
+
 impl Ui {
+    /// The answer when the organization's budget refuses the page: a page
+    /// that says so.
+    fn refused(&self, e: &UaError) -> Response {
+        let Some(flat) = limits::refused(e) else { return limits::status(e).into_response() };
+        let page = MissingPage {
+            page: self.page("", "Try again later", Some(e.to_string())),
+            what: "page".into(),
+            back: "/ui",
+        };
+        let mut resp = render(flat.status(), page);
+        if let Some(wait) = flat.headers().get(header::RETRY_AFTER) {
+            resp.headers_mut().insert(header::RETRY_AFTER, wait.clone());
+        }
+        resp
+    }
+
+    /// Run part of this page's work on the page's own budget.
+    fn held<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> {
+        limits::holding(self.permit.clone(), fut)
+    }
+
     /// Call a tool as this request's caller.
     pub async fn call(&self, tool: &str, args: Value) -> UaResult<Value> {
         let provenance = ua_core::CallerProvenance::new(
@@ -288,7 +385,7 @@ impl Ui {
         );
         ua_tools::approvals::with_caller_provenance(
             provenance,
-            self.state.registry.call(&self.state.hub, &self.caller, tool, args),
+            self.held(self.state.registry.call(&self.state.hub, &self.caller, tool, args)),
         )
         .await
     }
@@ -312,25 +409,9 @@ impl Ui {
         }
     }
 
-    /// Like [`Ui::call_read`], for a governed read-only repository query via
-    /// [`ua_tools::Registry::run_read`].
-    pub async fn run_read<T, F, Fut>(&self, tool: &'static str, args: Value, run: F) -> UaResult<T>
-    where
-        F: FnOnce(Caller, Value) -> Fut,
-        Fut: std::future::Future<Output = UaResult<T>>,
-    {
-        let fut = self.state.registry.run_read(&self.state.hub, &self.caller, tool, args, run);
-        if self.human_session() { ua_tools::registry::page_reads(fut).await } else { fut.await }
-    }
-
     /// Like [`Ui::call_read`], with the error flattened to display text.
     pub async fn read(&self, tool: &str, args: Value) -> Result<Value, String> {
         self.call_read(tool, args).await.map_err(|e| describe(tool, &e))
-    }
-
-    /// Whether the caller's profile exposes `tool` (for direct reads).
-    pub fn may(&self, tool: &str) -> bool {
-        self.state.hub.allows_tool(&self.caller, tool)
     }
 
     pub fn page(&self, nav: &'static str, title: impl Into<String>, error: Option<String>) -> PageCtx {
@@ -360,8 +441,6 @@ fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
         "kg_fact_rejected" => "Proposed fact rejected.",
         "kg_entity_merged" => "Entities merged.",
         "kg_ontology_published" => "Draft ontology definition published.",
-        "computation_verified" => "Computation attested: verdict verified.",
-        "computation_failed" => "Computation attestation failed; value withheld.",
         "parked" => {
             return Some(match approval {
                 Some(id) => {
@@ -396,7 +475,7 @@ pub fn outcome(tool: &str, r: UaResult<Value>) -> Outcome {
     match r {
         Ok(v) => Outcome::Done(v),
         Err(UaError::ApprovalRequired { approval_id, .. }) => Outcome::Parked(approval_id),
-        Err(e) => Outcome::Failed(crate::api::status_for(&e), describe(tool, &e)),
+        Err(e) => Outcome::Failed(limits::status(&e), describe(tool, &e)),
     }
 }
 
@@ -496,5 +575,12 @@ mod tests {
     fn unknown_flash_codes_render_nothing() {
         assert!(flash_text("<script>", None).is_none());
         assert!(flash_text("parked", Some(4)).unwrap().contains("#4"));
+    }
+
+    #[test]
+    fn segments_keep_unreserved_characters_and_encode_the_rest() {
+        assert_eq!(encode_path_segment("run-1-ab_c.d~"), "run-1-ab_c.d~");
+        assert_eq!(encode_path_segment("a/b?c d"), "a%2Fb%3Fc%20d");
+        assert_eq!(encode_path_segment("é"), "%C3%A9");
     }
 }

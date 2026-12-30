@@ -664,7 +664,7 @@ async fn node_session_credential(ctx: ToolCtx, a: MintArgs) -> UaResult<Value> {
         && let Some(code) = e.reason_code()
     {
         let (hub, check) = (ctx.hub.clone(), format!("mint:{code}"));
-        let _ = tokio::task::spawn_blocking(move || record_refused(&hub, &check, None, &subject)).await;
+        let _ = ua_store::hold::spawn_blocking(move || record_refused(&hub, &check, None, &subject)).await;
     }
     out
 }

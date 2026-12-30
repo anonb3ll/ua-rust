@@ -1,9 +1,150 @@
 # Proposed limits for organizations sharing a hub
 
-**Design only (task #3442).** Keep limits off by default, including on a
-self-hosted hub. No existing feature would require a plan, a license or an
-external service. Enabling admission controls needs a separate decision
-and review. No configuration in this document is available today.
+**Partly built.** Step 1 of the [implementation order](#implementation-order)
+is built and off unless configured (task #3452): request, write and in-flight
+budgets on every tool call, HTTP route, page and MCP method, the refusal
+response, and each organization's own numbers in `system_doctor` and
+`metrics_snapshot`. See [Turning them on](#turning-them-on). Stream slots,
+stored bytes, the [ledger summary](#keep-control-actions-reachable) of
+refusals and the reserve for control traffic are still design (task #3442).
+Keep limits off by default, including on a self-hosted hub. No existing feature requires a plan,
+a license or an external service. Enabling limits on a shared hub needs a
+separate decision and review.
+
+## Turning them on
+
+Point `organization_limits_file` in the hub config at a YAML file:
+
+```yaml
+enabled: true
+ceiling:               # every field is required, 1 to 1,000,000
+  requests_per_second: 4
+  request_burst: 8
+  writes_per_second: 3
+  write_burst: 4
+  in_flight: 4
+  writes_in_flight: 2
+organizations:         # optional; can only tighten the ceiling
+  org-a: { in_flight: 2 }
+```
+
+The numbers are the first experiment [below](#demonstrate-fairness-before-rollout),
+not a recommendation. It is a file of its own because the policy digest covers
+the whole [policy file](policy.md): a limit edited there would retire every
+open approval.
+
+| State | Effect |
+| --- | --- |
+| Key unset, or the file does not say `enabled: true` | No limits: nothing is counted, refused or added to any output. |
+| Enabled and valid | A call takes one request and one call slot, and a write also one write and one write slot, before anything is stored for it. Otherwise it is refused with `organization_limited`, and nothing is written. |
+| Enabled and invalid, unreadable or missing, before any valid version was loaded | Every call except the controls is refused with `organization_limits_unavailable`. |
+| Enabled and valid, in a process that cannot prove it holds the serve lock (see below) | The same, whatever was in force before, a valid `enabled: false` included. |
+| Changed to something invalid later | What the last valid file said stays in force, limits or none, and the hub logs the fault. |
+
+An empty file is invalid; `enabled: false` is how to turn limits off. Write a
+new version beside the file and rename it into place, so the hub never reads
+half of one.
+
+A changed file applies from the next call. It never refills a budget or stops
+a running call. Budgets start empty when `ua serve` starts.
+
+Limits need one serving process per database. Only the process holding the
+database's [serve lock](operations.md#one-ua-serve-per-database) counts.
+`ua call` and `ua mcp` run in a process of their own, outside the budgets, so
+do not give an organization's callers a shell with the hub's database. A
+platform without that lock gives no proof.
+
+### What is charged
+
+The organization of the authenticated caller pays. On a hub that does not
+enforce authentication every caller is the default organization; on one that
+does, a request that is not signed in is refused before it reaches a budget,
+and an unknown or suspended organization never gets one. Work the hub does on
+its own behalf is not charged.
+
+Calls the same caller makes inside a request share its budget entry, unless a
+write is nested in a read. A call the profile or policy then refuses has still
+spent its request; only the slot comes back. A call that searches memory is a
+write, because it records what it served. A tool that does not exist is
+answered as not found and costs nothing. Arguments a tool would not accept are
+charged as a write, and so is every action of a manager tool that is not known
+to only read, an unknown one included.
+
+| Request | Charged as |
+| --- | --- |
+| A tool call over HTTP or MCP, or a route that makes one | That call: a read or a write |
+| `/api/tasks`, `/api/board`, `/api/nodes`, a `/ui` page | One read, however many calls it makes. A refused one records nothing |
+| A `/ui` action, `POST /api/inbox/session`, the agents page (it closes stale sessions) | One write |
+| `POST /api/approvals/request` | One write, held while the approval is filed. Asking for one of the [controls](#what-is-never-charged) costs nothing: the caps on open and hourly requests bound it |
+| An event stream | One read for its setup. It holds nothing while it delivers, and its authorization re-checks are free |
+| MCP `tools/call` | Its call. A task it creates keeps the slot until the work ends; for `dispatch_task` that is the end of the launch, not of the run |
+| MCP `tasks/get` | One read. It also expires or settles that one task, which needs no write budget |
+| MCP `tasks/update` | One write, carried into the resumed work. A refused one leaves the task waiting for input |
+| `node_claim` | One write, which covers its approval check and its first look at the queue, and one more for each later look. It holds no slot while it waits |
+| Health, sign-in, OAuth, webhooks, static files, tool lists, MCP `initialize` and `tasks/cancel` | Nothing |
+
+A claim with no budget for its first look is refused at once, like any other
+write: no approval is spent and nothing is stored. It does not wait for the
+time the runner asked for, so a runner that asks again before
+`retry_after_seconds` has passed polls faster than an empty queue would let
+it. One that runs out while it waits keeps trying, within the wait the runner
+asked for. If the wait ends while it is still refused, the answer is
+`organization_limited` and not an empty claim, so a runner can tell "no work"
+from "not allowed to look". That call did look before, so it is recorded; a
+`claim_op` stays open, and asking again under the same id continues it. If
+the claim needed an approval, that call passed its gate and spent it: asking
+again needs a new one.
+
+`crates/ua-server/tests/it/route_guard.rs` lists every route and MCP method with
+how it reaches the budget; a new one without its row fails the test.
+
+### What a refused caller sees
+
+An HTTP request gets status 429, a `Retry-After` header and exactly this body.
+MCP puts the same three fields in its usual error result. A `/ui` page says so
+in HTML, with the same status and header. A Slack command answers with the
+reason as its text.
+
+```json
+{"error":"organization_limited","resource":"requests","retry_after_seconds":2}
+```
+
+`resource` is `requests`, `writes`, `in_flight`, `writes_in_flight` or, for an
+organization past the 100,000 one process tracks, `organizations`. While
+limits are enabled and invalid the status is 503 with
+`{"error":"organization_limits_unavailable"}` and no `Retry-After`.
+
+### Seeing them
+
+While limits are in force, `system_doctor` has an `organization_limits` line
+and `metrics_snapshot` an `organization_limits` object: the caller's own
+organization's running calls and writes, its refusals by resource since the
+process started, and the revision of the settings. Neither ever shows another
+organization's numbers, whatever the reader may otherwise see. A fault in the
+file is on the `organization_limits_file` line, which only the default
+organization can read.
+
+### What is never charged
+
+These controls work with every budget spent. In this step nothing else is set aside for
+them: only the existing authentication, policy and rate rules bound them, and a
+reserve for control traffic is later work.
+
+- `approval_pending`, `approval_resolve`, `approval_pass_revoke`,
+  `policy_authorization_revoke`
+- `delegate_cancel`, `dispatch_cancel`, `dispatch_retry_cancellation`,
+  `dispatch_confirm_cancellation`
+- `autonomous_cycle_kill`, `routine_pause` (to pause, not to resume),
+  `mcp_server_revoke`, `budget_override_revoke`, `provider_account_disable`
+- `org_member_remove`, `user_suspend`, `org_suspend`, `org_reactivate`,
+  `org_approver_recover`, `system_doctor`
+- `oauth_device_manage`: `revoke`
+- `dispatch_kill_switch`: `halt` and `status`
+- `skill_registry`: `source_revoke`
+- `config_revision_manage`: `capture`
+- `coordination_manage`: `session_credential_revoke`,
+  `handoff_receipt_revoke`, `node_item_cancel`, `agent_pause`,
+  `agent_terminate`, `agent_retire`, and `task_hold` to pause or cancel
 
 ## Problem and success criterion
 

@@ -2,10 +2,10 @@
 
 `ua serve` serves a server-rendered Control Center at `/ui` on the hub's bind
 address (default `http://127.0.0.1:8765/ui`). It needs no Node toolchain and
-loads nothing from a CDN: pages are askama templates, interactivity is htmx
-2.0 with its SSE extension, and the static files are embedded in release
-builds with memory-serve (debug builds read `crates/ua-server/static/` from
-disk).
+loads nothing from a CDN: remaining classic pages are askama templates with
+htmx 2.0, retired routes redirect to the React app at `/ui/app`, and the static
+files are embedded in release builds with memory-serve (debug builds read
+`crates/ua-server/static/` from disk).
 
 ## Try a first task with two assistants
 
@@ -47,12 +47,12 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
 | Agents | `/ui/agents` | The roster with liveness and live sessions. |
 | Messages | `/ui/messages` | Messages, filtered by recipient and unread. |
-| Runs | `/ui/runs`, `/ui/runs/{id}` | Runs from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. |
-| Routines | `/ui/routines` | Every routine (`routine_list`) with its trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. |
-| Costs | `/ui/costs` | Read-only cost ledger rollup (`cost_rollup`) grouped by org, agent, task, session, run, provider, model or billing, with time-range filters and incomplete/unknown-cost indicators. |
+| Runs | `/ui/app/runs`, `/ui/app/runs/{id}` | React run list from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. Legacy `/ui/runs` and `/ui/runs/{id}` answer `302 Found` to them preserving query strings. |
+| Routines | `/ui/app/routines` | React routine list (`routine_list`) with each routine's trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. Legacy `/ui/routines` answers `302 Found` to it preserving query strings. |
+| Costs | `/ui/app/costs` | React read-only cost ledger rollup (`cost_rollup`) grouped by org, agent, task, session, run, provider, model or billing, with time-range filters and incomplete/unknown-cost indicators. Legacy `/ui/costs` answers `302 Found` to it preserving query strings. |
 | Memory | `/ui/app/memory`, `/ui/app/memory/{id}` | React memory note search and detail view. Legacy `/ui/memory` and `/ui/memory/{id}` answer `302 Found` to them preserving query strings. |
 | Knowledge Graph | `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph` | Local and global search (`kg_search`), entity detail and world-time timeline, governed review queue for proposed facts, `same_as` merges, contradictions and draft ontology publication (`kg_fact_review`, `kg_entity_merge`, `kg_ontology_publish`), and bounded inline-SVG `kg_path` / `graph_traverse` graph views. |
-| Computations | `/ui/computations`, `/ui/computations/{id}` | Attested computation list and detail views (`computation_list`, `computation_get`) with explicit attestation gates (`Attested`, `Stale definition`, `Unattested`, and failure refusal banners that hide unverified headline figures), plus CSRF-protected `POST /ui/computations/{id}/verify` (`computation_verify`). |
+| Computations | `/ui/app/computations`, `/ui/app/computations/{id}` | React attested computation list and detail views (`computation_list`, `computation_get`) with explicit attestation gates (`Attested`, `Stale definition`, `Unattested`, and failure refusal banners that hide unverified headline figures), plus click-only `computation_verify` (`POST /api/tools/computation_verify`). Legacy `/ui/computations` and `/ui/computations/{id}` answer `302 Found` to them preserving query strings; classic `POST /ui/computations/{id}/verify` is retired. |
 | Activity | `/ui/app/activity` | React live event ledger over `/api/events/stream`, filtered by channel prefix, prefixing foreign-organization originators as `org/name`, with on-demand `event_log_verify`. Legacy `/ui/activity` answers `302 Found` to `/ui/app/activity` (preserving `channel_prefix` and stripping `verify`); `/ui/activity/stream` is retired. |
 
 Every read and write runs a registered tool through the same call wrapper as
@@ -151,9 +151,27 @@ UI prints JSON.
   and recursive secret-key redaction in delegation details (legacy
   `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found`
   to them preserving query strings).
-- **Agents** (`/ui/app/agents`): read-only agent roster and open sessions from
-  `agent_list` and `session_list` with independent panel refusal alerts,
-  liveness and live-session chips, and task links (classic `/ui/agents` remains
+- **Agents** (`/ui/app/agents`): unified per-agent view joining
+  `agent_list`, open `session_list` (including multi-session agents, linked
+  tasks, `"doing"` text/age, and activity), claimed `doing` tasks, open
+  questions (`coordination_manage` `question_list`) and pending approvals
+  (`approval_pending`) linked to `/ui/app/approvals`, newest finished run or
+  7-day completed task (`run_list`, compact `task_list` in its own longer-lived
+  query), and direct live-node startability (`node_list`: `ua can start this
+  agent` only when the agent owns a live node advertising runnable backends,
+  otherwise `started by hand / unknown`), with active or waiting agents first,
+  `free` shown only for online or startable agents (`not running` otherwise),
+  offline agents without work folded under one disclosure line, explicit
+  partial-failure and truncation alerts that never mark an agent free or show a
+  truncated task page as newest, inline click-only task assignment (`task_add`
+  / `task_update` `next_owner`, never claiming, with per-draft idempotency keys,
+  reassign/closed-task confirmation, and paired `message_send`), inline agent
+  messaging and read-only reply threads (`message_list` and `message_send` with
+  per-send `message_id`, direct person-to-agent conversation shown first behind
+  a `Show all mail` toggle, replies restricted to messages the agent sent to the
+  signed-in person, server-stamped `sender_kind` badges, and honest live-session
+  vs mailbox-pull delivery notices, loaded lazily only when a panel is opened),
+  and SSE live refresh over `/api/events/stream` (classic `/ui/agents` remains
   available as fallback).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
@@ -163,16 +181,17 @@ UI prints JSON.
   receipts from `run_list` and `run_get` with URL-synced agent, kind, and
   client-side status filters (newest 200 runs), abandoned indicators, task /
   delegation / dispatch-run cross-links, and recursive secret-key redaction in
-  run details (classic `/ui/runs` and `/ui/runs/{id}` remain available as
-  fallback).
+  run details (legacy `/ui/runs` and `/ui/runs/{id}` answer `302 Found` to them
+  preserving query strings).
 - **Routines** (`/ui/app/routines`): read-only routine list from `routine_list`
   showing active and paused routines with their newest five fire receipts and
-  links to created tasks and workflow runs (classic `/ui/routines` remains
-  available as fallback).
+  links to created tasks and workflow runs (legacy `/ui/routines` answers
+  `302 Found` to it preserving query strings).
 - **Costs** (`/ui/app/costs`): read-only spend rollups from `cost_rollup` with
   URL-synced `group_by`, `since`, and `until` filters, exact micro-USD
   formatting, unknown-cost and incomplete-run indicators, and a direct
-  `/api/costs` JSON link (classic `/ui/costs` remains available as fallback).
+  `/api/costs` JSON link (legacy `/ui/costs` answers `302 Found` to it
+  preserving query strings).
 - **Memory** (`/ui/app/memory`, detail at `/ui/app/memory/{id}`): read-only
   note listing and search from `memory_list` and `memory_search` with
   URL-synced `?q=&tag=` filters, clickable tag chips, untrusted-data framing,
@@ -187,8 +206,9 @@ UI prints JSON.
   values, and failure refusal banners with `mismatch_code` and receipt/verdict
   IDs that never render values or rows), plus explicit click-only
   `computation_verify` with per-call CSRF and pending-approval banners linking
-  to `/ui/app/approvals/{id}` (classic `/ui/computations` and
-  `/ui/computations/{id}` remain available as fallback).
+  to `/ui/app/approvals/{id}` (legacy `/ui/computations` and
+  `/ui/computations/{id}` answer `302 Found` to them preserving query strings;
+  classic `POST /ui/computations/{id}/verify` is retired).
 - **Activity** (`/ui/app/activity`): newest-page ledger backfill from
   `event_log_query`, live updates over `/api/events/stream` via a `fetch()`
   `ReadableStream` SSE parser handling arbitrary dynamic channel names
@@ -215,13 +235,13 @@ UI prints JSON.
 
 Every Control Center navigation screen now has a React view under `/ui/app`;
 classic `/ui/inbox`, `/ui/approvals/{id}`, `/ui/work`, `/ui/tasks/{id}`,
-`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/memory`,
-`/ui/memory/{id}`, and `/ui/activity` answer `302 Found` to their `/ui/app`
-views (or `200 OK` with `HX-Redirect` and `Vary: HX-Request` when requested
-with `HX-Request: true`, so htmx-boosted links from remaining classic pages
-perform a full page load of the React app); classic `/ui/agents`,
-`/ui/messages`, `/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`,
-`/ui/computations`, `/ui/computations/{id}`, `/ui/kg`, `/ui/kg/entities/{id}`,
+`/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`, `/ui/runs`,
+`/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
+`/ui/computations`, `/ui/computations/{id}`, and `/ui/activity` answer
+`302 Found` to their `/ui/app` views (or `200 OK` with `HX-Redirect` and
+`Vary: HX-Request` when requested with `HX-Request: true`, so htmx-boosted
+links from remaining classic pages perform a full page load of the React app);
+classic `/ui/agents`, `/ui/messages`, `/ui/kg`, `/ui/kg/entities/{id}`,
 `/ui/kg/review`, and `/ui/kg/graph` remain available as fallbacks until
 retired.
 
