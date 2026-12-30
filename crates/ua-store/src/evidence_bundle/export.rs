@@ -27,8 +27,11 @@ use super::egress::{
 };
 use super::export_schema::{CLASS_UNLISTED_PAYLOAD, is_safe_label};
 use super::snapshot::{
-    ExportSnapshot, SnapshotApprovalFacts, column_exists, in_time_window, request_digest, snapshot_capture,
-    snapshot_load, table_exists,
+    ApprovalTransitionBinding, ArtifactRecordedBinding, ExportSnapshot, RevisedEventBinding,
+    RunTransitionPoint, SnapshotApprovalFacts, attempt_contradicted_by_transitions, column_exists,
+    event_org_matches, in_time_window, record_approval_transition, request_digest,
+    resolve_approval_transition_binding, resolve_artifact_recorded_binding, snapshot_capture, snapshot_load,
+    table_exists,
 };
 use super::{
     ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, ARTIFACT_CONTENT_HASH_ONLY,
@@ -866,6 +869,66 @@ fn assemble_bundle_files(
             }
         }
     }
+    // `#3475`: derive attempt bindings strictly from clear, hash-verified
+    // events inside this bundle's exported window so exporter and verifier
+    // share exact event and precedence parity (respecting both window lower
+    // bound and redaction).
+    let mut bundle_bindings = BundleAttemptBindings::default();
+    for (ev_pos, ev) in ledger_data.events.iter().enumerate() {
+        if ev.redacted || ev.entry_hash.is_none() {
+            continue;
+        }
+        let Ok(p) = parse_strict_json(&ev.payload) else { continue };
+        match ev.channel.as_str() {
+            "agent.deliverable.revised" => {
+                if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
+                    let run_id = p
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let attempt = p.get("attempt").and_then(Value::as_i64).filter(|a| *a >= 1);
+                    bundle_bindings.revised_bindings.entry(rid).or_default().push(RevisedEventBinding {
+                        seq: ev_pos as i64,
+                        org_id: ev.org_id.clone(),
+                        run_id,
+                        attempt,
+                    });
+                }
+            }
+            "agent.dispatch.transition" => {
+                let run_id = p
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let attempt = p.get("attempt").and_then(Value::as_i64).filter(|a| *a >= 1);
+                if let (Some(rid), Some(att)) = (run_id.as_ref(), attempt) {
+                    bundle_bindings.run_transitions.entry(rid.clone()).or_default().push(
+                        RunTransitionPoint {
+                            seq: ev_pos as i64,
+                            org_id: ev.org_id.clone(),
+                            created_at: normalize_ts_utc(&ev.created_at),
+                            attempt: att,
+                        },
+                    );
+                }
+                if let Some(aid) = p.get("approval_id").and_then(Value::as_i64) {
+                    record_approval_transition(
+                        &mut bundle_bindings.approval_transitions,
+                        aid,
+                        ev.org_id.clone(),
+                        run_id,
+                        attempt,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     let (artifacts, covers_by_raw_approval) = collect_artifacts(
         conn,
         &ArtifactInputs {
@@ -873,6 +936,7 @@ fn assemble_bundle_files(
             org_id: checkpoint.org_id.as_deref(),
             window_seqs: ledger_data.window_seqs,
             positions: &positions,
+            bundle_bindings: &bundle_bindings,
             policy_revisions: &all_policy_revisions,
             history: &history,
             releases: &releases,
@@ -896,6 +960,7 @@ fn assemble_bundle_files(
         ledger_data.window_seqs.1,
         format_str,
         &approval_event_refs,
+        &bundle_bindings,
         &timeline,
         &all_policy_revisions,
         &covers_by_raw_approval,
@@ -1269,6 +1334,7 @@ struct ArtifactInputs<'a> {
     /// inclusive head).
     window_seqs: (i64, i64),
     positions: &'a LedgerPositions,
+    bundle_bindings: &'a BundleAttemptBindings,
     policy_revisions: &'a [PolicyRevisionRecord],
     history: &'a ApprovalHistory,
     releases: &'a [ReleaseEvent],
@@ -1857,6 +1923,21 @@ struct LedgerPositions {
     releases: HashMap<i64, Vec<i64>>,
 }
 
+/// Clear, hash-verified attempt bindings derived strictly from this bundle's
+/// exported `ledger/events.jsonl` window (`#3475`).
+#[derive(Default)]
+struct BundleAttemptBindings {
+    /// Revision id -> hash-verified `agent.deliverable.revised` bindings in
+    /// ascending bundle event order (`seq` holds the bundle event index).
+    revised_bindings: BTreeMap<i64, Vec<RevisedEventBinding>>,
+    /// Approval id -> unanimous hash-verified `agent.dispatch.transition`
+    /// binding citing `approval_id`.
+    approval_transitions: BTreeMap<i64, ApprovalTransitionBinding>,
+    /// Run id -> hash-verified `agent.dispatch.transition` attempt points in
+    /// ascending bundle event order (`seq` holds the bundle event index).
+    run_transitions: BTreeMap<String, Vec<RunTransitionPoint>>,
+}
+
 fn ledger_positions(conn: &Connection) -> UaResult<LedgerPositions> {
     let mut out = LedgerPositions::default();
     let mut stmt = conn.prepare(
@@ -2048,10 +2129,13 @@ struct RawArtifactRevision {
     rev_row_id: i64,
     deliverable_id: i64,
     raw_task_id: i64,
+    row_org: String,
     kind: String,
     rev_no: i64,
     identity: String,
     recorded_at: String,
+    col_run_id: Option<String>,
+    col_attempt: Option<i64>,
 }
 
 fn collect_artifacts(
@@ -2063,6 +2147,8 @@ fn collect_artifacts(
         return Ok((Vec::new(), BTreeMap::new()));
     }
     let has_files = table_exists(conn, "deliverable_files")?;
+    let run_col = if column_exists(conn, "deliverable_revisions", "run_id")? { "r.run_id" } else { "NULL" };
+    let att_col = if column_exists(conn, "deliverable_revisions", "attempt")? { "r.attempt" } else { "NULL" };
     let is_non_default_org =
         inp.class == CheckpointClass::Org && inp.org_id.is_some_and(|o| o != DEFAULT_ORG);
     let allow_not_provable = is_non_default_org && (inp.has_legacy_deliverables || inp.has_legacy_approvals);
@@ -2077,30 +2163,35 @@ fn collect_artifacts(
         && inp.releases.is_empty();
 
     let sql = match inp.org_id {
-        Some(_) => {
-            "SELECT r.id, d.id, d.task_id, d.kind, r.rev_no, r.identity, r.recorded_at \
+        Some(_) => format!(
+            "SELECT r.id, d.id, d.task_id, d.org_id, d.kind, r.rev_no, r.identity, r.recorded_at, \
+             {run_col}, {att_col} \
              FROM deliverable_revisions r \
              JOIN deliverables d ON d.id = r.deliverable_id AND d.org_id = r.org_id \
              WHERE r.org_id = ?1 \
              ORDER BY d.id ASC, r.rev_no ASC"
-        }
-        None => {
-            "SELECT r.id, d.id, d.task_id, d.kind, r.rev_no, r.identity, r.recorded_at \
+        ),
+        None => format!(
+            "SELECT r.id, d.id, d.task_id, d.org_id, d.kind, r.rev_no, r.identity, r.recorded_at, \
+             {run_col}, {att_col} \
              FROM deliverable_revisions r \
              JOIN deliverables d ON d.id = r.deliverable_id \
              ORDER BY d.id ASC, r.rev_no ASC"
-        }
+        ),
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawArtifactRevision> {
         Ok(RawArtifactRevision {
             rev_row_id: r.get(0)?,
             deliverable_id: r.get(1)?,
             raw_task_id: r.get(2)?,
-            kind: r.get(3)?,
-            rev_no: r.get(4)?,
-            identity: r.get(5)?,
-            recorded_at: r.get(6)?,
+            row_org: r.get(3)?,
+            kind: r.get(4)?,
+            rev_no: r.get(5)?,
+            identity: r.get(6)?,
+            recorded_at: r.get(7)?,
+            col_run_id: r.get(8)?,
+            col_attempt: r.get(9)?,
         })
     };
     let raw_rows: Vec<RawArtifactRevision> = match inp.org_id {
@@ -2122,10 +2213,13 @@ fn collect_artifacts(
         rev_row_id,
         deliverable_id,
         raw_task_id,
+        row_org,
         kind,
         rev_no,
         identity,
         recorded_at,
+        col_run_id,
+        col_attempt,
     } in raw_rows
     {
         // Release state from the bundle's own release and approval events.
@@ -2169,10 +2263,63 @@ fn collect_artifacts(
             0
         };
 
-        // The dispatch run the artifact cites, frozen at checkpoint time
-        // (`dispatch_runs` rows cascade away with their task).
+        let rev_pos_opt = inp.revised_pos.get(&rev_row_id).copied();
+        let rec_policy = inp
+            .recorded_merge_policies
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+        let rec_attempt = inp
+            .recorded_merge_attempts
+            .get(&(raw_task_id, identity.to_ascii_lowercase()))
+            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
+
+        // The dispatch run the artifact cites (`#3475`): prefer the immutable
+        // revision binding from all clear in-window hash-verified
+        // `agent.deliverable.revised` events and/or immutable
+        // `deliverable_revisions` columns (which also heals pre-fix frozen
+        // checkpoints without reading live `dispatch_runs`); fall back to the
+        // frozen snapshot entry only when neither recorded a binding, and drop
+        // any snapshot fallback contradicted by hash-verified
+        // `agent.dispatch.transition` or merge (`rec_attempt`) events.
+        //
+        // Pairing invariant (`ua-verify/src/extended.rs:2968-2978`, pinned by
+        // `ADV7-2`): `ArtifactIndexEntry` `run_id`/`attempt` is always
+        // `(Some, Some(>=1))` or `(None, None)`. A contradicted or half pair
+        // exports both null; the hash-verified `agent.deliverable.revised`
+        // event in the bundle still carries what was recorded.
+        let rev_evs: Vec<&RevisedEventBinding> = inp
+            .bundle_bindings
+            .revised_bindings
+            .get(&rev_row_id)
+            .map(|v| v.iter().filter(|e| event_org_matches(&e.org_id, &row_org)).collect())
+            .unwrap_or_default();
         let (run_id, attempt) =
-            inp.snapshot.artifact_run(rev_row_id).map_or((None, None), |f| (f.run_id.clone(), f.attempt));
+            match resolve_artifact_recorded_binding(&rev_evs, col_run_id.as_deref(), col_attempt) {
+                ArtifactRecordedBinding::Recorded { run_id, attempt } => (run_id, attempt),
+                ArtifactRecordedBinding::Unrecorded => match inp.snapshot.artifact_run(rev_row_id) {
+                    Some(f) => match (f.run_id.as_deref(), f.attempt) {
+                        (Some(rid), Some(att))
+                            if att >= 1
+                                && !rec_attempt
+                                    .and_then(|a| a.run_id.as_deref())
+                                    .is_some_and(|rr| rr != rid)
+                                && !rec_attempt.and_then(|a| a.attempt).is_some_and(|ra| ra != att)
+                                && !attempt_contradicted_by_transitions(
+                                    &inp.bundle_bindings.run_transitions,
+                                    rid,
+                                    &row_org,
+                                    rev_evs.first().map(|e| e.seq).or_else(|| rev_pos_opt.map(|p| p as i64)),
+                                    &recorded_at,
+                                    att,
+                                ) =>
+                        {
+                            (Some(rid.to_string()), Some(att))
+                        }
+                        _ => (None, None),
+                    },
+                    None => (None, None),
+                },
+            };
         // Typed fields only: an identity that is not a safe label is withheld
         // (its revised and release rows fail the allow-list too, so the
         // verifier does not require the entry); a run id that is not one is
@@ -2243,15 +2390,6 @@ fn collect_artifacts(
         };
         let artifact_id = format!("deliverable:{mapped_deliv_id}");
 
-        let rev_pos_opt = inp.revised_pos.get(&rev_row_id).copied();
-        let rec_policy = inp
-            .recorded_merge_policies
-            .get(&(raw_task_id, identity.to_ascii_lowercase()))
-            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
-        let rec_attempt = inp
-            .recorded_merge_attempts
-            .get(&(raw_task_id, identity.to_ascii_lowercase()))
-            .filter(|m| rev_pos_opt.is_none_or(|p| p < m.merge_pos));
         let include_raw_auth_ids = inp.class == CheckpointClass::Hub;
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),
@@ -2325,6 +2463,7 @@ fn collect_approval_receipts(
     head_seq: i64,
     format_str: &str,
     approval_event_refs: &BTreeMap<i64, ApprovalEventRef>,
+    bundle_bindings: &BundleAttemptBindings,
     timeline: &PolicyTimeline,
     policy_revisions: &[PolicyRevisionRecord],
     covers_by_raw_approval: &BTreeMap<i64, Vec<CoveredArtifact>>,
@@ -2546,9 +2685,38 @@ fn collect_approval_receipts(
         // a renamed agent's withdrawal is still the agent's.
         let resolver_kind = if decision != "approved" && resolver_is_requester { "agent" } else { "human" };
 
-        let attempt = facts.attempt;
-        let run_id = facts.run_id.filter(|r| is_safe_label(r) && find_forbidden_in_text(r).is_none());
-        let attempt = if run_id.is_some() { attempt } else { None };
+        // `#3475`: reconcile frozen snapshot run/attempt with hash-verified
+        // `agent.dispatch.transition` events (heals pre-fix frozen checkpoints
+        // whose snapshot copied a later resumed `dispatch_runs.attempt` without
+        // ever re-reading live `dispatch_runs`).
+        let (raw_run_id, raw_attempt) = match bundle_bindings
+            .approval_transitions
+            .get(&raw_aid)
+            .filter(|tr| event_org_matches(&tr.org_id, &row_org))
+        {
+            Some(tr) => resolve_approval_transition_binding(tr, facts.run_id.clone()),
+            None => {
+                let att = match (facts.run_id.as_deref(), facts.attempt) {
+                    (Some(rid), Some(att))
+                        if att >= 1
+                            && !attempt_contradicted_by_transitions(
+                                &bundle_bindings.run_transitions,
+                                rid,
+                                &row_org,
+                                Some(ev_ref.idx as i64),
+                                &decided_at,
+                                att,
+                            ) =>
+                    {
+                        Some(att)
+                    }
+                    _ => None,
+                };
+                (facts.run_id.clone(), att)
+            }
+        };
+        let run_id = raw_run_id.filter(|r| is_safe_label(r) && find_forbidden_in_text(r).is_none());
+        let attempt = if run_id.is_some() { raw_attempt } else { None };
 
         let policy_match = timeline
             .in_force_at(Some(ev_ref.idx), &ev_ref.created_at)

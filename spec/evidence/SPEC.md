@@ -1085,7 +1085,10 @@ optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
   - `mismatch` (`independently_verified: false`, always exits `1`): closed
     reason set `artifact_attempt_binding_mismatch` (an `artifacts/index.json`
     entry carrying `recorded_run_*` fields has no matching merge or disagrees
-    with it — never softened in windowed/redacted bundles), `artifact_mismatch`
+    with it — never softened in windowed/redacted bundles),
+    `artifact_attempt_contradiction` (an `artifacts/index.json` entry's
+    `run_id` or `attempt` contradicts a hash-verified
+    `agent.deliverable.revised` event for the same revision), `artifact_mismatch`
     (revision commit disagrees with merge `head`), `attempt_fence_mismatch`
     (cited fence disagrees or was already superseded by a higher fence before
     the revision), `attempt_org_mismatch` (cross-org splice),

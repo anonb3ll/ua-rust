@@ -1346,6 +1346,13 @@ impl Run<'_> {
             self.check_receipts(&manifest, &events, &receipts, &withheld, &revisions)?;
         }
 
+        // Refuse semantic attempt/run_id contradictions across artifacts,
+        // approval receipts, and hash-verified ledger events in both Core and
+        // Extended profiles (strict and non-strict, and before `attempt_trace`
+        // / `--require-proven-match`). Missing on either side is not a
+        // contradiction (`#3475`).
+        self.check_attempt_contradictions(&manifest, &events, &artifacts, &receipts)?;
+
         if self.v.redacted_events > 0 {
             if self.is_extended() {
                 let n = self.v.redacted_events;
@@ -2501,6 +2508,394 @@ impl Run<'_> {
             "org rows 1..=N refold to the signed org_chain_hash; completeness against the global chain needs a \
              hub cross-check (extended)",
         );
+        Ok(())
+    }
+
+    /// Refuse present-vs-present `run_id` / `attempt` contradictions (`#3475`)
+    /// across:
+    /// 1. `artifacts/index.json` entries vs their hash-verified
+    ///    `agent.deliverable.revised` event and v5 `recorded_*` bindings;
+    /// 2. `approvals/<id>.json` receipts vs their hash-verified
+    ///    `agent.dispatch.transition` event citing `approval_id`;
+    /// 3. `approvals/<id>.json` receipts vs the `artifacts/index.json` entries
+    ///    listed in `receipt.covers`.
+    ///
+    /// Missing on either side is never a contradiction (legacy/unbound bundles
+    /// stay incomplete rather than failing with a tamper verdict).
+    fn check_attempt_contradictions(
+        &mut self,
+        manifest: &Manifest,
+        events: &[Event],
+        artifacts: &[ArtifactEntry],
+        receipts: &BTreeMap<i64, Receipt>,
+    ) -> Step<()> {
+        fn non_empty(s: Option<&str>) -> Option<&str> {
+            s.map(str::trim).filter(|v| !v.is_empty())
+        }
+        let check_receipt_bindings = |aid: i64,
+                                      source_label: &str,
+                                      r_run: Option<&str>,
+                                      r_att: Option<i64>,
+                                      bindings: &[(Option<&str>, Option<i64>)]|
+         -> Step<()> {
+            if let Some(rr) = r_run {
+                let mut seen_runs: Vec<&str> = bindings.iter().filter_map(|(r, _)| *r).collect();
+                seen_runs.sort_unstable();
+                seen_runs.dedup();
+                if !seen_runs.is_empty() && !seen_runs.contains(&rr) {
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: run_id {rr:?} contradicts {source_label} run_id(s) \
+                             {seen_runs:?}"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "source": source_label,
+                            "field": "run_id",
+                            "receipt_run_id": rr,
+                            "observed_run_ids": seen_runs,
+                        })),
+                    ));
+                }
+            }
+            if let Some(ra) = r_att {
+                let mut seen_atts: Vec<i64> = bindings.iter().filter_map(|(_, a)| *a).collect();
+                seen_atts.sort_unstable();
+                seen_atts.dedup();
+                if !seen_atts.is_empty() && !seen_atts.contains(&ra) {
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: attempt {ra} contradicts {source_label} attempt(s) \
+                             {seen_atts:?}"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "source": source_label,
+                            "field": "attempt",
+                            "receipt_attempt": ra,
+                            "observed_attempts": seen_atts,
+                        })),
+                    ));
+                }
+            }
+            if let (Some(rr), Some(ra)) = (r_run, r_att) {
+                let non_empty_bindings: Vec<(Option<&str>, Option<i64>)> =
+                    bindings.iter().copied().filter(|(r, a)| r.is_some() || a.is_some()).collect();
+                if !non_empty_bindings.is_empty()
+                    && !non_empty_bindings
+                        .iter()
+                        .any(|(br, ba)| br.is_none_or(|x| x == rr) && ba.is_none_or(|x| x == ra))
+                {
+                    let observed: Vec<Value> = non_empty_bindings
+                        .iter()
+                        .map(|(br, ba)| json!({ "run_id": br, "attempt": ba }))
+                        .collect();
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: (run_id={rr:?}, attempt={ra}) matches no compatible \
+                             {source_label} binding ({observed:?})"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "source": source_label,
+                            "field": "run_id_attempt_pair",
+                            "receipt_run_id": rr,
+                            "receipt_attempt": ra,
+                            "observed_bindings": observed,
+                        })),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        let event_in_org = |ev_org: &str, row_org: &str| {
+            ev_org == row_org || (row_org != DEFAULT_ORG && ev_org == DEFAULT_ORG)
+        };
+
+        struct EventBinding {
+            org_id: String,
+            run_id: Option<String>,
+            attempt: Option<i64>,
+        }
+
+        struct ResolvedBinding {
+            raw_aid: Option<i64>,
+            run_id: Option<String>,
+            attempt: Option<i64>,
+        }
+
+        let mut revised_by_id: HashMap<i64, Vec<EventBinding>> = HashMap::new();
+        let mut transitions_by_aid: HashMap<i64, Vec<EventBinding>> = HashMap::new();
+        let mut resolved_by_hash: HashMap<String, ResolvedBinding> = HashMap::new();
+
+        for ev in events.iter().filter(|e| e.hash_verified()) {
+            let Ok(p) = parse_strict_json(&ev.payload) else { continue };
+            let ev_run = p
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let ev_att = p.get("attempt").and_then(Value::as_i64);
+            match ev.channel.as_str() {
+                "agent.deliverable.revised" => {
+                    if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
+                        revised_by_id.entry(rid).or_default().push(EventBinding {
+                            org_id: ev.org_id.clone(),
+                            run_id: ev_run,
+                            attempt: ev_att,
+                        });
+                    }
+                }
+                "agent.dispatch.transition" => {
+                    if let Some(aid) = p.get("approval_id").and_then(Value::as_i64) {
+                        transitions_by_aid.entry(aid).or_default().push(EventBinding {
+                            org_id: ev.org_id.clone(),
+                            run_id: ev_run,
+                            attempt: ev_att,
+                        });
+                    }
+                }
+                "agent.approval.resolved" => {
+                    if let Some(h) = ev.entry_hash.as_deref() {
+                        let raw_aid = p.get("approval_id").and_then(Value::as_i64);
+                        resolved_by_hash.insert(
+                            h.to_ascii_lowercase(),
+                            ResolvedBinding { raw_aid, run_id: ev_run, attempt: ev_att },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut fail_artifact =
+            |art: &ArtifactEntry, field: &str, detail: String, offending: Value| -> Stop {
+                let full = format!("artifacts/index.json ({} rev {}): {detail}", art.id, art.revision);
+                if let Some(c) = &mut self.v.artifacts {
+                    *c = Claim::new(Status::Refused, full.clone());
+                }
+                refuse(
+                    On::Integrity,
+                    "artifact_attempt_contradiction",
+                    full,
+                    Some(json!({
+                        "artifact_id": art.id,
+                        "revision": art.revision,
+                        "revision_id": art.revision_id,
+                        "field": field,
+                        "contradiction": offending,
+                    })),
+                )
+            };
+
+        for art in artifacts {
+            let art_run = non_empty(art.run_id.as_deref());
+            let art_att = art.attempt;
+            let rec_run = non_empty(art.recorded_run_id.as_deref());
+            let rec_att = art.recorded_attempt;
+
+            // 1a. Artifact `run_id` / `attempt` vs its own v5 `recorded_*` binding.
+            if let (Some(a), Some(r)) = (art_run, rec_run)
+                && a != r
+            {
+                return Err(fail_artifact(
+                    art,
+                    "run_id",
+                    format!("run_id {a:?} contradicts recorded_run_id {r:?}"),
+                    json!({ "artifact_run_id": a, "recorded_run_id": r }),
+                ));
+            }
+            if let (Some(a), Some(r)) = (art_att, rec_att)
+                && a != r
+            {
+                return Err(fail_artifact(
+                    art,
+                    "attempt",
+                    format!("attempt {a} contradicts recorded_attempt {r}"),
+                    json!({ "artifact_attempt": a, "recorded_attempt": r }),
+                ));
+            }
+
+            // 1b. Artifact vs ALL matching-org hash-verified
+            // `agent.deliverable.revised` events (same coverage as exporter
+            // and `attempt_trace`).
+            if let Some(revs) = revised_by_id.get(&art.revision_id) {
+                for rev in revs.iter().filter(|rev| match manifest.class {
+                    Class::Hub => true,
+                    Class::Org => manifest.org_id.as_deref().is_some_and(|o| event_in_org(&rev.org_id, o)),
+                }) {
+                    let ev_run = non_empty(rev.run_id.as_deref());
+                    let ev_att = rev.attempt;
+                    if let (Some(a), Some(e)) = (art_run, ev_run)
+                        && a != e
+                    {
+                        return Err(fail_artifact(
+                            art,
+                            "run_id",
+                            format!(
+                                "run_id {a:?} contradicts hash-verified agent.deliverable.revised run_id {e:?}"
+                            ),
+                            json!({ "artifact_run_id": a, "event_run_id": e }),
+                        ));
+                    }
+                    if let (Some(a), Some(e)) = (art_att, ev_att)
+                        && a != e
+                    {
+                        return Err(fail_artifact(
+                            art,
+                            "attempt",
+                            format!(
+                                "attempt {a} contradicts hash-verified agent.deliverable.revised attempt {e}"
+                            ),
+                            json!({ "artifact_attempt": a, "event_attempt": e }),
+                        ));
+                    }
+                    if let (Some(r), Some(e)) = (rec_run, ev_run)
+                        && r != e
+                    {
+                        return Err(fail_artifact(
+                            art,
+                            "recorded_run_id",
+                            format!(
+                                "recorded_run_id {r:?} contradicts hash-verified agent.deliverable.revised run_id {e:?}"
+                            ),
+                            json!({ "recorded_run_id": r, "event_run_id": e }),
+                        ));
+                    }
+                    if let (Some(r), Some(e)) = (rec_att, ev_att)
+                        && r != e
+                    {
+                        return Err(fail_artifact(
+                            art,
+                            "recorded_attempt",
+                            format!(
+                                "recorded_attempt {r} contradicts hash-verified agent.deliverable.revised attempt {e}"
+                            ),
+                            json!({ "recorded_attempt": r, "event_attempt": e }),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Index artifacts by `(id, revision)` for covered-artifact cross-check.
+        let artifact_by_key: HashMap<(&str, i64), &ArtifactEntry> =
+            artifacts.iter().map(|a| ((a.id.as_str(), a.revision), a)).collect();
+
+        for (&aid, r) in receipts {
+            let r_run = non_empty(r.run_id.as_deref());
+            let r_att = r.attempt;
+            let resolved = resolved_by_hash.get(&r.ledger.hash.to_ascii_lowercase());
+            let raw_aid = resolved
+                .and_then(|res| res.raw_aid)
+                .or_else(|| if manifest.class == Class::Hub { Some(aid) } else { None });
+
+            // 2a. Receipt vs its own hash-verified `agent.approval.resolved` payload (when present).
+            if let Some(res) = resolved {
+                if let (Some(rr), Some(er)) = (r_run, non_empty(res.run_id.as_deref()))
+                    && rr != er
+                {
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: run_id {rr:?} contradicts hash-verified \
+                             agent.approval.resolved run_id {er:?}"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "field": "run_id",
+                            "receipt_run_id": rr,
+                            "event_run_id": er,
+                        })),
+                    ));
+                }
+                if let (Some(ra), Some(ea)) = (r_att, res.attempt)
+                    && ra != ea
+                {
+                    return Err(refuse_both(
+                        On::Receipts,
+                        "receipt_attempt_contradiction",
+                        format!(
+                            "approvals/{aid}.json: attempt {ra} contradicts hash-verified \
+                             agent.approval.resolved attempt {ea}"
+                        ),
+                        Some(json!({
+                            "approval_id": aid,
+                            "field": "attempt",
+                            "receipt_attempt": ra,
+                            "event_attempt": ea,
+                        })),
+                    ));
+                }
+            }
+
+            // 2b. Receipt vs hash-verified `agent.dispatch.transition` citing `approval_id`.
+            // Membership + pair compatibility (`#3475` R5): a receipt matching any
+            // observed transition binding passes, while a fabricated value (matching
+            // none) or cross-pair splice `(A, 2)` beside `(A, 1)` and `(B, 2)` refuses.
+            if let Some(raw) = raw_aid
+                && let Some(trs) = transitions_by_aid.get(&raw)
+            {
+                let tr_bindings: Vec<(Option<&str>, Option<i64>)> = trs
+                    .iter()
+                    .filter(|t| event_in_org(&t.org_id, &r.org_id))
+                    .map(|t| (non_empty(t.run_id.as_deref()), t.attempt))
+                    .collect();
+                check_receipt_bindings(
+                    aid,
+                    "hash-verified agent.dispatch.transition",
+                    r_run,
+                    r_att,
+                    &tr_bindings,
+                )?;
+            }
+
+            // 3. Receipt vs covered artifact(s) in `artifacts/index.json` (and their
+            //    recorded/revised bindings). Membership + pair compatibility (`#3475` R5):
+            //    a multi-cover receipt matching one covered artifact's binding passes,
+            //    while a fabricated value or cross-artifact `(run_id, attempt)` splice refuses.
+            let mut cov_bindings: Vec<(Option<&str>, Option<i64>)> = Vec::new();
+            for cov in &r.covers {
+                let Some(art) = artifact_by_key
+                    .get(&(cov.id.as_str(), cov.revision))
+                    .copied()
+                    .filter(|a| a.sha256.eq_ignore_ascii_case(&cov.sha256))
+                else {
+                    continue;
+                };
+                let base_run =
+                    non_empty(art.run_id.as_deref()).or_else(|| non_empty(art.recorded_run_id.as_deref()));
+                let base_att = art.attempt.or(art.recorded_attempt);
+                let matching_revs: Vec<&EventBinding> = revised_by_id
+                    .get(&art.revision_id)
+                    .map(|revs| revs.iter().filter(|rev| event_in_org(&rev.org_id, &r.org_id)).collect())
+                    .unwrap_or_default();
+                if matching_revs.is_empty() {
+                    if base_run.is_some() || base_att.is_some() {
+                        cov_bindings.push((base_run, base_att));
+                    }
+                } else {
+                    for rev in matching_revs {
+                        let eff_run = base_run.or_else(|| non_empty(rev.run_id.as_deref()));
+                        let eff_att = base_att.or(rev.attempt);
+                        if eff_run.is_some() || eff_att.is_some() {
+                            cov_bindings.push((eff_run, eff_att));
+                        }
+                    }
+                }
+            }
+            if !cov_bindings.is_empty() {
+                check_receipt_bindings(aid, "covered artifact", r_run, r_att, &cov_bindings)?;
+            }
+        }
         Ok(())
     }
 

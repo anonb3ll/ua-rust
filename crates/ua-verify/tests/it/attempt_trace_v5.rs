@@ -305,7 +305,7 @@ fn attempt_trace_mismatch_reasons_list_is_pinned_and_sorted() {
     let mut sorted = ATTEMPT_TRACE_MISMATCH_REASONS.to_vec();
     sorted.sort_unstable();
     assert_eq!(ATTEMPT_TRACE_MISMATCH_REASONS, sorted.as_slice());
-    assert_eq!(ATTEMPT_TRACE_MISMATCH_REASONS.len(), 8);
+    assert_eq!(ATTEMPT_TRACE_MISMATCH_REASONS.len(), 9);
 }
 
 /// T1 + T9: Clean two-attempt hub v5 bundle proves BOTH `policy_trace` and `attempt_trace`
