@@ -430,7 +430,11 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
         "agent.lifecycle (pause) must carry stamped principal object: {pause_p}"
     );
 
-    // 4. Cross-org `agent.governance.hub_recovery` (retire + forget in ORG_B).
+    // 4. Cross-org `agent.governance.hub_recovery` (retire + forget in ORG_B),
+    // a hub owner's. `LedgerActor::of` stamps `PrincipalKind::Agent` only
+    // (slice I7e), so a person's event names them by originator and
+    // `actor_label` and carries no `actor`.
+    let op = h.bound_human(DEFAULT_ORG, "operator", "usr_default_ops");
     let b_id: String = h
         .hub
         .db()
@@ -439,7 +443,7 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
         })
         .unwrap();
     h.ok(
-        &fleet,
+        &op,
         "coordination_manage",
         json!({
             "action": "agent_retire",
@@ -447,17 +451,13 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
         }),
     )
     .await;
-    let (rec_seq, rec_orig, rec_p) = h.last("agent.governance.hub_recovery");
-    assert_eq!(rec_orig.as_deref(), Some("fleet-bot"));
-    assert_eq!(rec_p["actor_label"], "fleet-bot", "hub_recovery must preserve actor_label: {rec_p}");
-    assert_eq!(
-        rec_p["actor"],
-        json!({ "org_id": DEFAULT_ORG, "kind": "agent", "id": fleet_id }),
-        "agent.governance.hub_recovery must carry stamped principal object: {rec_p}"
-    );
+    let (_, rec_orig, rec_p) = h.last("agent.governance.hub_recovery");
+    assert_eq!(rec_orig.as_deref(), Some("operator"));
+    assert_eq!(rec_p["actor_label"], "operator", "hub_recovery must preserve actor_label: {rec_p}");
+    assert!(rec_p.get("actor").is_none(), "a person's event carries no stamped principal yet: {rec_p}");
 
     h.ok(
-        &fleet,
+        &op,
         "coordination_manage",
         json!({
             "action": "agent_forget",
@@ -465,13 +465,10 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
         }),
     )
     .await;
-    let (forget_rec_seq, _, forget_rec_p) = h.last("agent.governance.hub_recovery");
-    assert_eq!(forget_rec_p["actor_label"], "fleet-bot", "{forget_rec_p}");
-    assert_eq!(
-        forget_rec_p["actor"],
-        json!({ "org_id": DEFAULT_ORG, "kind": "agent", "id": fleet_id }),
-        "agent.governance.hub_recovery (forget) must carry stamped principal object: {forget_rec_p}"
-    );
+    let (_, forget_rec_orig, forget_rec_p) = h.last("agent.governance.hub_recovery");
+    assert_eq!(forget_rec_p["actor_label"], "operator", "{forget_rec_p}");
+    assert_eq!(forget_rec_orig.as_deref(), Some("operator"));
+    assert!(forget_rec_p.get("actor").is_none(), "{forget_rec_p}");
 
     // Forget local worker too to verify `lifecycle.forgotten` in `default`.
     h.ok(
@@ -502,7 +499,7 @@ async fn governance_claims_holds_lifecycle_and_hub_recovery_stamp_principal() {
     );
 
     h.rename_agent(&fleet_id, "fleet-bot-renamed");
-    for seq in [claim_seq, hold_seq, pause_seq, rec_seq, forget_rec_seq, forget_seq] {
+    for seq in [claim_seq, hold_seq, pause_seq, forget_seq] {
         assert_eq!(
             h.who(seq),
             Attribution::Principal {

@@ -571,6 +571,18 @@ pub fn require_same_org(caller: &Caller, target_org: &str) -> UaResult<()> {
     Ok(())
 }
 
+/// `Ok` when `caller` acts as a hub owner in [`DEFAULT_ORG`]; `what` names the
+/// action in the refusal (`hub_owner_required`). A credential authenticates as
+/// [`ActorKind::Human`] only while its label is a hub owner's by id
+/// ([`crate::people::hub_owner_label`]), so a lifecycle operator that is an
+/// agent, and a person an organization created, are refused.
+pub fn require_hub_owner(caller: &Caller, what: &str) -> UaResult<()> {
+    if human(caller) {
+        return require_same_org(caller, DEFAULT_ORG);
+    }
+    Err(UaError::denied("hub_owner_required", format!("{what} is a hub owner's; nothing was written")))
+}
+
 /// Authority decisions over one hub configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Authz<'a> {

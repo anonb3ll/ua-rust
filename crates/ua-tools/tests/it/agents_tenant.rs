@@ -984,12 +984,21 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     assert_eq!(reason(&e), "agent_not_retired", "{e:?}");
     let recover =
         |reason: &str| json!({ "org_id": ORG_B, "agent_id": b_id, "reason": reason, "any_org": true });
-    // Only the default organization's lifecycle operators recover a label.
-    for who in [agent(A_AGENT, DEFAULT_ORG), unreachable_b_human("operator"), agent("fleet-bot", ORG_B)] {
-        let e = h.manage(&who, "agent_retire", recover(B_REASON)).await.unwrap_err();
-        assert_eq!(reason(&e), "not_lifecycle_operator", "{}/{}: {e:?}", who.org_id, who.label);
+    // Only a hub owner recovers a label: a lifecycle operator that is an agent
+    // is refused, and so is every caller of another organization.
+    for (who, code) in [
+        (agent(A_AGENT, DEFAULT_ORG), "hub_owner_required"),
+        (fleet.clone(), "hub_owner_required"),
+        (agent("fleet-bot", ORG_B), "hub_owner_required"),
+        (unreachable_b_human("operator"), "org_mismatch"),
+    ] {
+        for action in ["agent_retire", "agent_forget"] {
+            let e = h.manage(&who, action, recover(B_REASON)).await.unwrap_err();
+            assert_eq!(reason(&e), code, "{}/{} {action}: {e:?}", who.org_id, who.label);
+        }
     }
-    let e = h.manage(&fleet, "agent_forget", recover(B_REASON)).await;
+    let owner = operator();
+    let e = h.manage(&owner, "agent_forget", recover(B_REASON)).await;
     assert_eq!(reason(&e.unwrap_err()), "agent_not_retired");
     // By `(org_id, id)` only: a label does not say whose agent is meant, and
     // an id of another organization than the named one is a missing agent.
@@ -998,7 +1007,7 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
         json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }),
         json!({ "agent": B_SQUAT, "org_id": ORG_B, "agent_id": b_id, "reason": B_REASON, "any_org": true }),
     ] {
-        let e = h.manage(&fleet, "agent_retire", args).await.unwrap_err();
+        let e = h.manage(&owner, "agent_retire", args).await.unwrap_err();
         assert_eq!(reason(&e), "ambiguous_target", "{e:?}");
     }
     for (args, code) in [
@@ -1009,14 +1018,14 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
         (json!({ "org_id": DEFAULT_ORG, "agent_id": b_id, "reason": "x", "any_org": true }), "not_found"),
         (json!({ "org_id": ORG_B, "agent_id": "no-such-id", "reason": "x", "any_org": true }), "not_found"),
     ] {
-        let e = h.manage(&fleet, "agent_retire", args.clone()).await.unwrap_err();
+        let e = h.manage(&owner, "agent_retire", args.clone()).await.unwrap_err();
         assert_eq!(e.code(), code, "{args}: {e:?}");
     }
     assert_eq!(h.snapshot(), before, "nothing written");
 
     // Hub recovery: retire, then forget, in B's organization, answered
     // without B's fields.
-    let out = h.manage(&fleet, "agent_retire", recover(B_REASON)).await.unwrap();
+    let out = h.manage(&owner, "agent_retire", recover(B_REASON)).await.unwrap();
     let keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["agent_id", "changed", "hub_recovery", "org_id", "retired"], "{out}");
     assert_eq!(out["org_id"], ORG_B);
@@ -1030,9 +1039,9 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     );
     assert_eq!(h.text("SELECT status FROM agent_tokens WHERE token_hash = 'squat-hash'"), "revoked");
     // Idempotent second cross-org retire must not emit a duplicate hub_recovery event.
-    let again = h.manage(&fleet, "agent_retire", recover("second")).await.unwrap();
+    let again = h.manage(&owner, "agent_retire", recover("second")).await.unwrap();
     assert_eq!(again["changed"], false, "{again}");
-    let out = h.manage(&fleet, "agent_forget", recover(B_REASON)).await.unwrap();
+    let out = h.manage(&owner, "agent_forget", recover(B_REASON)).await.unwrap();
     let keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["agent_id", "changed", "forgotten", "hub_recovery", "org_id"], "{out}");
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM agents WHERE label = '{B_SQUAT}'")), 0);
@@ -1076,7 +1085,7 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
         assert_eq!(v["agent"], B_SQUAT, "{payload}");
         assert!(v["reason"].is_null(), "{payload}");
         assert!(v.get("owner").is_none_or(Value::is_null), "{payload}");
-        assert!(!payload.contains("fleet-bot") && !payload.contains(B_REASON), "{payload}");
+        assert!(!payload.contains("operator") && !payload.contains(B_REASON), "{payload}");
     }
     // Default org gets an `agent.governance.hub_recovery` audit event for each
     // mutating cross-org recovery (retire + forget, not the idempotent re-retire),
@@ -1112,7 +1121,7 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
         hub_recovery.iter().zip([("retire", &lifecycle_ulids[0]), ("forget", &lifecycle_ulids[1])])
     {
         assert_eq!(org_id, DEFAULT_ORG);
-        assert_eq!(originator.as_deref(), Some("fleet-bot"));
+        assert_eq!(originator.as_deref(), Some("operator"));
         let v: Value = serde_json::from_str(payload).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -1123,7 +1132,7 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
         assert_eq!(v["target_id"], b_id.as_str());
         assert_eq!(v["kind"], "hub_recovery");
         assert_eq!(v["verb"], *verb);
-        assert_eq!(v["actor_label"], "fleet-bot");
+        assert_eq!(v["actor_label"], "operator");
         assert_eq!(v["target_org_id"], ORG_B);
         assert_eq!(v["target_event_ulid"], target_ulid.as_str());
         assert!(!payload.contains(B_SQUAT) && !payload.contains(B_REASON), "{payload}");
@@ -1133,14 +1142,14 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     // and keeps the operator's own label as actor/imposed_by.
     let same = h
         .manage(
-            &fleet,
+            &owner,
             "agent_retire",
             json!({ "org_id": DEFAULT_ORG, "agent_id": h.agent_id(B_SQUAT), "reason": "local retire", "any_org": true }),
         )
         .await
         .unwrap();
-    assert_eq!(same["actor"], "fleet-bot", "{same}");
-    assert_eq!(same["imposed_by"], "fleet-bot", "{same}");
+    assert_eq!(same["actor"], "operator", "{same}");
+    assert_eq!(same["imposed_by"], "operator", "{same}");
     assert_eq!(
         h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.governance.hub_recovery'"),
         2,
@@ -1153,15 +1162,15 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     // over `!who.eq_ignore_ascii_case(&label)`).
     h.sql(&format!(
         "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id)
-             VALUES ('{ORG_B}', 'fleet-bot', '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00', '{}');",
+             VALUES ('{ORG_B}', 'operator', '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00', '{}');",
         ua_store::principals::mint_agent_id()
     ))
     .unwrap();
     let same_label_retire = h
         .manage(
-            &fleet,
+            &owner,
             "agent_retire",
-            json!({ "org_id": ORG_B, "agent_id": h.agent_id("fleet-bot"), "reason": "squat", "any_org": true }),
+            json!({ "org_id": ORG_B, "agent_id": h.agent_id("operator"), "reason": "squat", "any_org": true }),
         )
         .await
         .unwrap();
@@ -1170,7 +1179,7 @@ async fn agent_labels_are_local_and_the_hub_recovers_an_agent_by_id() {
     assert_eq!(
         h.text(
             "SELECT org_id || ':' || state || ':' || actor || ':' || COALESCE(imposed_by, '') \
-             FROM agent_lifecycle WHERE agent = 'fleet-bot'"
+             FROM agent_lifecycle WHERE agent = 'operator'"
         ),
         "org-b:retired:system:system",
         "cross-org retire with matching operator label must still stamp system/system"
@@ -2046,10 +2055,10 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
     h.manage(&b, "agent_resume", json!({ "agent": B_AGENT })).await.unwrap();
     // Hub recovery retires B's agent: the default task neither refuses it
     // nor is touched by it.
-    let fleet = agent("fleet-bot", DEFAULT_ORG);
+    let owner = operator();
     let out = h
         .manage(
-            &fleet,
+            &owner,
             "agent_retire",
             json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_AGENT), "reason": B_REASON, "any_org": true }),
         )
@@ -2069,7 +2078,7 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
     .unwrap();
     let e = h
         .manage(
-            &fleet,
+            &owner,
             "agent_retire",
             json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_PEER), "reason": B_REASON, "any_org": true }),
         )
@@ -2085,15 +2094,41 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
     says(&e);
     let recover =
         json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_PEER), "reason": B_REASON, "any_org": true });
-    let e = h.manage(&fleet, "agent_forget", recover.clone()).await.unwrap_err();
+    let e = h.manage(&owner, "agent_forget", recover.clone()).await.unwrap_err();
     assert_eq!(reason(&e), "agent_not_retired", "{e:?}");
     says(&e);
     h.sql("UPDATE tasks SET status = 'open', claimed_by = NULL WHERE id = 78;").unwrap();
     h.ok(&agent(B_PEER, ORG_B), "node_register", json!({ "node": B_NODE, "facts": facts(B_ROOT) })).await;
-    h.manage(&fleet, "agent_retire", recover.clone()).await.unwrap();
-    let e = h.manage(&fleet, "agent_forget", recover).await.unwrap_err();
+    h.manage(&owner, "agent_retire", recover.clone()).await.unwrap();
+    let e = h.manage(&owner, "agent_forget", recover).await.unwrap_err();
     assert_eq!(reason(&e), "agent_owns_nodes", "{e:?}");
     says(&e);
+}
+
+/// Hub recovery is hub-owner authority, not `lifecycle_operators`
+/// membership: a hub owner that list leaves out recovers, and a listed agent
+/// keeps its local powers and gains nothing across organizations.
+#[tokio::test]
+async fn hub_recovery_follows_hub_ownership_not_the_lifecycle_operators_list() {
+    let h = H::with(|cfg, _| cfg.lifecycle_operators = Some(vec!["fleet-bot".into()]));
+    h.ok(&agent(B_AGENT, ORG_B), "agent_heartbeat", json!({})).await;
+    h.ok(&agent(A_AGENT, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    let args = json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_AGENT), "reason": "x", "any_org": true });
+    let fleet = agent("fleet-bot", DEFAULT_ORG);
+    let person = Caller { kind: ActorKind::Person, ..operator() };
+    let before = h.snapshot();
+    for who in [&fleet, &person] {
+        let e = h.manage(who, "agent_retire", args.clone()).await.unwrap_err();
+        assert_eq!(reason(&e), "hub_owner_required", "{}: {e:?}", who.label);
+    }
+    assert_eq!(h.snapshot(), before, "a refusal writes nothing");
+    let own = h.agent_id(A_AGENT);
+    let local = json!({ "org_id": DEFAULT_ORG, "agent_id": own, "reason": "x", "any_org": true });
+    let e = h.manage(&fleet, "agent_retire", local).await.unwrap_err();
+    assert_eq!(reason(&e), "hub_owner_required", "any_org is refused on its own organization too: {e:?}");
+    h.manage(&fleet, "agent_retire", retire_args(A_AGENT)).await.unwrap();
+    let out = h.manage(&operator(), "agent_retire", args).await.unwrap();
+    assert_eq!((&out["org_id"], &out["retired"]), (&json!(ORG_B), &json!(true)), "{out}");
 }
 
 #[tokio::test]
@@ -2159,7 +2194,7 @@ async fn a_session_credential_is_untouched_by_another_organizations_agent_of_the
     h.ok(&b_device, "node_heartbeat", json!({ "node": B_NODE })).await;
     // Its own organization's retire refuses it.
     h.manage(
-        &agent("fleet-bot", DEFAULT_ORG),
+        &operator(),
         "agent_retire",
         json!({ "org_id": ORG_B, "agent_id": h.text(&format!(
             "SELECT agent_id FROM agents WHERE org_id = '{ORG_B}' AND label = '{B_DEVICE}'"

@@ -256,9 +256,10 @@ async fn org_owner_cannot_lift_hub_recovery_stop_and_hub_operator_still_can() {
 }
 
 /// An owner is refused `agent_retire` and `agent_forget`
-/// (`not_lifecycle_operator`) and is refused `any_org`. A label only another
-/// organization holds is one its own holds no agent under: pausing it leaves
-/// the other organization's agent as it was.
+/// (`not_lifecycle_operator`) and is refused `any_org`
+/// (`hub_owner_required`). A label only another organization holds is one its
+/// own holds no agent under: pausing it leaves the other organization's agent
+/// as it was.
 #[tokio::test]
 async fn org_owner_refused_retire_forget_any_org_and_other_org_agent() {
     let h = H::new();
@@ -276,12 +277,12 @@ async fn org_owner_refused_retire_forget_any_org_and_other_org_agent() {
     let e = h
         .manage_err(&owner, "agent_retire", json!({ "agent": "agent-b", "reason": "no", "any_org": true }))
         .await;
-    assert_eq!(reason(&e), "not_lifecycle_operator", "{e}");
+    assert_eq!(reason(&e), "hub_owner_required", "{e}");
 
     let e = h
         .manage_err(&owner, "agent_forget", json!({ "agent": "agent-b", "reason": "no", "any_org": true }))
         .await;
-    assert_eq!(reason(&e), "not_lifecycle_operator", "{e}");
+    assert_eq!(reason(&e), "hub_owner_required", "{e}");
 
     let args = json!({ "agent": "agent-default", "reason": "cross-org" });
     h.manage_ok(&owner, "agent_pause", args).await;
