@@ -36,6 +36,12 @@ export const AGENT_DISPATCH_CHANNELS = [
 
 export const AGENT_NODE_CHANNELS = ["register", "reassign", "forget"].map((c) => `agent.node.${c}`);
 
+export const AGENT_MESSAGE_CHANNELS = ["done", "handoff", "inform", "query", "request"].map(
+  (c) => `agent.message.${c}`,
+);
+
+export const AGENT_MAILBOX_CHANNELS = ["agent.mailbox.read", "agent.mailbox.acked"] as const;
+
 /**
  * A burst of events causes one refetch, not one per event. Each refetch is a
  * recorded tool call, so this also bounds what an open tab writes.
@@ -157,6 +163,10 @@ export function connectAgentsLive(client: QueryClient, onState: (s: LiveState) =
       channels: ["agent.task.completed"],
       queryKey: agentsKeys.doneTasks(),
       settleMs: QUEUE_TASK_SETTLE_MS,
+    },
+    {
+      channels: [...AGENT_MESSAGE_CHANNELS, ...AGENT_MAILBOX_CHANNELS],
+      queryKey: agentsKeys.messagesAll(),
     },
   ];
   const channels = Array.from(new Set(refreshes.flatMap((r) => r.channels))).join(",");

@@ -146,7 +146,7 @@ UI prints JSON.
   and recursive secret-key redaction in delegation details (legacy
   `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found`
   to them preserving query strings).
-- **Agents** (`/ui/app/agents`): unified read-only per-agent view joining
+- **Agents** (`/ui/app/agents`): unified per-agent view joining
   `agent_list`, open `session_list` (including multi-session agents, linked
   tasks, `"doing"` text/age, and activity), claimed `doing` tasks, open
   questions (`coordination_manage` `question_list`) and pending approvals
@@ -158,8 +158,16 @@ UI prints JSON.
   `free` shown only for online or startable agents (`not running` otherwise),
   offline agents without work folded under one disclosure line, explicit
   partial-failure and truncation alerts that never mark an agent free or show a
-  truncated task page as newest, and SSE live refresh over `/api/events/stream`
-  (classic `/ui/agents` remains available as fallback).
+  truncated task page as newest, inline click-only task assignment (`task_add`
+  / `task_update` `next_owner`, never claiming, with per-draft idempotency keys,
+  reassign/closed-task confirmation, and paired `message_send`), inline agent
+  messaging and read-only reply threads (`message_list` and `message_send` with
+  per-send `message_id`, direct person-to-agent conversation shown first behind
+  a `Show all mail` toggle, replies restricted to messages the agent sent to the
+  signed-in person, server-stamped `sender_kind` badges, and honest live-session
+  vs mailbox-pull delivery notices, loaded lazily only when a panel is opened),
+  and SSE live refresh over `/api/events/stream` (classic `/ui/agents` remains
+  available as fallback).
 - **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
   with URL-synced recipient and unread filters, newest-first ordering,
   expandable HTML-escaped bodies, trust levels, and task links (classic

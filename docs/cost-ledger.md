@@ -21,7 +21,8 @@
 > `agent.budget.run_stop` events. S4 is built (task #3080): Claude Code, Codex,
 > and Antigravity stream/receipt usage parsers with billing detection and
 > sticky `cost_complete`, the `ua usage measure` / `ua usage hook` interactive
-> transcript reporter, and read-only `GET /api/costs` + `/ui/costs`.
+> transcript reporter, and read-only `GET /api/costs` + `/ui/app/costs`
+> (legacy `/ui/costs` redirects).
 > Slice 2 of epic #3191 (task #3193, [team-board-and-steering.md](team-board-and-steering.md))
 > extends `policy.yaml` `budgets:` with optional `limit_tokens`
 > (`input_tokens + output_tokens` across all billing classes, with cache and
