@@ -201,7 +201,19 @@ pub(crate) fn emit_for_org(
     channel: &str,
     payload: Value,
 ) -> UaResult<()> {
-    ledger::append(tx, EventInput::new(org, channel, payload).by(caller.label.clone()))?;
+    emit_for_org_by(tx, org, &caller.label, channel, payload)
+}
+
+/// [`emit_for_org`] attributed to `actor`, the label [`write_identity`]
+/// settled the write on: a local caller may name one it is not signed in as.
+pub(crate) fn emit_for_org_by(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    actor: &str,
+    channel: &str,
+    payload: Value,
+) -> UaResult<()> {
+    ledger::append(tx, EventInput::new(org, channel, payload).by(actor.to_string()))?;
     Ok(())
 }
 
