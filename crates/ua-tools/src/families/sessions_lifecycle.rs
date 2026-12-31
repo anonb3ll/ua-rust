@@ -2299,6 +2299,14 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                 terminated_item_id = Some(cancelled.item_id.clone());
                 if cancelled.was_queued {
                     super::node_queue::drop_open_followups(tx, &org, iid, "session_rotated")?;
+                    ua_store::plan_starts::end_unclaimed(
+                        tx,
+                        &org,
+                        cancelled.run_id.as_deref(),
+                        ua_store::plan_starts::RUN_CANCELLED,
+                        &who,
+                        &now,
+                    )?;
                 }
                 let ids = super::node_queue::revoke_for_item(tx, &org, iid, "session_rotated", &who)?;
                 revoked_ids.extend(ids);

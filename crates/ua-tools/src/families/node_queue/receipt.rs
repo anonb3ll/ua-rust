@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{UaError, UaResult};
-use ua_store::WriteTx;
+use ua_store::{WriteTx, plan_starts};
 
 use super::{
     acceptance, check_item_id, clip, close_linked_run, command, credentials, device_agent, evidence_ref,
@@ -306,6 +306,7 @@ pub(crate) fn cancel_for_run(
             actor,
         )?;
         relay::drop_open_followups(tx, org, &item.id, "item_cancelled")?;
+        plan_starts::end_unclaimed(tx, org, item.run_id.as_deref(), plan_starts::RUN_CANCELLED, actor, &ts)?;
         return Ok(Some("already_gone"));
     }
     if !item.cancel_requested {

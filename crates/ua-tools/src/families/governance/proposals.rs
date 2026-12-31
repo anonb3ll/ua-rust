@@ -550,7 +550,13 @@ fn public(c: &Connection, org: &str, p: &Proposal, with_items: bool) -> UaResult
         "withdrawn_at": p.withdrawn_at,
     });
     if with_items {
-        out["items"] = json!(its.iter().map(public_item).collect::<Vec<_>>());
+        let mut rows: Vec<Value> = its.iter().map(public_item).collect();
+        for (idx, status) in ua_store::plan_starts::task_statuses(c, org, &p.id)? {
+            if let Some(row) = rows.iter_mut().find(|r| r["index"] == json!(idx)) {
+                row["task_status"] = json!(status);
+            }
+        }
+        out["items"] = json!(rows);
         let starts = plan_starts::public(c, org, &p.id)?;
         if !starts.is_empty() {
             out["starts"] = json!(starts);

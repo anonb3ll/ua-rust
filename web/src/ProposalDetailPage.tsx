@@ -19,11 +19,11 @@ import {
   formatTimeoutLimit,
   getPlanStartAccess,
   getProposalDecideAccess,
-  isPlanStartEndedWithoutRun,
   MAX_PLAN_START_HOURS,
   MAX_PLAN_STARTS,
   MAX_PLANNED_RUN_TIMEOUT_MIN,
   MAX_STOP_REASON_LEN,
+  offersManualStart,
   type PlanStartAccess,
   type PlanStartPreview,
   type PlanStartRow,
@@ -1094,6 +1094,10 @@ function PlanStartPreviewPanel({
             Review every agent, folder, time limit, and full prompt below. Confirming approves the
             tasks and one start per item; any change before you confirm cancels the decision.
           </p>
+          <p className="mt-1 text-xs text-muted">
+            The folder is where a run starts, not a limit on what it can reach. What else it can
+            read or change depends on the agent&apos;s own settings on that computer.
+          </p>
         </div>
         <button type="button" className="btn" disabled={flow.confirming} onClick={onCancel}>
           Cancel
@@ -1555,9 +1559,7 @@ function ProposalItemCard({
   const scopeFiles = item.scope?.files ?? [];
   const startSearch = buildStartFromPlanSearch(item);
   const startRunId = itemStart?.run_id?.trim() || null;
-  const showStartThisTask = Boolean(
-    startSearch && (!itemStart || isPlanStartEndedWithoutRun(itemStart)),
-  );
+  const showStartThisTask = offersManualStart(item, itemStart);
   const startRefusal = showStartThisTask ? formatStartTaskRefusal(startAccess) : null;
 
   return (

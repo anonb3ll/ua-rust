@@ -22,7 +22,7 @@ import {
   findPlanStartForItem,
   formatLocalDateTime,
   formatTimeoutLimit,
-  isPlanStartEndedWithoutRun,
+  isPlanStartEndedBeforeWork,
   isWorkProposalId,
   planStartReasonLabel,
   planStartStateLabel,
@@ -580,12 +580,12 @@ it("helper functions validate proposal ids, timeouts, edits, and Start prefill l
   expect(findPlanStartForItem([baseStart], { ...item, status: "approved", task_id: 500 })).toEqual(
     baseStart,
   );
-  expect(isPlanStartEndedWithoutRun(baseStart)).toBe(false);
-  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "spent", run_id: "run-1" })).toBe(false);
-  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "stopped", run_id: "run-1" })).toBe(false);
-  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "stopped", run_id: null })).toBe(true);
-  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "expired", run_id: null })).toBe(true);
-  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "void", run_id: null })).toBe(true);
+  expect(isPlanStartEndedBeforeWork(baseStart)).toBe(false);
+  expect(isPlanStartEndedBeforeWork({ ...baseStart, state: "spent", run_id: "run-1" })).toBe(false);
+  expect(isPlanStartEndedBeforeWork({ ...baseStart, state: "stopped", run_id: "run-1" })).toBe(true);
+  expect(isPlanStartEndedBeforeWork({ ...baseStart, state: "stopped", run_id: null })).toBe(true);
+  expect(isPlanStartEndedBeforeWork({ ...baseStart, state: "expired", run_id: null })).toBe(true);
+  expect(isPlanStartEndedBeforeWork({ ...baseStart, state: "void", run_id: null })).toBe(true);
 });
 
 it("lists Proposed plans on PlansPage as plain text and opens detail view", async () => {
@@ -1551,17 +1551,18 @@ it("keeps the Stop starts form open with typed reason and inline error on failur
   ).toBe("");
 });
 
-it("replaces 'Start this task' with the approved start state and run link, and restores 'Start this task' when ended without a run", async () => {
+it("replaces 'Start this task' with the approved start state and run link, and restores 'Start this task' when no work began", async () => {
   const baseItem = sampleProposal().items[0]!;
   currentProposal = sampleProposal({
     status: "approved",
     items: [
       { ...baseItem, index: 0, title: "Active start item", status: "approved", task_id: 500 },
       { ...baseItem, index: 1, title: "Spent start item", status: "approved", task_id: 501 },
-      { ...baseItem, index: 2, title: "Stopped with run item", status: "approved", task_id: 502 },
+      { ...baseItem, index: 2, title: "Stopped with run item", status: "approved", task_id: 502, task_status: "doing" },
       { ...baseItem, index: 3, title: "Stopped without run item", status: "approved", task_id: 503 },
       { ...baseItem, index: 4, title: "Expired without run item", status: "approved", task_id: 504 },
       { ...baseItem, index: 5, title: "Void without run item", status: "approved", task_id: 505 },
+      { ...baseItem, index: 6, title: "Stopped but finished item", status: "approved", task_id: 506, task_status: "done" },
     ],
     starts: [
       {
@@ -1596,7 +1597,7 @@ it("replaces 'Start this task' with the approved start state and run link, and r
         agent: "builder-1",
         node: "workstation",
         state: "stopped",
-        state_reason: "stopped",
+        state_reason: "run_cancelled",
         run_id: "run-502",
         expires_at: "2026-12-30T22:00:00Z",
       },
@@ -1636,6 +1637,18 @@ it("replaces 'Start this task' with the approved start state and run link, and r
         run_id: null,
         expires_at: "2026-12-30T22:00:00Z",
       },
+      {
+        index: 6,
+        task_id: 506,
+        approval_id: 76,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "stopped",
+        state_reason: "stopped",
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
     ],
   });
 
@@ -1655,13 +1668,14 @@ it("replaces 'Start this task' with the approved start state and run link, and r
   );
   expect(within(card2).queryByRole("link", { name: "Start this task" })).toBeNull();
 
-  // Stopped start that already created a run: shows plain state + run link, hides 'Start this task'.
+  // Stopped while its run was queued: shows why, links the run and offers 'Start this task' again.
   const card3 = screen.getByRole("article", { name: /#3.*Stopped with run item/ });
   expect(within(card3).getByText("Stopped")).toBeTruthy();
   expect(within(card3).getByRole("link", { name: "Run run-502" }).getAttribute("href")).toBe(
     "/ui/app/runs/run-502",
   );
-  expect(within(card3).queryByRole("link", { name: "Start this task" })).toBeNull();
+  expect(within(card3).getByText("the run was cancelled before it began")).toBeTruthy();
+  expect(within(card3).getByRole("link", { name: "Start this task" })).toBeTruthy();
 
   // Stopped, expired, and void starts without a run: show plain state + reason and restore 'Start this task'.
   const card4 = screen.getByRole("article", { name: /#4.*Stopped without run item/ });
@@ -1678,6 +1692,10 @@ it("replaces 'Start this task' with the approved start state and run link, and r
   expect(within(card6).getByText("<script>bad</script>")).toBeTruthy();
   expect(within(card6).getByRole("link", { name: "Start this task" })).toBeTruthy();
   expect(document.querySelector("script")).toBeNull();
+
+  // A finished task is not offered again, whatever its start says.
+  const card7 = screen.getByRole("article", { name: /#7.*Stopped but finished item/ });
+  expect(within(card7).queryByRole("link", { name: "Start this task" })).toBeNull();
 });
 
 it("shows the cut-off note under NodeRunAnswer only when an answer has exactly 8,000 characters", async () => {
