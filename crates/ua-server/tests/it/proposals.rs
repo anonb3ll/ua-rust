@@ -172,3 +172,101 @@ async fn deferred_and_retired_tool_calls_are_distinct() {
     assert_eq!(v["reason_code"], "tool_not_ported");
     assert!(v["message"].as_str().unwrap().contains("work_proposal_file"), "{v}");
 }
+
+#[tokio::test]
+async fn work_proposal_cookie_session_with_enforce_profile_and_policy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "version: 2\nrules:\n  - name: dispatch_rate\n    type: rate_limit\n    tool: dispatch_task\n    \
+         max_calls: 20\n    window_seconds: 600\n",
+    )
+    .unwrap();
+
+    let mut cfg = config();
+    cfg.home = dir.path().join("home");
+    cfg.enforce_auth = true;
+    cfg.policy_file = Some(policy_path);
+    cfg.human_identities = vec!["operator".into()];
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    let hub = TestHub::new(cfg);
+
+    // Agent files a proposal with goal + planned_run.
+    let args = json!({
+        "action": "work_proposal_file",
+        "params": {
+            "title": "Control Center plan",
+            "goal": "List the largest files safely",
+            "items": [{
+                "title": "Inspect web/src",
+                "notes": "Read-only check.",
+                "planned_run": {
+                    "agent": "builder-1",
+                    "node": "workstation",
+                    "backend": "agy",
+                    "cwd": "/srv/work/repo",
+                    "timeout_s": 180
+                }
+            }]
+        }
+    });
+    let (status, filed) = post(&hub, "/api/tools/coordination_manage", BUILDER, args).await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    let pid = filed["proposal"]["id"].as_str().unwrap().to_string();
+
+    // HTTP /api/work-proposals and /api/work-proposals/{id} surface goal and planned_run.
+    let (status, list) = read(&hub, "/api/work-proposals", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["proposals"][0]["goal"], "List the largest files safely");
+    let (status, detail) = read(&hub, &format!("/api/work-proposals/{pid}"), BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["proposal"]["goal"], "List the largest files safely");
+    assert_eq!(detail["proposal"]["items"][0]["planned_run"]["agent"], "builder-1");
+    assert_eq!(detail["proposal"]["items"][0]["planned_run"]["cwd"], "/srv/work/repo");
+
+    // Hub owner signs in with a real cookie session (coordinator + enforce_profile + policy file),
+    // sees the pending plan in needs_you, and approves it.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+    let resp = hub
+        .send(post_json(
+            "/api/tools/coordination_manage",
+            &json!({ "action": "needs_you", "params": {} }),
+            &headers,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ny = json_body(resp).await;
+    assert_eq!(ny["sources"]["plans"], json!({ "total": 1, "shown": 1 }), "{ny}");
+    assert!(ny["rows"].as_array().unwrap().iter().any(|r| r["kind"] == "plan" && r["id"] == pid), "{ny}");
+
+    let resp = hub
+        .send(post_json(
+            "/api/tools/coordination_manage",
+            &json!({
+                "action": "work_proposal_decide",
+                "params": { "proposal_id": pid, "decisions": [{ "index": 0, "approve": true }] }
+            }),
+            &headers,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let decided = json_body(resp).await;
+    let tid = decided["proposal"]["items"][0]["task_id"].as_i64().unwrap();
+    let (next_owner, worktree_path): (Option<String>, Option<String>) = hub
+        .state
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT next_owner, worktree_path FROM tasks WHERE id = ?1", [tid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .unwrap();
+    assert_eq!(next_owner.as_deref(), Some("builder-1"));
+    assert_eq!(worktree_path.as_deref(), Some("/srv/work/repo"));
+}

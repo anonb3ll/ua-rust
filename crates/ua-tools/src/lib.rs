@@ -606,6 +606,11 @@ pub fn schema_parts() -> Vec<Part> {
     // pending-review run/generation binding (`dispatch.v8.review_on_finish`,
     // task #3468 A4). Additive nullable/defaulted columns only.
     parts.push(ua_store::task_review::TASK_REVIEW_PART.into());
+    // Optional proposal goal and per-item planned run
+    // (`governance.v6.proposal_planned_run`, task #3490 B1). Strictly additive
+    // nullable columns; items without a planned run keep their contract digest
+    // byte for byte.
+    parts.push(families::governance::PROPOSAL_PLANNED_RUN_PART.into());
     parts
 }
 

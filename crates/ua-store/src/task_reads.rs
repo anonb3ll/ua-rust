@@ -81,6 +81,57 @@ pub fn unfinished_with_owner_or_operator_lane(conn: &Connection, org_id: &str) -
     Ok(rows)
 }
 
+/// A pending work proposal ("plan") waiting for a human decision in `needs_you`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWorkProposal {
+    pub id: String,
+    pub title: String,
+    pub goal: Option<String>,
+    pub proposer: String,
+    pub created_at: String,
+    pub pending_items: i64,
+    pub total_items: i64,
+}
+
+/// Pending work proposals of `org_id`, oldest first, limited to `limit`, with
+/// the total count of pending proposals in `org_id`.
+pub fn pending_work_proposals(
+    conn: &Connection,
+    org_id: &str,
+    limit: i64,
+) -> UaResult<(Vec<PendingWorkProposal>, i64)> {
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM work_proposals WHERE org_id = ?1 AND status = 'pending'",
+        [org_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.title, p.goal, p.proposer, p.created_at, \
+                (SELECT COUNT(*) FROM work_proposal_items i \
+                 WHERE i.org_id = p.org_id AND i.proposal_id = p.id AND i.status = 'pending') AS pending_items, \
+                (SELECT COUNT(*) FROM work_proposal_items i \
+                 WHERE i.org_id = p.org_id AND i.proposal_id = p.id) AS total_items \
+         FROM work_proposals p \
+         WHERE p.org_id = ?1 AND p.status = 'pending' \
+         ORDER BY p.created_at ASC, p.rowid ASC \
+         LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![org_id, limit], |r| {
+            Ok(PendingWorkProposal {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                goal: r.get(2)?,
+                proposer: r.get(3)?,
+                created_at: r.get(4)?,
+                pending_items: r.get(5)?,
+                total_items: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((rows, total))
+}
+
 /// [`task_parent_links`]'s query. `?1` is the organization, `?2` a JSON array
 /// of task ids.
 ///

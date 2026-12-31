@@ -239,6 +239,8 @@ async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
                     evidence_ref,
                     lane,
                     status: "open",
+                    next_owner: None,
+                    worktree_path: None,
                     event_fields: Map::new(),
                 },
                 &by,
@@ -270,6 +272,10 @@ pub(crate) struct NewTask {
     pub lane: Option<String>,
     /// Initial status: `open`, or `blocked` for work queued behind other work.
     pub status: &'static str,
+    /// Optional initial `next_owner` slug (e.g. from an approved planned run).
+    pub next_owner: Option<String>,
+    /// Optional initial `worktree_path` (e.g. from an approved planned run).
+    pub worktree_path: Option<String>,
     /// Fields the creating path adds to the `agent.task.created` payload. They
     /// never replace the ones [`insert_task`] writes itself, and they are not
     /// redacted: pass ids, slugs and labels, not free text.
@@ -291,6 +297,8 @@ impl NewTask {
             evidence_ref: None,
             lane: None,
             status: "open",
+            next_owner: None,
+            worktree_path: None,
             event_fields: Map::new(),
         }
     }
@@ -332,8 +340,8 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &
     let ts = now();
     tx.execute(
         "INSERT INTO tasks (title, notes, priority, parent_id, created_at, updated_at, untrusted, \
-         project, domain, due_at, evidence_ref, lane, org_id, status) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         project, domain, due_at, evidence_ref, lane, org_id, status, next_owner, worktree_path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             t.title,
             t.notes,
@@ -348,6 +356,8 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &
             lane.unwrap_or_else(|| "default".into()),
             org,
             t.status,
+            t.next_owner,
+            t.worktree_path,
         ],
     )?;
     let id = tx.last_insert_rowid();
