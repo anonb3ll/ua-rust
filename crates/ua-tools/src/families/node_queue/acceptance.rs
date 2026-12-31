@@ -568,6 +568,10 @@ pub(crate) fn void_tx(
     why: &str,
     forget: bool,
 ) -> UaResult<bool> {
+    // The same events end the plan starts approved for this node.
+    if let Some(id) = node_id {
+        ua_store::plan_starts::mark_node(tx, org, id, "node_changed")?;
+    }
     let mut runs = match node_id {
         Some(id) => ua_store::principal_ids::node_acceptance_runs(tx, org, id)?,
         None => Vec::new(),

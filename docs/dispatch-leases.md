@@ -13,6 +13,7 @@ arguments are described elsewhere:
 
 - [dispatch](dispatch.md): harnesses, approvals, run credentials, kill switch
 - [nodes](nodes.md): the node queue and idle-session wakes
+- [plan starts](plan-starts.md): one start of each task, approved with a plan
 - [dispatch grants](dispatch-grants.md): standing grants and the picker (design)
 - [executor](executor.md): the separate-user executor (design)
 - [workflow graph](workflow-graph.md): step order and failure handling

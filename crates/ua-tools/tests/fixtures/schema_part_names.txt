@@ -277,3 +277,5 @@ approvals.v10.oauth_grant_binding
 code.v7.partial
 dispatch.v8.review_on_finish
 governance.v6.proposal_planned_run
+governance.v7.plan_starts
+organization.v1.plan_starts

@@ -227,6 +227,11 @@ pub struct Config {
     /// organization to self-approve their own one-shot `dispatch_task` request
     /// from a live Control Center browser session (`#3467`, default `false`).
     pub approval_owner_dispatch_self_approve_enabled: bool,
+    /// Opt-in hub switch letting a verified hub owner, in a live Control Center
+    /// browser session, approve one start of each planned run together with a
+    /// work proposal's items (`docs/plan-starts.md`, `#3491`, default `false`).
+    /// Turning it off ends every unspent start.
+    pub plan_start_approval_enabled: bool,
     /// Maximum duration (hours, hard ceiling 8.0, default 8.0) of a reusable approval pass.
     pub approval_reusable_pass_max_hours: f64,
     /// Default use cap (default 10, 1..=100) when an approver grants a reusable pass
@@ -1220,6 +1225,7 @@ impl Default for Config {
             approval_pass_ttl_hours: 24.0,
             approval_reusable_passes_enabled: false,
             approval_owner_dispatch_self_approve_enabled: false,
+            plan_start_approval_enabled: false,
             approval_reusable_pass_max_hours: 8.0,
             approval_reusable_pass_default_max_uses: 10,
             policy_file: None,

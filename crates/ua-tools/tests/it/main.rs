@@ -113,6 +113,7 @@ mod org_suspension;
 mod org_workspaces;
 mod page_reads;
 mod people_schema;
+mod plan_starts;
 mod plans;
 mod plans_tenant;
 mod policy;

@@ -60,7 +60,7 @@ use ua_core::{UaError, UaResult};
 use ua_org::authz::{Authority, Authz};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
-use super::now;
+use super::{now, plan_starts};
 use crate::families::agents::verified;
 use crate::families::dispatch::{NODE_PROMPT_MAX_NOTES_CHARS, validate_safe_posix_path};
 use crate::families::node_queue::{DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S, NODE_BACKENDS};
@@ -300,13 +300,13 @@ fn check_priority(v: Option<&str>) -> UaResult<String> {
 
 /// A validated item with its digest.
 #[derive(Debug, Clone)]
-struct Clean {
-    title: String,
+pub(super) struct Clean {
+    pub(super) title: String,
     notes: String,
     scope: Value,
     priority: String,
-    planned_run: Option<Value>,
-    digest: String,
+    pub(super) planned_run: Option<Value>,
+    pub(super) digest: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -392,11 +392,11 @@ fn check_planned_run_prompt_fit(
 // --- rows -----------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Proposal {
-    id: String,
+pub(super) struct Proposal {
+    pub(super) id: String,
     title: String,
     goal: Option<String>,
-    proposer: String,
+    pub(super) proposer: String,
     proposer_user_id: Option<String>,
     legacy_proposer_ambiguous: bool,
     status: String,
@@ -467,7 +467,7 @@ fn valid_id(id: &str) -> bool {
 
 /// Proposal `id` of organization `org`. Another organization's proposal
 /// answers exactly as a missing one.
-fn load(c: &Connection, org: &str, id: &str) -> UaResult<Proposal> {
+pub(super) fn load(c: &Connection, org: &str, id: &str) -> UaResult<Proposal> {
     let id = id.trim();
     let row = if valid_id(id) {
         c.query_row(
@@ -551,6 +551,10 @@ fn public(c: &Connection, org: &str, p: &Proposal, with_items: bool) -> UaResult
     });
     if with_items {
         out["items"] = json!(its.iter().map(public_item).collect::<Vec<_>>());
+        let starts = plan_starts::public(c, org, &p.id)?;
+        if !starts.is_empty() {
+            out["starts"] = json!(starts);
+        }
     } else {
         let mut counts = serde_json::Map::new();
         for i in &its {
@@ -629,6 +633,12 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
     };
     let proposer_user_id =
         if filing_for_self { ua_org::authz::person_user_id(&ctx.caller).map(str::to_string) } else { None };
+    // The verified agent that files a plan as itself is the plan's lead.
+    let proposer_agent_id = if filing_for_self && !ua_org::authz::person(&ctx.caller) {
+        ctx.caller.actor_agent_id(&who).map(str::to_string)
+    } else {
+        None
+    };
     let title = check_title(&a.title, "title")?;
     let goal = check_goal(a.goal.as_deref())?;
     let mode = a.reporting_mode.unwrap_or_else(|| "final_only".into());
@@ -675,6 +685,9 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
                  updated_at, proposer_user_id) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?7, ?8)",
                 params![org, id, title, goal, who, mode, ts, proposer_user_id],
             )?;
+            if let Some(agent_id) = &proposer_agent_id {
+                ua_store::plan_starts::set_proposer_agent_id(tx, &org, &id, agent_id)?;
+            }
             for (i, it) in clean.iter().enumerate() {
                 let planned_run_json = it.planned_run.as_ref().map(canonical);
                 tx.execute(
@@ -751,6 +764,10 @@ pub struct DecideArgs {
     /// Optional; when given it must be the verified human caller. It never
     /// grants authority.
     pub approver: Option<String>,
+    /// Also approve one start of every approved item's planned run, exactly as
+    /// `work_proposal_start_preview` showed it. A hub owner signed in to the
+    /// Control Center only; omitted, approving creates tasks and starts nothing.
+    pub starts: Option<plan_starts::StartsIn>,
 }
 
 /// Whether `ctx` holds the identity, organization authority and profile
@@ -769,7 +786,7 @@ pub(crate) fn can_decide_work_proposals(ctx: &ToolCtx) -> bool {
 /// The verified human deciding. The same rule as `approval_resolve`: the
 /// caller must be a verified human identity. An `approver` named in the
 /// arguments is never trusted; it must match the caller when given.
-fn approver(ctx: &ToolCtx, named: Option<&str>) -> UaResult<String> {
+pub(super) fn approver(ctx: &ToolCtx, named: Option<&str>) -> UaResult<String> {
     let refusal = "only a verified human operator may approve or reject work proposal items; agents may file \
                    proposals but not decide them";
     let named = named.map(str::trim).filter(|n| !n.is_empty());
@@ -839,20 +856,19 @@ fn apply_edits(i: &Item, edits: Option<&ItemEdits>) -> UaResult<(Clean, bool)> {
     Ok((clean_item(&merged, i.idx as usize)?, true))
 }
 
-/// `coordination_manage(action="work_proposal_decide")`.
-pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResult<Value> {
-    let org = ctx.caller.org_id.clone();
-    let who = approver(&ctx, a.approver.as_deref())?;
-    // The organization half of authority: a decision acts on the caller's
-    // organization's proposal, which `authz` admits only for the default
-    // organization today, so another organization's human is refused
-    // (`org_mismatch`) before anything is read.
-    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::TransitionalHuman], &org)?;
-    if a.decisions.is_empty() {
+/// The organization half of a decider's authority.
+pub(super) fn require_decider(ctx: &ToolCtx, org: &str) -> UaResult<()> {
+    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::TransitionalHuman], org)?;
+    Ok(())
+}
+
+/// Refuse a malformed list of decisions.
+pub(super) fn check_decisions(decisions: &[Decision]) -> UaResult<()> {
+    if decisions.is_empty() {
         return Err(UaError::invalid("decide needs at least one decision {index, approve, edits?}"));
     }
     let mut seen = BTreeSet::new();
-    for d in &a.decisions {
+    for d in decisions {
         if d.index < 0 {
             return Err(UaError::invalid("decision index must be a non-negative integer"));
         }
@@ -863,24 +879,116 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
             return Err(UaError::invalid(format!("only an approval may carry edits (item {})", d.index)));
         }
     }
+    Ok(())
+}
+
+/// The proposal and its items, refused unless every decided item is pending.
+fn pending_items(
+    c: &Connection,
+    org: &str,
+    pid: &str,
+    decisions: &[Decision],
+) -> UaResult<(Proposal, Vec<Item>)> {
+    let p = load(c, org, pid)?;
+    let pid = &p.id;
+    if p.status == "withdrawn" {
+        return Err(UaError::conflict(format!("work proposal {pid} is withdrawn")));
+    }
+    let rows = items(c, org, pid)?;
+    for d in decisions {
+        let Some(row) = rows.iter().find(|r| r.idx == d.index) else {
+            return Err(UaError::invalid(format!("work proposal {pid} has no item {}", d.index)));
+        };
+        if row.status != "pending" {
+            return Err(UaError::conflict(format!("item {} is {}, not pending", d.index, row.status)));
+        }
+    }
+    Ok((p, rows))
+}
+
+/// Each approved item as the decisions would freeze it.
+fn frozen_items(rows: &[Item], decisions: &[Decision]) -> UaResult<Vec<(i64, Clean)>> {
+    let mut out = Vec::new();
+    for d in decisions.iter().filter(|d| d.approve) {
+        let Some(row) = rows.iter().find(|r| r.idx == d.index) else { continue };
+        out.push((d.index, apply_edits(row, d.edits.as_ref())?.0));
+    }
+    Ok(out)
+}
+
+/// The proposal and the items `decisions` would approve, as they would be
+/// frozen (the start preview's input).
+pub(super) fn approved_items(
+    c: &Connection,
+    org: &str,
+    pid: &str,
+    decisions: &[Decision],
+) -> UaResult<(Proposal, Vec<(i64, Clean)>)> {
+    let (p, rows) = pending_items(c, org, pid, decisions)?;
+    let frozen = frozen_items(&rows, decisions)?;
+    Ok((p, frozen))
+}
+
+/// The contract block the task of item `idx` will start with.
+pub(super) fn task_notes(p: &Proposal, idx: i64, item: &Clean) -> String {
+    compose_task_notes(
+        &item.notes,
+        &canonical(&item.scope),
+        item.planned_run.as_ref().map(canonical).as_deref(),
+        &p.id,
+        idx,
+        &item.digest,
+        &p.reporting_mode,
+    )
+}
+
+/// Whether item `idx` still stands approved for `task_id` under `digest`, in
+/// a proposal nobody withdrew.
+pub(super) fn item_is_approved(
+    c: &Connection,
+    org: &str,
+    pid: &str,
+    idx: i64,
+    task_id: i64,
+    digest: &str,
+) -> UaResult<bool> {
+    let p = load(c, org, pid)?;
+    Ok(p.withdrawn_at.is_none()
+        && items(c, org, pid)?.iter().any(|i| {
+            i.idx == idx
+                && i.status == "approved"
+                && i.task_id == Some(task_id)
+                && i.contract_digest == digest
+        }))
+}
+
+/// `coordination_manage(action="work_proposal_decide")`.
+pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResult<Value> {
+    let org = ctx.caller.org_id.clone();
+    let who = approver(&ctx, a.approver.as_deref())?;
+    // The organization half of authority: a decision acts on the caller's
+    // organization's proposal, which `authz` admits only for the default
+    // organization today, so another organization's human is refused
+    // (`org_mismatch`) before anything is read.
+    require_decider(&ctx, &org)?;
+    check_decisions(&a.decisions)?;
+    let proof = a.starts.as_ref().map(|_| plan_starts::OwnerProof::of(&ctx)).transpose()?;
+    let cfg = ctx.hub.cfg().clone();
     let pid = a.proposal_id.trim().to_string();
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
-            let p = load(tx, &org, &pid)?;
-            if p.status == "withdrawn" {
-                return Err(UaError::conflict(format!("work proposal {pid} is withdrawn")));
-            }
-            let rows = items(tx, &org, &pid)?;
-            for d in &a.decisions {
-                let Some(row) = rows.iter().find(|r| r.idx == d.index) else {
-                    return Err(UaError::invalid(format!("work proposal {pid} has no item {}", d.index)));
-                };
-                if row.status != "pending" {
-                    return Err(UaError::conflict(format!("item {} is {}, not pending", d.index, row.status)));
+            let (p, rows) = pending_items(tx, &org, &pid, &a.decisions)?;
+            // What would start, resolved again here: it must be what the
+            // approver was shown, or nothing is decided.
+            let offer = match (&a.starts, &proof) {
+                (Some(asked), Some(proof)) => {
+                    let approved = frozen_items(&rows, &a.decisions)?;
+                    Some((plan_starts::offer_as_shown(tx, &cfg, proof, &org, &p, &approved, asked)?, proof))
                 }
-            }
+                _ => None,
+            };
             let ts = now();
             for d in a.decisions.iter().filter(|d| !d.approve) {
                 let Some(row) = rows.iter().find(|r| r.idx == d.index) else { continue };
@@ -961,6 +1069,9 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
                             "contract_digest": ledger_digest(&org, &frozen.digest), "edited": edited,
                             "task_id": task_id }),
                 )?;
+                if let Some((offer, proof)) = &offer {
+                    plan_starts::approve(tx, &cfg, proof, &org, &pid, offer, d.index, task_id)?;
+                }
             }
             refresh(tx, &org, &pid)?;
             Ok(json!({ "ok": true, "proposal": public(tx, &org, &load(tx, &org, &pid)?, true)? }))

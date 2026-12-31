@@ -269,6 +269,9 @@ const CONTROLS: &[Listed] = &[
     own("coordination_manage:agent_retire", |a| {
         accepts(governance::agent_retire, a) && given(&a["params"], "reason")
     }),
+    own("coordination_manage:work_proposal_starts_stop", |a| {
+        accepts(governance::plan_starts::work_proposal_starts_stop, a)
+    }),
     // Only the modes that stop work: `resume` and `restore` start it again.
     own("coordination_manage:task_hold", |a| {
         governance::hold_stops_work(&a["params"]) && given(&a["params"], "reason")
@@ -626,6 +629,7 @@ mod tests {
                 own(json!({ "item_id": "nd-0000000000000009" }))
             }
             "coordination_manage:handoff_receipt_revoke" => own(json!({ "grant_id": "grant-9" })),
+            "coordination_manage:work_proposal_starts_stop" => own(json!({ "proposal_id": "proposal-9" })),
             "coordination_manage:agent_pause"
             | "coordination_manage:agent_terminate"
             | "coordination_manage:agent_retire" => own(agent()),

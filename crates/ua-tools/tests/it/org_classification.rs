@@ -259,6 +259,9 @@ const TENANT: &[&str] = &[
     // MCP 2026-07-28 SEP-2663 tasks index (`mcp_tasks.v1`, task #3412):
     // org_id from birth, generated triggers from `organization.v1.tools.mcp_tasks`.
     "mcp_tasks",
+    // Task starts approved with a plan (`governance.v7.plan_starts`, task #3491):
+    // org_id from birth, generated triggers from `organization.v1.plan_starts`.
+    "plan_starts",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1074,6 +1077,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "mcp_handle_keys",
         "agent_questions",
         "mcp_tasks",
+        "plan_starts",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

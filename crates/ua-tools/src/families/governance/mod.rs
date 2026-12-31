@@ -10,7 +10,9 @@
 //!   `project_repo_unbind`, `project_repo_get`, `project_repo_list`.
 //! - Batch work proposals ([`proposals`]): `work_proposal_file`,
 //!   `work_proposal_decide`, `work_proposal_withdraw`, `work_proposal_get`,
-//!   `work_proposal_list`, `work_proposal_recover`.
+//!   `work_proposal_list`, `work_proposal_recover`; and the starts a plan's
+//!   approval may carry ([`plan_starts`]): `work_proposal_start_preview`,
+//!   `work_proposal_starts_stop`.
 //!
 //! These are `coordination_manage` actions. The one top-level tool here is
 //! `cleanup_stale_worktrees` ([`worktrees`]).
@@ -27,6 +29,7 @@ mod block;
 mod claim_release;
 mod holds;
 mod lifecycle;
+pub(crate) mod plan_starts;
 mod procscan;
 mod proposals;
 mod tenant_keys;

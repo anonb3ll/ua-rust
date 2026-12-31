@@ -54,7 +54,7 @@ store is merged; until then the hub's environment is the only source.
 
 | Tool | Caller |
 |---|---|
-| `dispatch_task` | A verified caller that is the target `agent`, or an operator (a verified human). A profile grants nothing. |
+| `dispatch_task` | A verified caller that is the target `agent`, or an operator (a verified human). The lead of an approved plan may start that plan's tasks, each once, when a hub owner approved it with the plan ([plan-starts.md](plan-starts.md), off by default). A profile grants nothing. |
 | `dispatch_report_self` | The run's agent only. A [run credential](#the-run-credential) may report on its own run, at its own fence, and on no other. |
 | `dispatch_resume` | The run's agent only, with its own credential. A run credential cannot reach it. |
 | `dispatch_cancel` | The run's agent, or an operator. The run records `cancelled_by`, and the cancel event says whether it acted for another agent. |
