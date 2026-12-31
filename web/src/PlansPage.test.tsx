@@ -136,6 +136,9 @@ beforeEach(() => {
         },
       ];
     }
+    if (tool === "coordination_manage" && args.action === "work_proposal_list") {
+      return [200, { proposals: [] }];
+    }
     return [404, { message: "unexpected tool" }];
   };
 

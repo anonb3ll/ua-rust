@@ -196,7 +196,14 @@ it("refreshes the queue from one stream, and less often for tasks", () => {
   const stop = connectNeedsYouLive(client, () => {});
   expect(sources).toHaveLength(1);
   const source = sources[0]!;
-  for (const c of ["agent.approval.requested", "agent.question.asked", "agent.task.updated"]) {
+  for (const c of [
+    "agent.approval.requested",
+    "agent.question.asked",
+    "agent.work_proposal.filed",
+    "agent.work_proposal.start_approved",
+    "agent.work_proposal.starts_stopped",
+    "agent.task.updated",
+  ]) {
     expect(source.url).toContain(c);
   }
 

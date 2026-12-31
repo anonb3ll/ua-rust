@@ -43,7 +43,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 |---|---|---|
 | Needs you | `/ui/app/approvals`, `/ui/app/approvals/{id}` | The queue of approvals, questions and tasks that wait for the signed-in person (`coordination_manage` `needs_you`; questions are answered in place), then the React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, what a pending `task_delete` would remove and what the requester says it is doing, separate attestation receipt strip, and live SSE updates. |
 | Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
-| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | React plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
+| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | Proposed plans (`work_proposal_list` / `work_proposal_get` / `work_proposal_decide`) with plain-text goals, per-item planned runs (agent, computer, backend, folder, time limit), approve/edit/reject controls (approving creates tasks only and starts nothing), and links from approved items to their tasks and pre-filled Start previews; plus legacy plans and delegations filtered by status. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
 | Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
 | Agents | `/ui/app/agents` | React unified per-agent roster with live sessions, current work, pending questions and approvals, last result, startability, and inline task assignment and messaging. Legacy `/ui/agents` answers `302 Found` to `/ui/app/agents` preserving query strings. |
 | Messages | `/ui/app/messages` | React read-only mailbox view (`message_list`) filtered by recipient and unread, showing server-stamped `sender_kind`, expandable HTML-escaped bodies, trust levels, and task links. Legacy `/ui/messages` answers `302 Found` to `/ui/app/messages` preserving query strings. |
@@ -153,13 +153,19 @@ UI prints JSON.
 - **OAuth sign-ins** (`/ui/app/sign-ins`): active OAuth sessions and
   single-grant revocation.
 - **Plans and Delegations** (`/ui/app/plans`, `/ui/app/plans/{id}`,
-  `/ui/app/delegations/{id}`): read-only plans and delegations from
-  `plan_list`, `delegate_list`, `plan_get`, and `delegation_manage` with
-  URL-synced status filters, independent panel refusal alerts, distinct 403 vs
-  404 error states, client-side positive-integer validation for delegation ids,
-  and recursive secret-key redaction in delegation details (legacy
-  `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found`
-  to them preserving query strings).
+  `/ui/app/delegations/{id}`): proposed plans (`work_proposal_list`,
+  `work_proposal_get`, `work_proposal_decide`) with plain-text goals,
+  planned-run details, single/batch approve, edit-and-approve, reject, plain
+  `"approval did not finish"` display for interrupted `approving` items, clear
+  profile/authority refusal states, and links from approved items to their
+  tasks and pre-filled `/ui/app/agents` Start previews (without starting runs
+  automatically); plus read-only legacy plans and delegations from `plan_list`,
+  `delegate_list`, `plan_get`, and `delegation_manage` with URL-synced status
+  filters, independent panel refusal alerts, distinct 403 vs 404 error states,
+  client-side positive-integer validation for delegation ids, and recursive
+  secret-key redaction in delegation details (legacy `/ui/plans`,
+  `/ui/plans/{id}`, and `/ui/delegations/{id}` answer `302 Found` to them
+  preserving query strings).
 - **Agents** (`/ui/app/agents`): unified per-agent view joining
   `agent_list`, open `session_list` (including multi-session agents, linked
   tasks, `"doing"` text/age, and activity), claimed `doing` tasks, open

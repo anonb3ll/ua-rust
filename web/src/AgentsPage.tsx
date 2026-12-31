@@ -13,6 +13,7 @@ import {
   agentsBoardQuery,
   agentsDoneTasksQuery,
   agentsKeys,
+  type AgentsSearch,
   type AssignResult,
   AssignStepError,
   assessTaskAssignmentConflict,
@@ -46,6 +47,8 @@ import {
   reconcileAfterLostDispatchResponse,
   sendAgentMessage,
   type StartAccess,
+  type StartPrefill,
+  startPrefillFromSearch,
   type StopResultNotice,
   validateParkedDispatch,
 } from "./agents";
@@ -156,8 +159,9 @@ function threadHeadingLabel(messages: AgentMessageRow[]): string {
   return "Conversation";
 }
 
-export function AgentsPage() {
+export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
   const client = useQueryClient();
+  const startPrefill = startPrefillFromSearch(search);
   const live = useAgentsLive(client);
   const query = useQuery(agentsBoardQuery());
   const doneTasksQuery = useQuery(agentsDoneTasksQuery());
@@ -223,6 +227,14 @@ export function AgentsPage() {
   const waitingCount = board
     ? board.active.filter((a) => a.summaryState === "waiting_on_person").length
     : 0;
+  const matchedStartableAgent =
+    startPrefill && board
+      ? board.active.find(
+          (a) =>
+            a.label.toLowerCase() === startPrefill.agent.toLowerCase() &&
+            a.startableNodes.length > 0,
+        ) ?? null
+      : null;
 
   function handleRefresh() {
     void query.refetch();
@@ -269,6 +281,17 @@ export function AgentsPage() {
         </p>
       ) : board ? (
         <div className="grid gap-6">
+          {startPrefill && !startAccess.allowed && startAccess.reason !== "loading" && startAccess.message && (
+            <p role="alert" className="rounded-lg border border-warn bg-surface p-3 text-sm text-warn">
+              {startAccess.message}
+            </p>
+          )}
+          {startPrefill && startAccess.allowed && !matchedStartableAgent && (
+            <p role="alert" className="rounded-lg border border-warn bg-surface p-3 text-sm text-warn">
+              Cannot pre-fill Start for <bdi>{startPrefill.agent}</bdi>: that agent has no online
+              startable node right now.
+            </p>
+          )}
           {(board.failedPanels.length > 0 || board.truncatedPanels.length > 0) && (
             <section
               role="alert"
@@ -338,25 +361,33 @@ export function AgentsPage() {
                   </p>
                 ) : (
                   <div className="grid gap-4">
-                    {board.active.map((agent) => (
-                      <AgentCard
-                        key={agent.label}
-                        agent={agent}
-                        startAccess={startAccess}
-                        allowStop={allowStop}
-                        stopProfileHint={stopProfileHint}
-                        canAssignExisting={canAssignExisting}
-                        assignHint={assignHint}
-                        assignNewHint={assignNewHint}
-                        canMessage={canMessage}
-                        messageHint={messageHint}
-                        sessionsFailed={board.sessionsFailed}
-                        doingTasksFailed={board.doingTasksFailed}
-                        waitStatusIncomplete={board.waitStatusIncomplete}
-                        lastResultIncomplete={board.lastResultIncomplete}
-                        doneTasksTruncated={board.doneTasksTruncated}
-                      />
-                    ))}
+                    {board.active.map((agent) => {
+                      const agentPrefill =
+                        startPrefill &&
+                        agent.label.toLowerCase() === startPrefill.agent.toLowerCase()
+                          ? startPrefill
+                          : null;
+                      return (
+                        <AgentCard
+                          key={agent.label}
+                          agent={agent}
+                          startAccess={startAccess}
+                          allowStop={allowStop}
+                          startPrefill={agentPrefill}
+                          stopProfileHint={stopProfileHint}
+                          canAssignExisting={canAssignExisting}
+                          assignHint={assignHint}
+                          assignNewHint={assignNewHint}
+                          canMessage={canMessage}
+                          messageHint={messageHint}
+                          sessionsFailed={board.sessionsFailed}
+                          doingTasksFailed={board.doingTasksFailed}
+                          waitStatusIncomplete={board.waitStatusIncomplete}
+                          lastResultIncomplete={board.lastResultIncomplete}
+                          doneTasksTruncated={board.doneTasksTruncated}
+                        />
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -525,6 +556,7 @@ function AgentCard({
   agent,
   startAccess,
   allowStop,
+  startPrefill,
   stopProfileHint,
   canAssignExisting,
   assignHint,
@@ -540,6 +572,7 @@ function AgentCard({
   agent: JoinedAgent;
   startAccess: StartAccess;
   allowStop: boolean;
+  startPrefill?: StartPrefill | null;
   stopProfileHint: string | null;
   canAssignExisting: boolean;
   assignHint: string | null;
@@ -552,12 +585,33 @@ function AgentCard({
   lastResultIncomplete: boolean;
   doneTasksTruncated: boolean;
 }) {
-  const [openPanel, setOpenPanel] = useState<AgentActionPanel>(null);
+  const hasStartableNode = agent.startableNodes.length > 0;
+  const prefillKey = startPrefill
+    ? `${startPrefill.agent}|${startPrefill.taskId ?? ""}|${startPrefill.node ?? ""}|${startPrefill.backend ?? ""}|${startPrefill.cwd ?? ""}|${startPrefill.timeoutS ?? ""}`
+    : null;
+  const autoOpenedKeyRef = useRef<string | null>(null);
+  const [openPanel, setOpenPanel] = useState<AgentActionPanel>(() => {
+    if (prefillKey && startAccess.allowed && hasStartableNode) {
+      autoOpenedKeyRef.current = prefillKey;
+      return "start";
+    }
+    return null;
+  });
+  useEffect(() => {
+    if (
+      prefillKey &&
+      autoOpenedKeyRef.current !== prefillKey &&
+      startAccess.allowed &&
+      hasStartableNode
+    ) {
+      autoOpenedKeyRef.current = prefillKey;
+      setOpenPanel("start");
+    }
+  }, [prefillKey, startAccess.allowed, hasStartableNode]);
   const [startInFlight, setStartInFlight] = useState(false);
   const [stopNotices, setStopNotices] = useState<StopResultNotice[]>([]);
   const summary = SUMMARY_BADGE[agent.summaryState];
   const metaParts = [agent.kind, agent.host].filter(Boolean);
-  const hasStartableNode = agent.startableNodes.length > 0;
   const offlineOwnedSummary =
     !hasStartableNode && agent.ownedNodes.length > 0
       ? agent.ownedNodes.every((n) => !n.live)
@@ -846,6 +900,7 @@ function AgentCard({
         <div className="mt-3">
           <AgentStartPanel
             agent={agent}
+            initialStart={startPrefill}
             onInFlightChange={setStartInFlight}
             onClose={() => {
               setStartInFlight(false);
@@ -900,10 +955,12 @@ function isNetworkOrServerError(err: unknown): boolean {
 
 function AgentStartPanel({
   agent,
+  initialStart,
   onClose,
   onInFlightChange,
 }: {
   agent: JoinedAgent;
+  initialStart?: StartPrefill | null;
   onClose: () => void;
   onInFlightChange?: (inFlight: boolean) => void;
 }) {
@@ -911,17 +968,47 @@ function AgentStartPanel({
   const openTasksQuery = useQuery(agentOpenTasksQuery());
   const busyRef = useRef(false);
 
-  const initialNode = agent.startableNodes.length === 1 ? agent.startableNodes[0]!.node : "";
-  const initialBackends =
-    agent.startableNodes.length === 1 ? agent.startableNodes[0]!.runnableBackends : [];
-  const initialBackend = initialBackends.length === 1 ? initialBackends[0]! : "";
+  const initialNode =
+    initialStart?.node && agent.startableNodes.some((n) => n.node === initialStart.node)
+      ? initialStart.node
+      : agent.startableNodes.length === 1
+        ? agent.startableNodes[0]!.node
+        : "";
+  const initialNodeInfo = agent.startableNodes.find((n) => n.node === initialNode) ?? null;
+  const initialBackends = initialNodeInfo?.runnableBackends ?? [];
+  const initialBackend =
+    initialStart?.backend && initialBackends.includes(initialStart.backend)
+      ? initialStart.backend
+      : initialBackends.length === 1
+        ? initialBackends[0]!
+        : "";
+  const initialFolder = (() => {
+    if (!initialStart?.cwd || !isSafeAbsolutePosixPath(initialStart.cwd)) return "";
+    const norm = normalizePosixPath(initialStart.cwd);
+    const choices = buildStartFolderChoices(initialNodeInfo, norm);
+    return choices.options.some((o) => o.value === norm) ? norm : "";
+  })();
+  const prefillSkipped: string[] = [];
+  if (initialStart?.node && initialStart.node !== initialNode) {
+    prefillSkipped.push(`node ${initialStart.node}`);
+  }
+  if (initialStart?.backend && initialStart.backend !== initialBackend) {
+    prefillSkipped.push(`backend ${initialStart.backend}`);
+  }
+  if (initialStart?.cwd && normalizePosixPath(initialStart.cwd) !== initialFolder) {
+    prefillSkipped.push(`folder ${initialStart.cwd}`);
+  }
 
-  const [selectedTaskId, setSelectedTaskId] = useState("");
+  const [selectedTaskId, setSelectedTaskId] = useState(
+    initialStart?.taskId ? String(initialStart.taskId) : "",
+  );
   const [selectedNode, setSelectedNode] = useState(initialNode);
   const [selectedBackend, setSelectedBackend] = useState(initialBackend);
-  const [selectedFolder, setSelectedFolder] = useState("");
+  const [selectedFolder, setSelectedFolder] = useState(initialFolder);
   const [customPrompt, setCustomPrompt] = useState("");
-  const [timeoutText, setTimeoutText] = useState("");
+  const [timeoutText, setTimeoutText] = useState(
+    initialStart?.timeoutS ? String(initialStart.timeoutS) : "",
+  );
   const [checkingTask, setCheckingTask] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<Error | null>(null);
@@ -955,7 +1042,16 @@ function AgentStartPanel({
     );
   };
   const knownSelectedTask = findKnownTask(selectedTaskId);
-  const folderChoices = buildStartFolderChoices(activeNodeInfo, knownSelectedTask?.worktree_path);
+  const prefillTaskPath =
+    initialStart?.cwd &&
+    initialStart.taskId !== undefined &&
+    selectedTaskId === String(initialStart.taskId)
+      ? initialStart.cwd
+      : null;
+  const folderChoices = buildStartFolderChoices(
+    activeNodeInfo,
+    knownSelectedTask?.worktree_path ?? prefillTaskPath,
+  );
 
   function handleTaskChange(nextTaskId: string) {
     setSelectedTaskId(nextTaskId);
@@ -1521,6 +1617,12 @@ function AgentStartPanel({
 
       {phase.kind === "configure" && (
         <form onSubmit={(e) => void handlePark(e)} className="grid gap-3">
+          {prefillSkipped.length > 0 && (
+            <p role="note" className="rounded border border-warn bg-surface px-3 py-2 text-xs text-warn">
+              Pre-filled from the approved plan, except {prefillSkipped.join(", ")} (not currently
+              available on this agent&apos;s live nodes). Review before clicking Preview start.
+            </p>
+          )}
           {withdrawnNotice && (
             <p role="status" className="rounded border border-line bg-surface px-3 py-2 text-xs text-muted">
               {withdrawnNotice}
@@ -1649,7 +1751,10 @@ function AgentStartPanel({
               )}
           </div>
 
-          <details className="rounded border border-line bg-surface px-3 py-2">
+          <details
+            open={initialStart?.timeoutS !== undefined}
+            className="rounded border border-line bg-surface px-3 py-2"
+          >
             <summary className="cursor-pointer text-xs font-medium text-muted select-none">
               More options
             </summary>

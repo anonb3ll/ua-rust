@@ -35,6 +35,7 @@ import {
   type MessageSenderKind,
   normalizeSenderKind,
   type PanelResult,
+  parseCanonicalPositiveInt,
   type SessionListResponse,
   type SessionRow,
 } from "./coord";
@@ -2381,5 +2382,75 @@ export function describeDispatchCancelResult(
     runId,
     cessation,
     termination,
+  };
+}
+
+/** Optional URL search params for pre-filling Start from an approved plan item (`#3490` B1). */
+export interface AgentsSearch {
+  start_agent?: string;
+  start_task?: number;
+  start_node?: string;
+  start_backend?: string;
+  start_cwd?: string;
+  start_timeout?: number;
+}
+
+export interface StartPrefill {
+  agent: string;
+  taskId?: number;
+  node?: string;
+  backend?: string;
+  cwd?: string;
+  timeoutS?: number;
+}
+
+function cleanSearchText(v: unknown): string | undefined {
+  if (typeof v !== "string" && typeof v !== "number") return undefined;
+  const t = String(v).trim();
+  return t.length > 0 ? t : undefined;
+}
+
+function cleanPositiveInt(v: unknown): number | undefined {
+  if (typeof v === "number") {
+    return Number.isSafeInteger(v) && v > 0 ? v : undefined;
+  }
+  if (typeof v === "string") {
+    const n = parseCanonicalPositiveInt(v);
+    return n !== null ? n : undefined;
+  }
+  return undefined;
+}
+
+/** Parse and sanitize `/agents` Start pre-fill params; returns `{}` when unused. */
+export function parseAgentsSearch(raw: Record<string, unknown>): AgentsSearch {
+  const start_agent = cleanSearchText(raw.start_agent);
+  if (!start_agent) return {};
+  const out: AgentsSearch = { start_agent };
+  const start_task = cleanPositiveInt(raw.start_task);
+  if (start_task !== undefined) out.start_task = start_task;
+  const start_node = cleanSearchText(raw.start_node);
+  if (start_node) out.start_node = start_node;
+  const start_backend = cleanSearchText(raw.start_backend)?.toLowerCase();
+  if (start_backend) out.start_backend = start_backend;
+  const rawCwd = cleanSearchText(raw.start_cwd);
+  if (rawCwd && isSafeAbsolutePosixPath(rawCwd)) out.start_cwd = normalizePosixPath(rawCwd);
+  const start_timeout = cleanPositiveInt(raw.start_timeout);
+  if (start_timeout !== undefined && start_timeout <= 21_600) out.start_timeout = start_timeout;
+  return out;
+}
+
+export function validateAgentsSearch(raw: Record<string, unknown>): AgentsSearch {
+  return parseAgentsSearch(raw);
+}
+
+export function startPrefillFromSearch(search: AgentsSearch | undefined): StartPrefill | null {
+  if (!search?.start_agent) return null;
+  return {
+    agent: search.start_agent,
+    taskId: search.start_task,
+    node: search.start_node,
+    backend: search.start_backend,
+    cwd: search.start_cwd,
+    timeoutS: search.start_timeout,
   };
 }

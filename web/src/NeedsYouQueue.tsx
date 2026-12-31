@@ -18,8 +18,18 @@ import { formatTaskRunCount, parseNodeItemIdFromEvidenceRef, runKeys } from "./r
 import { taskKeys } from "./tasks";
 import { timeAgo } from "./time";
 
-const SOURCE_LABEL: Record<string, string> = { approvals: "approvals", questions: "questions", tasks: "tasks" };
-const KIND_LABEL: Record<NeedsYouRow["kind"], string> = { approval: "Approval", question: "Question", task: "Task" };
+const SOURCE_LABEL: Record<string, string> = {
+  approvals: "approvals",
+  questions: "questions",
+  tasks: "tasks",
+  plans: "plans",
+};
+const KIND_LABEL: Record<NeedsYouRow["kind"], string> = {
+  approval: "Approval",
+  question: "Question",
+  task: "Task",
+  plan: "Plan",
+};
 const BLOCKS_LABEL: Record<string, string> = {
   all: "Blocks all of the agent's work",
   part: "Blocks part of the agent's work",
@@ -224,6 +234,16 @@ function Row({
             {" "}
             <span className="chip">{runCountLabel}</span>
           </>
+        )}
+        {row.kind === "plan" && typeof row.pending_items === "number" && (
+          <>
+            {" "}
+            <span className="chip">
+              {typeof row.total_items === "number" && row.total_items > 0
+                ? `${row.pending_items} of ${row.total_items} pending`
+                : `${row.pending_items} pending`}
+            </span>
+          </>
         )}{" "}
         <Words>{row.title}</Words>
       </h3>
@@ -258,6 +278,13 @@ function Row({
         <p className="mt-3">
           <Link to="/approvals/$id" params={{ id: String(row.id) }} className="btn no-underline">
             Open approval #{row.id}
+          </Link>
+        </p>
+      )}
+      {row.kind === "plan" && (
+        <p className="mt-3">
+          <Link to="/plans/$id" params={{ id: String(row.id) }} className="btn no-underline">
+            Open plan
           </Link>
         </p>
       )}
