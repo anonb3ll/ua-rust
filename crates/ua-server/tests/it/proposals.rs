@@ -467,6 +467,14 @@ async fn plan_start_session_switch_preview_changed_and_stop_over_cookie_session(
     let tid = decided["proposal"]["items"][0]["task_id"].as_i64().unwrap();
     assert_eq!(decided["proposal"]["starts"][0]["state"], "active", "{decided}");
 
+    // The lead (OTHER) gets one hub-plans inbox message telling it what was approved.
+    let (status, mail) =
+        tool(OTHER, "coordination_manage", json!({ "action": "message_inbox", "params": {} })).await;
+    assert_eq!(status, StatusCode::OK, "{mail}");
+    assert_eq!(mail["messages"].as_array().map(Vec::len), Some(1), "{mail}");
+    assert_eq!(mail["messages"][0]["from_agent"], "hub-plans", "{mail}");
+    assert_eq!(mail["messages"][0]["sender_kind"], "hub", "{mail}");
+
     // Stop starts revokes the active start and returns the updated starts list.
     let (status, stopped) =
         click("work_proposal_starts_stop", json!({ "proposal_id": pid, "reason": "pause" })).await;
