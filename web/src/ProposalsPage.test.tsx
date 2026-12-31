@@ -1253,7 +1253,7 @@ it("disables the clicked preview button with 'Loading preview…', then focuses 
     previewPromise = new Promise<[number, unknown]>((resolve) => {
       resolvePreview = resolve;
     });
-    fireEvent.click(within(previewRegion).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(previewRegion).getAllByRole("button", { name: "Cancel" })[0]!);
     fireEvent.click(screen.getByRole("button", { name: "Approve and start (1)" }));
 
     const loadingBatchBtn = screen.getByRole("button", {
