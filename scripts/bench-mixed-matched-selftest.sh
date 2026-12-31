@@ -37,8 +37,13 @@ done
 [[ ${STUB_FAILS:-} != "$label" ]] || { echo "stub error" >&2; exit 7; }
 [[ ${STUB_NO_REPORT:-} != "$label" ]] || exit 0
 echo "# $label" >"$md"
-cat >"$out" <<'JSON'
-{"meta":{"host":{"cpu_model":"stub"}},"phases":[{"classes":{"read":{"p95_ms":1.23456},"write":{"p95_ms":2}},
+cpu=stub image=test
+[[ ${STUB_OTHER_CPU:-} != "$label" ]] || cpu=other
+[[ ${STUB_OTHER_IMAGE:-} != "$label" ]] || image=other
+[[ ${STUB_NO_CPU:-} != "$label" ]] || cpu=
+cat >"$out" <<JSON
+{"meta":{"host":{"os":"linux","arch":"x86_64","cpu_count":4,"cpu_model":"$cpu"},
+"runner":{"class":"stub","instance":"1-1","image":"$image","image_version":"1"}},"phases":[{"classes":{"read":{"p95_ms":1.23456},"write":{"p95_ms":2}},
 "totals":{"calls_per_s":3},"cpu":{"utilization":0.5,"steal_pct":0},"wal":{"peak_bytes":1048576}}]}
 JSON
 SH
@@ -58,7 +63,7 @@ run() { # run NAME WANT_RC WANT_CALLS [ENV...]
 has() { [[ $summary == *"$1"* ]] || fail "the summary lacks: $1"; }
 
 run pass 0 6
-has "| off/A2 | 1.235 | 2 | 3 | 0.5 | 0 | 1 | stub |"
+has "| off/A2 | 1.235 | 2 | 3 | 0.5 | 0 | 1 | stub test 1 | stub |"
 has "passed off"
 has "passed on"
 [[ $summary != *Stopped* ]] || fail "a full set reads as stopped"
@@ -99,6 +104,18 @@ run leaves 1 3 STUB_LEAVES=off/A3b
 has "off/A3b: a temporary database is left"
 run leaves-last 1 6 STUB_LEAVES=on/A3b
 has "on/A3b: a temporary database is left"
+
+# One machine for all six, not only inside a triple. Otherwise nothing has a
+# verdict, a finished limits-off triple included.
+for other in STUB_OTHER_CPU STUB_OTHER_IMAGE; do
+  run "$other" 1 4 "$other=on/A2"
+  has "on/A2: ran on another machine than the first run"
+  [[ $(grep -c "No verdict: the six runs did not share one machine" "$work/$other/summary.md") -eq 2 ]] ||
+    fail "runs from two machines were judged"
+  [[ $summary != *passed* ]] || fail "the checker ran on runs from two machines"
+done
+run no-cpu 1 1 STUB_NO_CPU=off/A2
+has "off/A2: the report does not say which machine it ran on"
 
 # A folder with old reports is refused, and they are not touched.
 rc=0

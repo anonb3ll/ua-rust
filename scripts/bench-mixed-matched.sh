@@ -9,7 +9,9 @@
 #   OUT       a new or empty folder for reports, logs and summary.md
 #
 # The first harness error stops the set: no retry and no later run. A triple
-# with a missing report is not checked and has no verdict.
+# with a missing report is not checked and has no verdict. A run whose report
+# names another runner, image or CPU than the first one also stops the set, and
+# then neither triple has a verdict.
 #
 # Exit 0: six runs, and the limits-on triple passed the checker. A limits-off
 # triple that fails the checker is shown in the summary and changes nothing
@@ -29,6 +31,8 @@ min_free_kb=$((4 * 1024 * 1024))
 
 runs=(off/A2 off/A3a off/A3b on/A2 on/A3a on/A3b)
 finished=" " # the runs that left a complete report
+machine=""   # what the first report says it ran on
+mixed=false  # a later report says something else
 
 mkdir -p "$out/off" "$out/on"
 [[ -z $(find "$out" -type f -print -quit) ]] || { echo "$out already has files" >&2; exit 2; }
@@ -40,16 +44,21 @@ row() { # one line of the summary table
   jq -r --arg run "$1" '.phases[0] as $p | [
     $run, $p.classes.read.p95_ms, $p.classes.write.p95_ms, $p.totals.calls_per_s,
     $p.cpu.utilization, $p.cpu.steal_pct, $p.wal.peak_bytes / 1048576,
-    .meta.host.cpu_model
+    ([.meta.runner | .class, .image, .image_version] | map(. // "?") | join(" ")), .meta.host.cpu_model
   ] | map(if type == "number" then . * 1000 | round / 1000 else . // "n/a" end)
     | "| " + (map(tostring) | join(" | ")) + " |"' "$out/$1.json" 2>/dev/null ||
-    echo "| $1 | no report | | | | | | |"
+    echo "| $1 | no report | | | | | | | |"
 }
 
 check() { # run the checker on one triple; print its section, return its exit code
   local arm=$1 rc=0 name
   echo "### Limits $arm"
   echo
+  if $mixed; then
+    echo "No verdict: the six runs did not share one machine."
+    echo
+    return 3
+  fi
   for name in A2 A3a A3b; do
     if [[ $finished != *" $arm/$name "* ]]; then
       echo "No verdict: the triple is incomplete."
@@ -78,8 +87,8 @@ finish() {
     echo "## Matched fairness set at \`$revision\`"
     echo
     [[ -z $stopped ]] || { echo "**Stopped: $stopped. No later run was started.**"; echo; }
-    echo "| Run | Read p95 ms | Write p95 ms | Calls/s | CPU use | Steal | Peak WAL MiB | CPU |"
-    echo "|---|---:|---:|---:|---:|---:|---:|---|"
+    echo "| Run | Read p95 ms | Write p95 ms | Calls/s | CPU use | Steal | Peak WAL MiB | Runner | CPU |"
+    echo "|---|---:|---:|---:|---:|---:|---:|---|---|"
     for run in "${runs[@]}"; do row "$run"; done
     echo
     echo "Compare off/A2 with on/A2 first: they are the same quiet workload in each half."
@@ -90,7 +99,7 @@ finish() {
   off=$?
   check on >>"$out/summary.md"
   on=$?
-  echo "limits off: $off, limits on: $on (0 pass, 3 incomplete)"
+  echo "limits off: $off, limits on: $on (0 pass, 3 no verdict)"
   [[ $rc -ne 0 ]] || rc=$on
   exit "$rc"
 }
@@ -106,6 +115,20 @@ stop() {
 clean() {
   if pgrep -x "$(basename "$harness")" >/dev/null; then stop "$1: a harness process is still running"; fi
   [[ -z $(ls -A "$scratch") ]] || stop "$1: a temporary database is left"
+}
+
+# The checker compares the machine inside one triple only; this covers all six.
+same_machine() {
+  local here
+  here=$(jq -ce '[.meta.runner | .class, .instance, .image, .image_version] +
+    [.meta.host | .os, .arch, .cpu_model, .cpu_count]
+    | if all(. != null and . != "") then . else empty end' "$out/$1.json") ||
+    stop "$1: the report does not say which machine it ran on"
+  [[ -n $machine ]] || machine=$here
+  if [[ $here != "$machine" ]]; then
+    mixed=true
+    stop "$1: ran on another machine than the first run ($here, first $machine)"
+  fi
 }
 
 settle() {
@@ -146,6 +169,7 @@ for run in "${runs[@]}"; do
   [[ $rc -ne 124 && $rc -ne 137 ]] || stop "$run: over the $run_limit limit"
   [[ $rc -eq 0 ]] || stop "$run: the harness failed with exit code $rc"
   jq -e '.phases | length == 1' "$out/$run.json" >/dev/null 2>&1 || stop "$run: the harness left no complete report"
+  same_machine "$run"
   finished+="$run "
   clean "$run"
 done
