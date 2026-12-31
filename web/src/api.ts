@@ -1,5 +1,7 @@
 /** The hub's HTTP API: every read and write is a governed tool call. */
 
+import { joinNames } from "./text";
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -77,18 +79,20 @@ export function sessionHasCapability(
  */
 export function profileCapabilityHint(
   session: Session | null | undefined,
-  actionLabel: string,
+  actions: string | readonly string[],
   missingTools: readonly string[],
 ): string | null {
   if (!session || missingTools.length === 0) return null;
   const profile = session.profile?.trim() || "your current profile";
   const toolList = missingTools.join(", ");
+  const labels = typeof actions === "string" ? [actions] : actions;
+  const unavailable = `${joinNames(labels)} ${labels.length > 1 ? "are" : "is"} unavailable`;
   const orgId = (session.org_id ?? "default").trim() || "default";
   if (orgId === "default" && session.hub_owner === true) {
     const owner = session.identity?.trim() || "operator";
-    return `Your current profile (${profile}) does not include ${toolList}, so ${actionLabel} is unavailable. Set [profiles] ${owner} = "coordinator" in config.toml and restart the hub.`;
+    return `Your current profile (${profile}) does not include ${toolList}, so ${unavailable}. Set [profiles] ${owner} = "coordinator" in config.toml and restart the hub.`;
   }
-  return `Your current profile (${profile}) does not include ${toolList}, so ${actionLabel} is unavailable. Ask an organization owner to assign a profile that includes ${toolList} (such as coordinator).`;
+  return `Your current profile (${profile}) does not include ${toolList}, so ${unavailable}. Ask an organization owner to assign a profile that includes ${toolList} (such as coordinator).`;
 }
 
 async function readJson(resp: Response): Promise<Record<string, unknown>> {

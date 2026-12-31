@@ -218,7 +218,7 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
     missingAgentActions.length > 0
       ? profileCapabilityHint(
           sessionQuery.data,
-          missingAgentActions.join(", "),
+          missingAgentActions,
           missingAgentTools,
         )
       : null;

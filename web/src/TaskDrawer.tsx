@@ -103,9 +103,7 @@ function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawe
     !canAcceptReview || !canSendBackReview
       ? profileCapabilityHint(
           sessionQuery.data,
-          [!canAcceptReview ? "Accept" : null, !canSendBackReview ? "Send back" : null]
-            .filter(Boolean)
-            .join(" and "),
+          [...(canAcceptReview ? [] : ["Accept"]), ...(canSendBackReview ? [] : ["Send back"])],
           ["task_update"],
         )
       : null;

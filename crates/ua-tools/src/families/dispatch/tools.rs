@@ -566,7 +566,8 @@ pub(crate) fn node_prompt_text(task_id: &str, title: &str, notes: &str, run_id: 
     format!(
         "Task #{task_id}: {title}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
          outcome from this session's end; do the work and leave a clear final summary of at most \
-         {NODE_ANSWER_MAX_CHARS} characters. A longer one is cut off."
+         {NODE_ANSWER_MAX_CHARS} characters. A longer one is cut off. Link addresses count too, so write a place in \
+         the code as plain path:line, not as a link."
     )
 }
 
