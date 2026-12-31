@@ -3,7 +3,11 @@
  * read queries, decision mutation, edit validation, and Start pre-fill helpers.
  */
 import { queryOptions } from "@tanstack/react-query";
-import { isSafeAbsolutePosixPath, normalizePosixPath } from "./agents";
+import {
+  isSafeAbsolutePosixPath,
+  normalizePosixPath,
+  type StartAccess,
+} from "./agents";
 import { callTool, profileCapabilityHint, type Session, sessionHasCapability } from "./api";
 import { COORD_PAGE_SIZE, parseCanonicalPositiveInt } from "./coord";
 
@@ -61,11 +65,71 @@ const NON_DECIDER_PROFILES = new Set([
 export const MAX_PROPOSAL_TITLE = 200;
 export const MAX_PROPOSAL_NOTES = 8000;
 export const MAX_PLANNED_RUN_TIMEOUT_S = 21_600;
+export const MAX_PLANNED_RUN_TIMEOUT_MIN = MAX_PLANNED_RUN_TIMEOUT_S / 60;
 export const DEFAULT_PLANNED_RUN_TIMEOUT_S = 3600;
 export const MAX_PLAN_STARTS = 10;
 export const DEFAULT_PLAN_START_HOURS = 8;
 export const MAX_PLAN_START_HOURS = 24;
 export const MAX_STOP_REASON_LEN = 500;
+
+const PLAN_START_STATE_LABELS = new Map<string, string>([
+  ["active", "Ready to start"],
+  ["spent", "Started"],
+  ["stopped", "Stopped"],
+  ["expired", "Expired"],
+  ["void", "Cancelled: something changed"],
+]);
+
+/** Plain-English label for an approved start state. */
+export function planStartStateLabel(state: string): string {
+  return PLAN_START_STATE_LABELS.get(state) ?? state;
+}
+
+const PLAN_START_REASON_LABELS = new Map<string, string>([
+  ["stopped", "stopped"],
+  ["expired", "expired"],
+  ["approval_revoked", "approval was revoked"],
+  ["approval_denied", "approval was denied"],
+  ["approval_expired", "approval expired"],
+  ["approval_consumed", "approval was already used"],
+  ["approval_pending", "approval is still pending"],
+  ["approval_missing", "approval was not found"],
+  ["approval_unreadable", "approval could not be read"],
+  ["switched_off", "plan starts were switched off"],
+  ["policy_changed", "policy changed"],
+  ["policy_uncaptured", "policy could not be verified"],
+  ["approver_not_owner", "approver is no longer the owner"],
+  ["lead_changed", "plan lead changed or is unavailable"],
+  ["worker_changed", "agent changed or is unavailable"],
+  ["contract_changed", "task details changed"],
+  ["plan_changed", "plan changed"],
+  ["task_missing", "task was not found"],
+  ["task_closed", "task was closed or parked"],
+  ["task_folder_changed", "task folder changed"],
+  ["task_owner_changed", "task owner changed"],
+  ["task_already_started", "task was already started"],
+  ["node_missing", "computer is no longer registered"],
+  ["node_changed", "computer settings changed"],
+  ["run_changed", "what would run changed"],
+]);
+
+/** Plain-English label for known start state reasons, leaving unknown reasons as they came. */
+export function planStartReasonLabel(reason: string): string {
+  const known = PLAN_START_REASON_LABELS.get(reason);
+  if (known) return known;
+  if (reason.startsWith("run_changed (") && reason.endsWith(")")) {
+    const inner = reason.slice("run_changed (".length, -1).trim();
+    return inner ? `what would run changed (${inner})` : "what would run changed";
+  }
+  return reason;
+}
+
+/** Format an ISO timestamp in the reader's local time, falling back to the raw value if unreadable. */
+export function formatLocalDateTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  return new Date(ms).toLocaleString();
+}
 
 export interface ProposalScope {
   repo?: string | null;
@@ -233,6 +297,7 @@ export interface ProposalDecideAccess {
   allowed: boolean;
   loading: boolean;
   message: string | null;
+  technicalDetails: string | null;
 }
 
 export interface PlanStartAccess {
@@ -241,6 +306,12 @@ export interface PlanStartAccess {
   allowed: boolean;
   loading: boolean;
   message: string | null;
+  technicalDetails: string | null;
+}
+
+export interface RefusalCopy {
+  message: string;
+  technicalDetails: string | null;
 }
 
 export interface ProposalItemEditDraft {
@@ -337,30 +408,36 @@ export function getProposalDecideAccess(
   session: Session | null | undefined,
 ): ProposalDecideAccess {
   if (!session) {
-    return { allowed: false, loading: true, message: null };
+    return { allowed: false, loading: true, message: null, technicalDetails: null };
   }
   const orgId = (session.org_id ?? "default").trim() || "default";
   if (session.verified === false || (session.kind && session.kind !== "human")) {
     return {
       allowed: false,
       loading: false,
-      message:
-        "Only a verified hub owner in the default organization can approve or reject proposed plans.",
+      message: "Sign in as the hub owner in the default organization to approve or reject this plan.",
+      technicalDetails: null,
     };
   }
   if (orgId !== "default" || session.hub_owner === false) {
     return {
       allowed: false,
       loading: false,
-      message:
-        "Only the verified hub owner in the default organization can approve or reject proposed plans.",
+      message: "Sign in as the hub owner in the default organization to approve or reject this plan.",
+      technicalDetails: null,
     };
   }
   if (session.ui_capabilities?.work_proposal_decide === false) {
+    const isDefaultOwner = orgId === "default" && session.hub_owner === true;
     return {
       allowed: false,
       loading: false,
-      message: profileCapabilityHint(session, "approving proposed plans", ["work_proposal_decide"]),
+      message: isDefaultOwner
+        ? "Switch your account to the coordinator profile and restart the hub to approve or reject plans."
+        : "Ask an organization owner to give your account permission to approve or reject plans.",
+      technicalDetails: profileCapabilityHint(session, "approving proposed plans", [
+        "work_proposal_decide",
+      ]),
     };
   }
   const profile = session.profile?.trim().toLowerCase() ?? "";
@@ -369,10 +446,12 @@ export function getProposalDecideAccess(
     return {
       allowed: false,
       loading: false,
-      message: `Your current profile (${profile}) does not include approving proposed plans (work_proposal_decide). Set [profiles] ${owner} = "coordinator" in config.toml and restart the hub.`,
+      message:
+        "Switch your account to the coordinator profile and restart the hub to approve or reject plans.",
+      technicalDetails: `Your current profile (${profile}) does not include approving proposed plans (work_proposal_decide). Set [profiles] ${owner} = "coordinator" in config.toml and restart the hub.`,
     };
   }
-  return { allowed: true, loading: false, message: null };
+  return { allowed: true, loading: false, message: null, technicalDetails: null };
 }
 
 /**
@@ -382,14 +461,20 @@ export function getProposalDecideAccess(
  */
 export function getPlanStartAccess(session: Session | null | undefined): PlanStartAccess {
   if (!session) {
-    return { visible: false, allowed: false, loading: true, message: null };
+    return { visible: false, allowed: false, loading: true, message: null, technicalDetails: null };
   }
   if (session.plan_start_approval_enabled !== true) {
-    return { visible: false, allowed: false, loading: false, message: null };
+    return { visible: false, allowed: false, loading: false, message: null, technicalDetails: null };
   }
   const decide = getProposalDecideAccess(session);
   if (!decide.allowed) {
-    return { visible: true, allowed: false, loading: false, message: decide.message };
+    return {
+      visible: true,
+      allowed: false,
+      loading: false,
+      message: decide.message,
+      technicalDetails: decide.technicalDetails,
+    };
   }
   const orgId = (session.org_id ?? "default").trim() || "default";
   if (
@@ -403,7 +488,9 @@ export function getPlanStartAccess(session: Session | null | undefined): PlanSta
       allowed: false,
       loading: false,
       message:
-        "Approve and start requires a verified hub owner signed in to the Control Center in the default organization with profile enforcement enabled.",
+        "Sign in to the Control Center as the hub owner with profile checks turned on to use Approve and start.",
+      technicalDetails:
+        "Approve and start requires a cookie browser session for a verified hub owner in the default organization with enforce_profile enabled.",
     };
   }
   if (!sessionHasCapability(session, "approval_resolve")) {
@@ -411,20 +498,66 @@ export function getPlanStartAccess(session: Session | null | undefined): PlanSta
       visible: true,
       allowed: false,
       loading: false,
-      message: profileCapabilityHint(session, "Approve and start", ["approval_resolve"]),
+      message:
+        "Switch your account to the coordinator profile and restart the hub to use Approve and start.",
+      technicalDetails: profileCapabilityHint(session, "Approve and start", ["approval_resolve"]),
     };
   }
-  return { visible: true, allowed: true, loading: false, message: null };
+  return { visible: true, allowed: true, loading: false, message: null, technicalDetails: null };
 }
 
-/** Human-readable run time limit (e.g. "3 min (180 s)" or "45 s"). */
+/** Plain-English refusal for the per-task Start button, with any setting or tool detail separated. */
+export function formatStartTaskRefusal(startAccess: StartAccess): RefusalCopy | null {
+  if (startAccess.allowed || startAccess.reason === "loading" || !startAccess.message) {
+    return null;
+  }
+  switch (startAccess.reason) {
+    case "profile_denied": {
+      const askOwner = startAccess.message.includes("Ask an organization owner");
+      return {
+        message: askOwner
+          ? "Ask an organization owner to give your account permission to start tasks."
+          : "Switch your account to the coordinator profile and restart the hub to start tasks from here.",
+        technicalDetails: startAccess.message,
+      };
+    }
+    case "config_disabled":
+      return {
+        message:
+          "Ask another person to approve starting this task, or turn on owner self-approval in hub settings.",
+        technicalDetails:
+          "One-click owner self-approval (approval_owner_dispatch_self_approve_enabled) is turned off.",
+      };
+    case "unverified":
+      return {
+        message:
+          "Sign in to the Control Center as the hub owner to start this task yourself, or ask another person to approve it.",
+        technicalDetails: null,
+      };
+    case "not_hub_owner":
+    case "not_org_owner":
+      return {
+        message: "Ask an owner to start this task or approve starting it.",
+        technicalDetails: null,
+      };
+  }
+}
+
+/** Human-readable run time limit in minutes (e.g. "3 minutes", "1 minute 30 seconds", or "45 seconds"). */
 export function formatTimeoutLimit(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return `${seconds} s`;
-  if (seconds < 60) return `${seconds} s`;
+  if (!Number.isFinite(seconds) || seconds <= 0) return `${seconds} seconds`;
+  if (seconds < 60) return `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
   const mins = Math.floor(seconds / 60);
   const rem = seconds % 60;
-  if (rem === 0) return `${mins} min (${seconds} s)`;
-  return `${mins} min ${rem} s (${seconds} s)`;
+  const minWord = mins === 1 ? "minute" : "minutes";
+  if (rem === 0) return `${mins} ${minWord}`;
+  const secWord = rem === 1 ? "second" : "seconds";
+  return `${mins} ${minWord} ${rem} ${secWord}`;
+}
+
+function formatMinutesForDraft(seconds: number): string {
+  if (seconds % 60 === 0) return String(seconds / 60);
+  return String(Number((seconds / 60).toFixed(2)));
 }
 
 /** Build `/agents` search params that pre-fill the Start form for an approved item. */
@@ -441,6 +574,29 @@ export function buildStartFromPlanSearch(item: ProposalItem): Record<string, str
   };
 }
 
+/** Find the approved start row matching a proposal item, if any. */
+export function findPlanStartForItem(
+  starts: readonly PlanStartRow[] | undefined,
+  item: ProposalItem,
+): PlanStartRow | null {
+  if (!starts || starts.length === 0) return null;
+  const byIndex = starts.find((s) => s.index === item.index);
+  if (byIndex) return byIndex;
+  if (typeof item.task_id === "number") {
+    return starts.find((s) => s.task_id === item.task_id) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Whether an approved start row ended without creating a run, so the task card
+ * should offer manual "Start this task" again.
+ */
+export function isPlanStartEndedWithoutRun(start: PlanStartRow): boolean {
+  if (start.run_id && start.run_id.trim()) return false;
+  return start.state === "stopped" || start.state === "expired" || start.state === "void";
+}
+
 export function draftFromProposalItem(item: ProposalItem): ProposalItemEditDraft {
   const pr = item.planned_run;
   return {
@@ -452,7 +608,7 @@ export function draftFromProposalItem(item: ProposalItem): ProposalItemEditDraft
     node: pr?.node ?? "",
     backend: pr?.backend ?? "agy",
     cwd: pr?.cwd ?? "",
-    timeoutText: pr ? String(pr.timeout_s) : String(DEFAULT_PLANNED_RUN_TIMEOUT_S),
+    timeoutText: formatMinutesForDraft(pr ? pr.timeout_s : DEFAULT_PLANNED_RUN_TIMEOUT_S),
   };
 }
 
@@ -498,7 +654,7 @@ export function buildProposalItemEdits(
     const backend = draft.backend.trim().toLowerCase();
     const rawCwd = draft.cwd.trim();
     if (!agent) return { ok: false, error: "Planned run agent is required." };
-    if (!node) return { ok: false, error: "Planned run computer (node) is required." };
+    if (!node) return { ok: false, error: "Planned run computer is required." };
     if (!backend) return { ok: false, error: "Planned run backend is required." };
     if (!isSafeAbsolutePosixPath(rawCwd)) {
       return {
@@ -507,12 +663,22 @@ export function buildProposalItemEdits(
       };
     }
     const cwd = normalizePosixPath(rawCwd);
-    const parsedTimeout = parseCanonicalPositiveInt(draft.timeoutText);
-    if (parsedTimeout === null || parsedTimeout > MAX_PLANNED_RUN_TIMEOUT_S) {
-      return {
-        ok: false,
-        error: `Planned run time limit must be a whole number of seconds between 1 and ${MAX_PLANNED_RUN_TIMEOUT_S}.`,
-      };
+    let parsedTimeout: number;
+    if (
+      origPr &&
+      origPr.timeout_s % 60 !== 0 &&
+      draft.timeoutText.trim() === formatMinutesForDraft(origPr.timeout_s)
+    ) {
+      parsedTimeout = origPr.timeout_s;
+    } else {
+      const parsedMinutes = parseCanonicalPositiveInt(draft.timeoutText);
+      if (parsedMinutes === null || parsedMinutes > MAX_PLANNED_RUN_TIMEOUT_MIN) {
+        return {
+          ok: false,
+          error: `Planned run time limit must be a whole number of minutes between 1 and ${MAX_PLANNED_RUN_TIMEOUT_MIN}.`,
+        };
+      }
+      parsedTimeout = parsedMinutes * 60;
     }
     const changed =
       !origPr ||

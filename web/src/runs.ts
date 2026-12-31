@@ -117,6 +117,7 @@ export interface NodeReceiptSummary {
   hasAnswer: boolean;
   isLong: boolean;
   truncated: boolean;
+  reachedCharLimit: boolean;
   exitCode: number | null;
   filesModified: string[];
   filesChangedCount: number;
@@ -130,6 +131,9 @@ const NODE_EVIDENCE_REF_RE = /^node:[^:\s]+:(nd-[0-9a-f]{16})$/;
 /** Collapse threshold for long receipt answers in review and run detail views. */
 export const ANSWER_COLLAPSE_CHARS = 600;
 export const ANSWER_COLLAPSE_LINES = 10;
+
+/** Maximum characters stored for a node receipt answer (`node_queue::receipt::bounded`). */
+export const NODE_RECEIPT_ANSWER_LIMIT = 8000;
 
 export function isValidNodeItemId(value: unknown): value is string {
   return typeof value === "string" && NODE_ITEM_ID_RE.test(value.trim());
@@ -163,6 +167,7 @@ export function summarizeNodeReceipt(
   const status = asText(receipt?.status).trim() || itemStatus || asText(fallbackRunStatus).trim();
   const rawText = typeof receipt?.text === "string" ? receipt.text : "";
   const hasAnswer = rawText.trim().length > 0;
+  const reachedCharLimit = hasAnswer && Array.from(rawText).length === NODE_RECEIPT_ANSWER_LIMIT;
   const lines = rawText.split(/\r?\n/);
   const isLong =
     hasAnswer && (rawText.length > ANSWER_COLLAPSE_CHARS || lines.length > ANSWER_COLLAPSE_LINES);
@@ -198,6 +203,7 @@ export function summarizeNodeReceipt(
     hasAnswer,
     isLong,
     truncated: isTruthy(receipt?.truncated),
+    reachedCharLimit,
     exitCode,
     filesModified,
     filesChangedCount: filesModified.length,

@@ -43,7 +43,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 |---|---|---|
 | Needs you | `/ui/app/approvals`, `/ui/app/approvals/{id}` | The queue of approvals, questions and tasks that wait for the signed-in person (`coordination_manage` `needs_you`; questions are answered in place), then the React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, what a pending `task_delete` would remove and what the requester says it is doing, separate attestation receipt strip, and live SSE updates. |
 | Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
-| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | Proposed plans (`work_proposal_list` / `work_proposal_get` / `work_proposal_decide`) with plain-text goals, per-item planned runs (agent, computer, backend, folder, time limit), approve/edit/reject controls (approving creates tasks only and starts nothing), opt-in **Approve and start** preview and confirmation (`work_proposal_start_preview` + `starts.expected_preview_sha256`, hidden unless `plan_start_approval_enabled` is on) plus **Stop starts** (`work_proposal_starts_stop`, available even when the switch is off), live SSE refresh for plan and start transitions on the detail view, and links from approved items to their tasks and pre-filled Start previews; plus legacy plans and delegations filtered by status. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
+| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | Proposed plans (`work_proposal_list` / `work_proposal_get` / `work_proposal_decide`) with plain-text goals, per-item planned runs (agent, computer, backend, folder, time limit in minutes), approve/edit/reject controls (approving creates tasks only and starts nothing), opt-in **Approve and start** / **Preview start with edits** preview and confirmation (`work_proposal_start_preview` + `starts.expected_preview_sha256`, hidden unless `plan_start_approval_enabled` is on, with preview SHA-256, unchanged resolved folders, and review note in a closed **Technical details** disclosure) plus **Stop starts** (`work_proposal_starts_stop`, available even when the switch is off) with plain start states (`Ready to start`, `Started`, `Stopped`, `Expired`, `Cancelled: something changed`) and local-time dates, live SSE refresh for plan and start transitions on the detail view, and links from approved items to their tasks and pre-filled Start previews; plus legacy plans and delegations filtered by status. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
 | Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
 | Agents | `/ui/app/agents` | React unified per-agent roster with live sessions, claimed work, assigned unclaimed tasks waiting for a claim (with partial-read and truncation warnings), pending questions and approvals, last result, startability, and inline task assignment and messaging. Legacy `/ui/agents` answers `302 Found` to `/ui/app/agents` preserving query strings. |
 | Messages | `/ui/app/messages` | React read-only mailbox view (`message_list`) filtered by recipient and unread, showing server-stamped `sender_kind`, expandable HTML-escaped bodies, trust levels, and task links. Legacy `/ui/messages` answers `302 Found` to `/ui/app/messages` preserving query strings. |
@@ -157,11 +157,17 @@ UI prints JSON.
 - **Plans and Delegations** (`/ui/app/plans`, `/ui/app/plans/{id}`,
   `/ui/app/delegations/{id}`): proposed plans (`work_proposal_list`,
   `work_proposal_get`, `work_proposal_decide`) with plain-text goals,
-  planned-run details, single/batch approve, edit-and-approve, reject, plain
-  `"approval did not finish"` display for interrupted `approving` items, clear
-  profile/authority refusal states, and links from approved items to their
-  tasks and pre-filled `/ui/app/agents` Start previews (without starting runs
-  automatically); plus read-only legacy plans and delegations from `plan_list`,
+  planned-run details (time limits shown in minutes in the form and preview
+  while sent in seconds, dates in local time, default `reporting: final_only`
+  hidden), single/batch approve, edit-and-approve, **Approve and start** /
+  **Preview start with edits**, **Stop starts**, reject, plain
+  `"approval did not finish"` display for interrupted `approving` items, plain
+  start-state labels (`Ready to start`, `Started`, `Stopped`, `Expired`,
+  `Cancelled: something changed`), plain one-sentence refusal notices with
+  setting or tool names under closed **Technical details** disclosures, and
+  links from approved items to their tasks and pre-filled `/ui/app/agents`
+  Start previews (without starting runs automatically); plus read-only legacy
+  plans and delegations from `plan_list`,
   `delegate_list`, `plan_get`, and `delegation_manage` with URL-synced status
   filters, independent panel refusal alerts, distinct 403 vs 404 error states,
   client-side positive-integer validation for delegation ids, and recursive
@@ -210,9 +216,10 @@ UI prints JSON.
 - **Runs** (`/ui/app/runs`, detail at `/ui/app/runs/{id}`): read-only run
   receipts from `run_list` and `run_get` with URL-synced agent, kind, and
   client-side status filters (newest 200 runs), abandoned indicators, task /
-  delegation / dispatch-run cross-links, and recursive secret-key redaction in
-  run details (legacy `/ui/runs` and `/ui/runs/{id}` answer `302 Found` to them
-  preserving query strings).
+  delegation / dispatch-run cross-links, a plain-text node run answer block
+  (noting when an answer reached the 8,000-character limit), and recursive
+  secret-key redaction in run details (legacy `/ui/runs` and `/ui/runs/{id}`
+  answer `302 Found` to them preserving query strings).
 - **Routines** (`/ui/app/routines`): read-only routine list from `routine_list`
   showing active and paused routines with their newest five fire receipts and
   links to created tasks and workflow runs (legacy `/ui/routines` answers
