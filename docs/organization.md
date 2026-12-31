@@ -571,8 +571,8 @@ names both may choose.
 `crates/ua-server/tests/fixtures/two_org_matrix.txt` (`#2792`, slice L1). The
 fixture, not this table, records what passes at a given commit: the test fails
 on any difference from it, and a row moves to `pass` only in the change that
-makes it pass. Current scorecard: 19 pass (rows 4–16, 18–23), 4 fail (rows 1,
-2, 3, 17) and 0 not-built. Run it with
+makes it pass. Current scorecard: 23 pass, 0 fail and 0 not-built.
+Run it with
 `cargo test -p ua-server --test it two_org_matrix:: -- --nocapture` for the
 measured reason of each line. Notes on the measured checks:
 - The suspension refusal code is `organization_suspended` (row 10).
