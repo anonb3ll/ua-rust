@@ -39,7 +39,7 @@ use super::{lifecycle, now};
 use crate::approvals::{self, GateOutcome};
 use crate::families::dispatch::{self, StartInput, TaskArgs};
 use crate::families::node_queue::{self, NodeRow};
-use crate::families::{agents, tasks};
+use crate::families::{agents, messaging, tasks};
 use crate::people::UiSessionFence;
 use crate::registry::ToolCtx;
 
@@ -51,6 +51,8 @@ const DEFAULT_VALID_HOURS: i64 = 8;
 const MAX_VALID_HOURS: i64 = 24;
 const TOOL: &str = "dispatch_task";
 const SWEEP_ACTOR: &str = "plan-starts-sweep";
+/// Who tells a lead that its plan's starts were approved.
+const SENDER: &str = "hub-plans";
 
 // --- approving --------------------------------------------------------------------
 
@@ -431,6 +433,42 @@ pub(super) fn approve(
             &proof.caller.label,
         )?;
     }
+    Ok(())
+}
+
+/// Tell the lead, in the deciding transaction, that the starts of `task_ids`
+/// are its to spend. Nothing starts by itself, so without this the approval
+/// would wait until the lead happened to read its plan again. The message
+/// grants nothing: `dispatch_task` checks the approved rows, not this text.
+pub(super) fn tell_lead(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    proof: &OwnerProof,
+    org: &str,
+    proposal_id: &str,
+    offer: &Offer,
+    task_ids: &[i64],
+) -> UaResult<()> {
+    let Some(first) = task_ids.first() else { return Ok(()) };
+    let tasks = task_ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+    let body = format!(
+        "{} approved plan {proposal_id} and one start of each of these tasks: {tasks}. The starts are yours for \
+         {} h. Read their `start_args` with coordination_manage(action=\"work_proposal_get\", \
+         params={{\"proposal_id\": \"{proposal_id}\"}}) and call dispatch_task with exactly those arguments, \
+         once each. This message itself approves nothing.",
+        proof.caller.label, offer.valid_hours
+    );
+    messaging::send_system(
+        tx,
+        org,
+        SENDER,
+        &offer.lead,
+        None,
+        &format!("plan-starts-{first}"),
+        &body,
+        None,
+        cfg.retention.messages_days_for(org).is_some(),
+    )?;
     Ok(())
 }
 
