@@ -1986,6 +1986,7 @@ mod tests {
         assert!(Profile::Operator.allows_tool("approval_resolve"));
         assert!(Profile::Operator.allows_tool("agent_token_issue"));
         assert!(Profile::Operator.allows_tool("agent_token_rotate"));
+        assert!(Profile::Operator.allows_tool("agent_token_revoke"));
         assert!(Profile::Operator.allows_tool("agent_token_list"));
         assert!(Profile::Operator.allows_tool("coordination_manage"));
         assert!(!Profile::Operator.allows_action("coordination_manage", "queue_park"));
@@ -2039,6 +2040,7 @@ mod tests {
             "dispatch_kill_switch",
             "agent_token_issue",
             "agent_token_rotate",
+            "agent_token_revoke",
             "agent_token_list",
             "profile_definition_list",
             "profile_definition_get",

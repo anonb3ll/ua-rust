@@ -1923,6 +1923,71 @@ async fn cookie_agent_token_issue_and_rotate_validated_before_a_revocation_are_r
     assert_eq!(count(&hub, "agent_tokens"), 2);
 }
 
+/// A cookie-authenticated `agent_token_revoke` re-checks its session inside
+/// the committing transaction, as issue and rotate do: one whose session was
+/// revoked first, or that carries no session at all, ends no token.
+#[tokio::test]
+async fn cookie_agent_token_revoke_needs_a_live_session_at_commit() {
+    let hub = TestHub::new(config());
+    let caller_of = |s: &UiSession| {
+        let id = ua_server::auth::AuthIdentity {
+            label: s.label.clone(),
+            kind: ua_core::ActorKind::Human,
+            verified: true,
+            grant: None,
+            org_id: s.org_id.clone(),
+            principal: Some((ua_core::PrincipalKind::User, s.user_id.clone())),
+            hub_bearer: false,
+            oauth_grant_id: None,
+            oauth_client_id: None,
+            transport: ua_server::uds::Transport::Tcp,
+        };
+        ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http)
+    };
+    exec(
+        &hub,
+        "INSERT INTO agent_tokens (agent_label, token_hash, issued_at) VALUES \
+         ('builder-1', 'hash-one', 't0'), ('builder-1', 'hash-two', 't0')",
+    );
+    let first: i64 = one(&hub, "SELECT id FROM agent_tokens WHERE token_hash = 'hash-one'");
+    let args = serde_json::json!({ "token_id": first });
+    let statuses = || {
+        one::<String>(&hub, "SELECT group_concat(status) FROM (SELECT status FROM agent_tokens ORDER BY id)")
+    };
+    let events = || one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.token.revoked'");
+
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let who = caller_of(&sess);
+    let no_fence =
+        hub.state.registry.call(&hub.state.hub, &who, "agent_token_revoke", args.clone()).await.unwrap_err();
+    assert_eq!(no_fence.code(), "unauthenticated", "{no_fence:?}");
+    revoke(&hub, false);
+    let stale = ua_tools::people::scope_ui_session(
+        Some(sess.fence()),
+        hub.state.registry.call(&hub.state.hub, &who, "agent_token_revoke", args.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code(), "unauthenticated", "{stale:?}");
+    assert_eq!((statuses(), events()), ("active,active".to_string(), 0));
+
+    // A live session revokes it over HTTP, and only it.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/tools/agent_token_revoke")
+        .header(header::HOST, "127.0.0.1:8765")
+        .header(header::COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(args.to_string()))
+        .unwrap();
+    assert_eq!(hub.send(req).await.status(), axum::http::StatusCode::OK);
+    assert_eq!((statuses(), events()), ("revoked,active".to_string(), 1));
+}
+
 /// Regression for #2909 (CTO c521, part 2): `record_consent` binds new OAuth
 /// grants to the immutable `approved_by_user_id`, surviving renames and
 /// same-second display-name hand-offs, while legacy (`approved_by_user_id IS

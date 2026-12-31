@@ -1180,6 +1180,82 @@ fn token_issue_refuses_case_variant_human_and_revoke_handles_case_and_renamed_ag
     assert_eq!(ev["count"], 1);
 }
 
+/// `ua token revoke-id` ends one token of an agent that holds two; the
+/// label-wide `ua token revoke` still ends the rest.
+#[test]
+fn token_revoke_id_ends_one_token_and_revoke_still_ends_the_rest() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    let workspace = root.path().join("work");
+    let run = |args: &[&str]| {
+        let out = ua_cmd(&home).args(args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let init = ua_cmd(root.path())
+        .args([
+            "init",
+            "--home",
+            home.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init stderr={}", String::from_utf8_lossy(&init.stderr));
+    for _ in 0..2 {
+        let (ok, _, err) = run(&["token", "issue", "builder-1"]);
+        assert!(ok, "stderr={err}");
+    }
+    let rows = || -> Vec<(i64, String)> {
+        let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT id, status FROM agent_tokens ORDER BY id").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let events = || -> Vec<(String, Value)> {
+        let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT originator, payload FROM event_log WHERE channel = 'agent.token.revoked' ORDER BY seq",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .map(|(by, payload)| (by, serde_json::from_str(&payload).unwrap()))
+            .collect()
+    };
+    let (first, second) = (rows()[0].0, rows()[1].0);
+
+    let (ok, out, err) = run(&["token", "revoke-id", &first.to_string()]);
+    assert!(ok && out.contains(&format!("revoked token {first}")), "stdout={out} stderr={err}");
+    assert_eq!(rows(), [(first, "revoked".to_string()), (second, "active".to_string())]);
+    let recorded = events();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    let (by, event) = &recorded[0];
+    assert_eq!(by, "cli");
+    assert_eq!(event["token_ids"], serde_json::json!([first]));
+    assert_eq!(event["agent"], "builder-1");
+
+    // Again, and for an id no token has: nothing changes, nothing is recorded.
+    for id in [first, 9_999] {
+        let (ok, out, err) = run(&["token", "revoke-id", &id.to_string()]);
+        assert!(ok && out.contains("nothing changed"), "stdout={out} stderr={err}");
+    }
+    for bad in ["0", "builder-1"] {
+        assert!(!run(&["token", "revoke-id", bad]).0, "{bad} is not a token id");
+    }
+    assert_eq!(events().len(), 1);
+
+    let (ok, out, err) = run(&["token", "revoke", "builder-1"]);
+    assert!(ok && out.contains("revoked 1 token(s)"), "stdout={out} stderr={err}");
+    assert!(rows().iter().all(|(_, s)| s == "revoked"), "{:?}", rows());
+}
+
 /// §10 row 12: Backup and restore of a two-organization store preserves both
 /// organizations, verifies the hash-chained ledger, and passes `ua doctor`.
 #[test]

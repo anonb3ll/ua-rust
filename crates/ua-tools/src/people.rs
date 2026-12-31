@@ -64,7 +64,7 @@ pub fn resolve_person_profile_for(hub: &Hub, org_id: &str, user_id: &str) -> ua_
 }
 
 /// A verified Control Center browser session carried into tool execution so
-/// credential-issuing writes (`agent_token_issue`, `agent_token_rotate`)
+/// credential writes (`agent_token_issue`, `agent_token_rotate`, `agent_token_revoke`)
 /// re-check that the session is still live inside the committing write
 /// transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -60,6 +60,34 @@ pub fn latest_active_token_id_for_agent(c: &Connection, org: &str, agent_id: &st
     .optional()?)
 }
 
+/// Who a managed token revoked by [`revoke_active_token`] belonged to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedToken {
+    /// The label the token row recorded when it was issued.
+    pub agent_label: String,
+    /// The agent id the token is bound to; `None` for a legacy unbound row.
+    pub agent_id: Option<String>,
+}
+
+/// Mark the one managed token `token_id` of organization `org` revoked at
+/// `at`, if it is active and unexpired then. `None` when nothing changed: the
+/// id is unknown, another organization's, or no longer active.
+pub fn revoke_active_token(
+    c: &Connection,
+    org: &str,
+    token_id: i64,
+    at: &str,
+) -> UaResult<Option<RevokedToken>> {
+    Ok(c.query_row(
+        "UPDATE agent_tokens SET status = 'revoked', revoked_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'active' AND (expires_at IS NULL OR expires_at > ?3) \
+         RETURNING agent_label, agent_id",
+        params![org, token_id, at],
+        |r| Ok(RevokedToken { agent_label: r.get(0)?, agent_id: r.get(1)? }),
+    )
+    .optional()?)
+}
+
 /// Every managed token bound to agent `agent_id` in organization `org`,
 /// optionally filtered by `status`, newest first, regardless of the label
 /// recorded at issuance (so `agent_token_list` by a renamed agent's current

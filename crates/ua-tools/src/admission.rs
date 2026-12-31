@@ -228,6 +228,7 @@ const CONTROLS: &[Listed] = &[
     tool("approval_resolve"),
     tool("approval_pass_revoke"),
     tool("policy_authorization_revoke"),
+    tool("agent_token_revoke"),
     tool("delegate_cancel"),
     tool("dispatch_cancel"),
     tool("dispatch_retry_cancellation"),
@@ -596,6 +597,7 @@ mod tests {
             "approval_pending" | "system_doctor" => (operation, json!({})),
             "approval_resolve" => (operation, json!({ "id": 9, "decision": "deny", "reason": "x" })),
             "approval_pass_revoke" => (operation, json!({ "pass_id": 9 })),
+            "agent_token_revoke" => (operation, json!({ "token_id": 9 })),
             "policy_authorization_revoke" | "delegate_cancel" => (operation, json!({ "id": 9 })),
             "dispatch_cancel" | "dispatch_retry_cancellation" | "dispatch_confirm_cancellation" => {
                 (operation, json!({ "run_id": "run-9" }))

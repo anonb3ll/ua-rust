@@ -41,8 +41,8 @@ Options:
 - `--operator <LABEL>`: initial human identity recorded in `human_identities`
   and `[profiles]` (`operator` by default). The allow-list `operator` profile
   permits governed human-only agent token management (`agent_token_issue`,
-  `agent_token_rotate`, `agent_token_list`), approvals, and secrets without
-  directly granting agent execution tools (`fs_*`, `run_cmd`, `git_*`). Note
+  `agent_token_rotate`, `agent_token_revoke`, `agent_token_list`), approvals,
+  and secrets without directly granting agent execution tools (`fs_*`, `run_cmd`, `git_*`). Note
   that minting a bearer token for an agent identity can still authenticate as
   that agent and reach its configured profile's tools; `agent_token_issue` and
   `agent_token_rotate` refuse configured human labels.
@@ -777,7 +777,8 @@ store, read-only and before it applies any schema part:
 
 - `ua serve`, even with `--allow-newer-schema`;
 - `ua mcp`, `ua call` and `ua tools`;
-- `ua token issue` and `ua token revoke`, `ua login-link` and `ua login-revoke`;
+- `ua token issue`, `ua token revoke` and `ua token revoke-id`,
+  `ua login-link` and `ua login-revoke`;
 - `ua init` (with or without `--agent`), `ua evidence` and
   `ua import python-hub`.
 
@@ -962,9 +963,9 @@ counts. It works while `ua serve` runs; each revoked session ends on its next
 request and never becomes valid again. Revocation is atomic with respect to
 in-flight credential writes: a login link, passkey sign-in, organization
 switch, passkey registration, OAuth consent, or cookie-authenticated agent
-token issue/rotation (`agent_token_issue`, `agent_token_rotate`) re-checks its
-link, ceremony, passkey, or session inside the transaction that writes the new
-credential, so one that was checked before the revocation and writes after it
+token issue/rotation/revocation (`agent_token_issue`, `agent_token_rotate`,
+`agent_token_revoke`) re-checks its link, ceremony, passkey, or session inside
+the transaction that writes the new credential or ends the old one, so one that was checked before the revocation and writes after it
 is refused. Other non-credential tool calls a session already authorized can
 still complete; when that matters, remove the person's hub authority and
 restart first, as above. With `--oauth-grants`, `ua login-revoke` also revokes
@@ -977,7 +978,8 @@ predating bootstrap) is left live and reported explicitly in CLI output and the
 `agent.ui.credentials_revoked` event for manual review so another person's
 grant is never revoked. Without `--oauth-grants`, approved OAuth
 grants stay live until revoked. Agent tokens already issued before revocation
-stay live until `ua token revoke <label>`. Without
+stay live until `ua token revoke <label>`, or `ua token revoke-id <token-id>`
+for one of them. Without
 `--passkeys` a person who is no longer a hub owner can still sign in with a
 passkey, as a member. Keep the
 printed user id: it is how you restore the person later.
