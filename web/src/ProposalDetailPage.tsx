@@ -1094,6 +1094,10 @@ function PlanStartPreviewPanel({
             Review every agent, folder, time limit, and full prompt below. Confirming approves the
             tasks and one start per item; any change before you confirm cancels the decision.
           </p>
+          <p className="mt-1 text-xs text-muted">
+            The folder is where a run starts, not a limit on what it can reach. What else it can
+            read or change depends on the agent&apos;s own settings on that computer.
+          </p>
         </div>
         <button type="button" className="btn" disabled={flow.confirming} onClick={onCancel}>
           Cancel

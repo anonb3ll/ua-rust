@@ -46,6 +46,19 @@ most 10 starts. A start is valid 8 hours by default, 24 at most, and never
 longer than `approval_pass_ttl_hours`. Every result comes back to the owner
 for review (`review_on_finish`).
 
+### The folder is not a limit
+
+The folder in a preview is where the run starts. The hub does not confine the
+run to it: the worker runs with the rights of the account its node runs under,
+and what it may read, change or execute elsewhere is decided by the backend's
+own sandbox and permission settings on that computer. Some backends can leave
+their sandbox without asking a person, and a run in a git worktree may be able
+to reach the git data its repository shares with other worktrees.
+
+Approve a start only if you would accept that agent, on that computer, working
+from that prompt. To limit a run to its folder, confine it on the node, for
+example with a separate account or an operating-system sandbox.
+
 ## Starting
 
 The lead gets one message from `hub-plans` naming the plan and the tasks it
