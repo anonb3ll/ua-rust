@@ -212,6 +212,8 @@ export interface JoinedAgent {
   claimedTasks: CompactTaskRow[];
   /** Claimed `doing` tasks not already linked on one of this agent's open sessions. */
   extraClaimedTasks: CompactTaskRow[];
+  /** Unclaimed `open` tasks assigned to this agent via `next_owner` (waiting for claim). */
+  assignedTasks: CompactTaskRow[];
   questions: OpenQuestionRow[];
   approvals: ApprovalListRow[];
   lastResult: AgentLastResult | null;
@@ -247,6 +249,10 @@ export interface JoinedAgentsBoard {
   sessionsFailed: boolean;
   /** True when `task_list(status="doing")` failed. */
   doingTasksFailed: boolean;
+  /** True when `task_list(status="open")` failed. */
+  openTasksFailed: boolean;
+  /** True when `task_list(status="open")` came back truncated. */
+  openTasksTruncated: boolean;
 }
 
 export const agentsKeys = {
@@ -1204,6 +1210,7 @@ function summarySortRank(state: AgentSummaryState): number {
 export function buildAgentsBoard(
   data: AgentsBoardData,
   doneTasksPanel?: PanelResult<CompactTaskListResponse>,
+  openTasksPanel?: PanelResult<CompactTaskListResponse>,
 ): JoinedAgentsBoard {
   const failedPanels: PanelWarning[] = [];
   const truncatedPanels: PanelWarning[] = [];
@@ -1219,6 +1226,9 @@ export function buildAgentsBoard(
   checkPanel("approvals", "pending approvals", data.approvals);
   checkPanel("runs", "recent runs", data.runs);
   checkPanel("doingTasks", "active tasks", data.doingTasks);
+  if (openTasksPanel) {
+    checkPanel("openTasks", "assigned open tasks", openTasksPanel);
+  }
   if (doneTasksPanel) {
     checkPanel("doneTasks", "completed tasks", doneTasksPanel);
   }
@@ -1254,6 +1264,18 @@ export function buildAgentsBoard(
       key: "doingTasks",
       label: "active tasks",
       message: "active tasks list was truncated; some agents may hold additional claimed tasks",
+    });
+  }
+  const openTasksFailed = openTasksPanel ? !openTasksPanel.ok : false;
+  const openTasksTruncated = Boolean(
+    openTasksPanel?.ok && isTruthy(openTasksPanel.data.truncated),
+  );
+  if (openTasksTruncated) {
+    truncatedPanels.push({
+      key: "openTasks",
+      label: "assigned open tasks",
+      message:
+        "open tasks list was truncated; some assigned tasks waiting for a claim may not be shown",
     });
   }
   const doneTasksTruncated = Boolean(
@@ -1326,13 +1348,39 @@ export function buildAgentsBoard(
   }
 
   const doingByAgent = new Map<string, CompactTaskRow[]>();
+  const claimedTaskIdsGlobal = new Set<number>();
   if (data.doingTasks.ok) {
     for (const t of data.doingTasks.data.tasks ?? []) {
+      const tid = parseTaskId(t.id);
+      if (tid !== null) claimedTaskIdsGlobal.add(tid);
       const agent = asText(t.claimed_by).trim();
       if (!agent) continue;
       const list = doingByAgent.get(agent) ?? [];
       list.push(t);
       doingByAgent.set(agent, list);
+    }
+  }
+
+  const assignedByAgent = new Map<string, CompactTaskRow[]>();
+  if (openTasksPanel?.ok) {
+    const seenAssignedByAgent = new Map<string, Set<string>>();
+    for (const t of openTasksPanel.data.tasks ?? []) {
+      const nextOwner = asText(t.next_owner).trim();
+      if (!nextOwner) continue;
+      // Only unclaimed open tasks appear as "assigned, waiting for claim".
+      if (asText(t.claimed_by).trim() !== "") continue;
+      const statusLower = asText(t.status).trim().toLowerCase();
+      if (statusLower !== "" && statusLower !== "open") continue;
+      const tid = parseTaskId(t.id);
+      if (tid !== null && claimedTaskIdsGlobal.has(tid)) continue;
+      const key = tid !== null ? String(tid) : String(t.id);
+      const seen = seenAssignedByAgent.get(nextOwner) ?? new Set<string>();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      seenAssignedByAgent.set(nextOwner, seen);
+      const list = assignedByAgent.get(nextOwner) ?? [];
+      list.push(t);
+      assignedByAgent.set(nextOwner, list);
     }
   }
 
@@ -1414,6 +1462,7 @@ export function buildAgentsBoard(
     ...questionsByAgent.keys(),
     ...approvalsByAgent.keys(),
     ...doingByAgent.keys(),
+    ...assignedByAgent.keys(),
     ...liveDispatchRunsByAgent.keys(),
   ]);
 
@@ -1433,6 +1482,10 @@ export function buildAgentsBoard(
       if (tid !== null) sessionTaskIds.add(tid);
     }
     const extraClaimedTasks = claimedTasks.filter((t) => {
+      const tid = parseTaskId(t.id);
+      return tid === null || !sessionTaskIds.has(tid);
+    });
+    const assignedTasks = (assignedByAgent.get(label) ?? []).filter((t) => {
       const tid = parseTaskId(t.id);
       return tid === null || !sessionTaskIds.has(tid);
     });
@@ -1505,6 +1558,7 @@ export function buildAgentsBoard(
       sessions,
       claimedTasks,
       extraClaimedTasks,
+      assignedTasks,
       questions,
       approvals,
       lastResult,
@@ -1516,7 +1570,13 @@ export function buildAgentsBoard(
     };
 
     const hasAnyWait = questions.length > 0 || approvals.length > 0;
-    if (isOffline && !holdsWork && !hasAnyWait && startability.state !== "startable") {
+    if (
+      isOffline &&
+      !holdsWork &&
+      assignedTasks.length === 0 &&
+      !hasAnyWait &&
+      startability.state !== "startable"
+    ) {
       offline.push(joined);
     } else {
       active.push(joined);
@@ -1547,6 +1607,8 @@ export function buildAgentsBoard(
     rosterFailed: !data.agents.ok,
     sessionsFailed: !data.sessions.ok,
     doingTasksFailed: !data.doingTasks.ok,
+    openTasksFailed,
+    openTasksTruncated,
   };
 }
 

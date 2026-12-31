@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { agentsKeys } from "./agents";
 import { approvalKeys, resetApprovalsCache } from "./approvals";
 import { needsYouKey } from "./needsYou";
+import { proposalKeys } from "./proposals";
 import { taskKeys } from "./tasks";
 
 export type LiveState = "connecting" | "live" | "offline" | "signed-out";
@@ -172,6 +173,11 @@ export function connectAgentsLive(client: QueryClient, onState: (s: LiveState) =
     },
     { channels: QUEUE_TASK_CHANNELS, queryKey: agentsKeys.board(), settleMs: QUEUE_TASK_SETTLE_MS },
     {
+      channels: QUEUE_TASK_CHANNELS,
+      queryKey: agentsKeys.openTasks(),
+      settleMs: QUEUE_TASK_SETTLE_MS,
+    },
+    {
       channels: ["agent.task.completed"],
       queryKey: agentsKeys.doneTasks(),
       settleMs: QUEUE_TASK_SETTLE_MS,
@@ -207,8 +213,33 @@ export function useNeedsYouLive(client: QueryClient): LiveState {
   return state;
 }
 
+/** Live stream for one proposed plan detail page (`#3495`): refreshes on plan & start events. */
+export function connectProposalLive(
+  client: QueryClient,
+  proposalId: string,
+  onState: (s: LiveState) => void,
+): () => void {
+  const trimmed = proposalId.trim();
+  const refreshes: Refresh[] = [
+    { channels: PROPOSAL_CHANNELS, queryKey: proposalKeys.detail(trimmed) },
+  ];
+  const channels = PROPOSAL_CHANNELS.join(",");
+  return connectStream(`/api/events/stream?channels=${channels}`, refreshes, client, onState);
+}
+
 export function useAgentsLive(client: QueryClient): LiveState {
   const [state, setState] = useState<LiveState>("connecting");
   useEffect(() => connectAgentsLive(client, setState), [client]);
+  return state;
+}
+
+export function useProposalLive(client: QueryClient, proposalId: string): LiveState {
+  const [state, setState] = useState<LiveState>("connecting");
+  useEffect(() => {
+    const trimmed = proposalId.trim();
+    if (!trimmed) return;
+    setState("connecting");
+    return connectProposalLive(client, trimmed, setState);
+  }, [client, proposalId]);
   return state;
 }

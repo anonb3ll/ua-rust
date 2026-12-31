@@ -4,6 +4,7 @@ import { type FormEvent, useRef, useState } from "react";
 import { getStartAccess } from "./agents";
 import { ApiError, fetchSession } from "./api";
 import { parseCanonicalPositiveInt } from "./coord";
+import { type LiveState, useProposalLive } from "./live";
 import { needsYouKey } from "./needsYou";
 import { Problem } from "./Problem";
 import {
@@ -36,6 +37,13 @@ import {
 } from "./proposals";
 import { PRIORITIES, PRIORITY_LABEL, taskKeys } from "./tasks";
 import { timeAgo } from "./time";
+
+const LIVE_LABEL: Record<LiveState, string> = {
+  connecting: "Connecting…",
+  live: "Live",
+  offline: "Not live. Reload to reconnect.",
+  "signed-out": "Signed out",
+};
 
 function Words({ children }: { children: string }) {
   return <bdi className="break-words">{children}</bdi>;
@@ -71,6 +79,7 @@ interface StartFlowState {
 export function ProposalDetailPage({ id }: { id: string }) {
   const client = useQueryClient();
   const trimmed = id.trim();
+  const live = useProposalLive(client, trimmed);
   const detail = useQuery(workProposalDetailQuery(trimmed));
   const sessionQuery = useQuery({
     queryKey: ["session"],
@@ -319,14 +328,24 @@ export function ProposalDetailPage({ id }: { id: string }) {
         <Link to="/plans" className="text-sm">
           ← Plans
         </Link>
-        <button
-          type="button"
-          className="btn"
-          disabled={detail.isFetching}
-          onClick={() => void detail.refetch()}
-        >
-          {detail.isFetching ? "Refreshing…" : "Refresh"}
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <span
+            role="status"
+            className={`text-sm ${
+              live === "live" ? "text-ok" : live === "connecting" ? "text-muted" : "text-warn"
+            }`}
+          >
+            {LIVE_LABEL[live]}
+          </span>
+          <button
+            type="button"
+            className="btn"
+            disabled={detail.isFetching}
+            onClick={() => void detail.refetch()}
+          >
+            {detail.isFetching ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
       </div>
 
       {detail.isError && <ProposalError error={detail.error} />}

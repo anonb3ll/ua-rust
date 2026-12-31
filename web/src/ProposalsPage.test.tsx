@@ -1079,3 +1079,86 @@ it("discards the open start preview when the item edit form is modified after Sa
     starts: { expected_preview_sha256: "sha-8h-v1", valid_hours: 8 },
   });
 });
+
+it("refreshes the proposal detail page live when a start_spent event arrives (#3495)", async () => {
+  class FakeProposalEventSource extends EventTarget {
+    static readonly CLOSED = 2;
+    static instances: FakeProposalEventSource[] = [];
+    readonly url: string;
+    readyState = 0;
+    onopen: ((ev: Event) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    closed = false;
+
+    constructor(url: string) {
+      super();
+      this.url = url;
+      FakeProposalEventSource.instances.push(this);
+    }
+
+    emitOpen() {
+      this.readyState = 1;
+      this.onopen?.(new Event("open"));
+    }
+
+    emitChannel(channel: string) {
+      this.dispatchEvent(new MessageEvent(channel, { data: "{}" }));
+    }
+
+    close() {
+      this.closed = true;
+      this.readyState = FakeProposalEventSource.CLOSED;
+    }
+  }
+
+  vi.stubGlobal("EventSource", FakeProposalEventSource);
+  currentProposal = sampleProposal({
+    status: "approved",
+    items: [{ ...sampleProposal().items[0]!, status: "approved", task_id: 500 }],
+    starts: [
+      {
+        index: 0,
+        task_id: 500,
+        approval_id: 77,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "active",
+        state_reason: null,
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+    ],
+  });
+
+  openApp(`/ui/app/plans/${PID}`);
+  const startsSection = await screen.findByRole("region", { name: "Approved starts (1)" });
+  expect(within(startsSection).getByText("active")).toBeTruthy();
+  expect(FakeProposalEventSource.instances).toHaveLength(1);
+  const src = FakeProposalEventSource.instances[0]!;
+  expect(src.url).toContain("agent.work_proposal.start_spent");
+
+  src.emitOpen();
+  expect(await screen.findByText("Live")).toBeTruthy();
+
+  // Simulate the lead spending the start, then hub emitting start_spent.
+  currentProposal = {
+    ...currentProposal,
+    starts: [
+      {
+        ...currentProposal.starts![0]!,
+        state: "spent",
+        run_id: "run-live-9",
+      },
+    ],
+  };
+  src.emitChannel("agent.work_proposal.start_spent");
+
+  // Debounced live refresh updates the start row to spent + run link without clicking Refresh.
+  expect(
+    await within(startsSection).findByText("spent", {}, { timeout: 4000 }),
+  ).toBeTruthy();
+  expect(
+    within(startsSection).getByRole("link", { name: /run-live-9/ }).getAttribute("href"),
+  ).toBe("/ui/app/runs/run-live-9");
+});
