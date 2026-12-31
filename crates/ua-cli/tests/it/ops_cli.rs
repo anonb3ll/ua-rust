@@ -1256,6 +1256,111 @@ fn token_revoke_id_ends_one_token_and_revoke_still_ends_the_rest() {
     assert!(rows().iter().all(|(_, s)| s == "revoked"), "{:?}", rows());
 }
 
+/// `ua token issue --ttl-days` stores one expiry, prints it with the id on
+/// stderr and stops authenticating once it has passed. Without the option the
+/// command does what it did before.
+#[test]
+fn token_issue_with_ttl_days_expires_and_reports_the_stored_id_and_expiry() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    let workspace = root.path().join("work");
+    let run = |args: &[&str]| {
+        let out = ua_cmd(&home).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let init = ua_cmd(root.path())
+        .args(["init", "--home", home.to_str().unwrap(), "--workspace", workspace.to_str().unwrap()])
+        .args(["--operator", "alice", "--agent", "builder-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init stderr={}", String::from_utf8_lossy(&init.stderr));
+
+    let db = || rusqlite::Connection::open(home.join("ua.db")).unwrap();
+    type Row = (i64, String, String, String, Option<String>, Option<String>);
+    let rows = || -> Vec<Row> {
+        db().prepare(
+            "SELECT id, agent_label, token_hash, issued_at, expires_at, note FROM agent_tokens ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let events = || -> Vec<String> {
+        db().prepare("SELECT payload FROM event_log WHERE channel = 'agent.token.issued' ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let reserved = ua_tools::families::agents::Reserved::of(&ua_core::Config::for_home(&home));
+    let signs_in = |token: &str| {
+        ua_tools::families::tokens::resolve_managed_token(&db(), &reserved, token).unwrap().map(|s| s.label)
+    };
+    // The token `ua init` issues has no expiry and its event names no id.
+    assert_eq!((rows().len(), rows()[0].4.clone()), (1, None));
+    assert_eq!(events(), [r#"{"agent":"builder-1"}"#]);
+
+    // Without the option: the same text, row and event as before it existed.
+    let (ok, plain, err) = run(&["token", "issue", "builder-2", "--note", "laptop"]);
+    assert!(ok, "stderr={err}");
+    assert_eq!(err, "Token for builder-2 (shown once; store it in the agent's secret store):\n");
+    let plain = plain.strip_suffix('\n').unwrap();
+    assert!(plain.starts_with("ua_") && plain.len() == 67 && !plain.contains(char::is_whitespace));
+    let row = rows().pop().unwrap();
+    assert_eq!((row.1.as_str(), row.4, row.5.as_deref()), ("builder-2", None, Some("laptop")));
+    assert_eq!(events().last().unwrap(), r#"{"agent":"builder-2"}"#);
+
+    // With it: only the token on stdout, one line with the stored id and expiry on stderr.
+    let (ok, token, err) = run(&["token", "issue", "builder-2", "--ttl-days", "2"]);
+    assert!(ok, "stderr={err}");
+    let token = token.strip_suffix('\n').unwrap();
+    assert!(token.starts_with("ua_") && token.len() == 67 && !token.contains(char::is_whitespace));
+    let (id, label, hash, issued, expires, _) = rows().pop().unwrap();
+    let expires = expires.expect("the expiry is stored");
+    assert_eq!(label, "builder-2");
+    assert_eq!(err, format!("token_id={id} expires_at={expires}\n"));
+    let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_second();
+    let lifetime = at(&expires) - at(&issued);
+    assert!((2 * 86_400 - 60..=2 * 86_400).contains(&lifetime), "{issued} to {expires}");
+    let event: Value = serde_json::from_str(events().last().unwrap()).unwrap();
+    assert_eq!(event, json!({ "agent": "builder-2", "token_id": id }));
+    let all_events: Vec<String> = db()
+        .prepare("SELECT payload FROM event_log")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(all_events.iter().all(|e| !e.contains(token) && !e.contains(&hash)));
+
+    // It works until its expiry passes; the token without one keeps working.
+    assert_eq!(signs_in(token).as_deref(), Some("builder-2"));
+    db().execute("UPDATE agent_tokens SET expires_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1", [id])
+        .unwrap();
+    assert_eq!(signs_in(token), None);
+    assert_eq!(signs_in(plain).as_deref(), Some("builder-2"));
+
+    // Refused: no days, a date past the calendar, a value that is no count,
+    // and a person's label without a terminal. No row and no event is written.
+    let before = (rows(), events());
+    for (label, days, why) in [
+        ("builder-2", "0", "ttl_days must be positive"),
+        ("builder-2", "4294967295", "not in the required range"),
+        ("builder-2", "4294967296", "--ttl-days"),
+        ("builder-2", "soon", "--ttl-days"),
+        ("alice", "1", "interactive terminal"),
+        ("ALICE", "1", "interactive terminal"),
+    ] {
+        let (ok, out, err) = run(&["token", "issue", label, "--ttl-days", days]);
+        assert!(!ok && out.is_empty(), "{label} {days}: stdout={out}");
+        assert!(err.contains(why), "{label} {days}: stderr={err}");
+    }
+    assert_eq!((rows(), events()), before);
+}
+
 /// §10 row 12: Backup and restore of a two-organization store preserves both
 /// organizations, verifies the hash-chained ledger, and passes `ua doctor`.
 #[test]

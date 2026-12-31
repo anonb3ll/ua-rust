@@ -173,6 +173,10 @@ enum TokenCmd {
         label: String,
         #[arg(long)]
         note: Option<String>,
+        /// Days until the token expires. The token's id and expiry are then
+        /// printed on stderr. Omit for a token that does not expire.
+        #[arg(long)]
+        ttl_days: Option<u32>,
     },
     /// Revoke every active token of an identity.
     Revoke { label: String },
@@ -192,6 +196,7 @@ pub(crate) fn load_config(explicit: Option<&std::path::Path>) -> anyhow::Result<
     }
 }
 
+/// Issue a token that does not expire and return its value.
 pub(crate) fn issue_agent_token(
     cfg: &Config,
     hub: &Hub,
@@ -199,10 +204,31 @@ pub(crate) fn issue_agent_token(
     note: Option<&str>,
     by: &str,
 ) -> anyhow::Result<String> {
+    Ok(mint_agent_token(cfg, hub, label, note, None, by)?.value)
+}
+
+/// A token [`mint_agent_token`] stored. `value` is shown once and kept nowhere.
+struct MintedToken {
+    value: String,
+    id: i64,
+    /// `expires_at` as the row holds it.
+    expires_at: Option<String>,
+}
+
+/// Issue a token that expires after `ttl_days`, or never when it is `None`.
+fn mint_agent_token(
+    cfg: &Config,
+    hub: &Hub,
+    label: &str,
+    note: Option<&str>,
+    ttl_days: Option<u32>,
+    by: &str,
+) -> anyhow::Result<MintedToken> {
     let label = label.trim();
     if label.is_empty() {
         anyhow::bail!("agent label must not be empty");
     }
+    let expires_at = ua_tools::families::tokens::expires_at(ttl_days)?;
     // A token for a human identity grants approval rights over HTTP;
     // mint one only on an operator's explicit confirmation (matched
     // case-insensitively, matching the rest of the label namespace).
@@ -213,11 +239,11 @@ pub(crate) fn issue_agent_token(
     }
     let mut raw = [0u8; 32];
     rand::rng().fill_bytes(&mut raw);
-    let token = format!("ua_{}", hex::encode(raw));
-    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let value = format!("ua_{}", hex::encode(raw));
+    let hash = hex::encode(Sha256::digest(value.as_bytes()));
     let now = ua_core::time::now();
     let reserved = ua_tools::families::agents::Reserved::of(hub.cfg());
-    hub.db().write(|tx| {
+    let id = hub.db().write(|tx| {
         // The CLI runs on the hub host and issues default-organization
         // tokens; whether another organization holds the same label is
         // nothing to this one.
@@ -229,22 +255,24 @@ pub(crate) fn issue_agent_token(
         }
         ua_tools::families::agents::require_new_label_clean(tx, &reserved, ua_core::DEFAULT_ORG, label)?;
         tx.execute(
-            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
-             VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![label, hash, now, by, note, ua_core::DEFAULT_ORG],
+            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at, issued_by, note) \
+             VALUES (?7, ?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![label, hash, now, expires_at, by, note, ua_core::DEFAULT_ORG],
         )?;
+        let id = tx.last_insert_rowid();
+        // Only a token that expires has its id in the event, as
+        // `agent_token_issue` records it.
+        let mut event = serde_json::json!({ "agent": label });
+        if expires_at.is_some() {
+            event["token_id"] = id.into();
+        }
         ua_store::ledger::append(
             tx,
-            ua_store::EventInput::new(
-                ua_core::DEFAULT_ORG,
-                "agent.token.issued",
-                serde_json::json!({ "agent": label }),
-            )
-            .by(by),
+            ua_store::EventInput::new(ua_core::DEFAULT_ORG, "agent.token.issued", event).by(by),
         )?;
-        Ok(())
+        Ok(id)
     })?;
-    Ok(token)
+    Ok(MintedToken { value, id, expires_at })
 }
 
 /// The caller for a local CLI invocation.
@@ -1089,13 +1117,18 @@ async fn run_cmd(
                             }
                         }
                         Cmd::Token { cmd } => match cmd {
-                            TokenCmd::Issue { label, note } => {
+                            TokenCmd::Issue { label, note, ttl_days } => {
                                 let label = label.trim();
-                                let token = issue_agent_token(&cfg, &hub, label, note.as_deref(), "cli")?;
-                                eprintln!(
-                                    "Token for {label} (shown once; store it in the agent's secret store):"
-                                );
-                                println!("{token}");
+                                let token =
+                                    mint_agent_token(&cfg, &hub, label, note.as_deref(), ttl_days, "cli")?;
+                                // Scripts read this line: keep it one line, id then expiry.
+                                match &token.expires_at {
+                                    Some(at) => eprintln!("token_id={} expires_at={at}", token.id),
+                                    None => eprintln!(
+                                        "Token for {label} (shown once; store it in the agent's secret store):"
+                                    ),
+                                }
+                                println!("{}", token.value);
                             }
                             TokenCmd::RevokeId { token_id } => {
                                 let revoked = hub.db().write(|tx| {
