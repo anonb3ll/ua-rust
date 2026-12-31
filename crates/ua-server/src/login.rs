@@ -1616,6 +1616,8 @@ fn session_profile_capabilities(hub: &ua_tools::Hub, caller: &ua_core::Caller) -
                 "message_send": true,
                 "task_review_accept": true,
                 "task_review_send_back": true,
+                "approval_resolve": true,
+                "work_proposal_decide": true,
             }),
         );
     }
@@ -1635,6 +1637,12 @@ fn session_profile_capabilities(hub: &ua_tools::Hub, caller: &ua_core::Caller) -
                         && resolved.allows_action("coordination_manage", "task_review_accept", universe),
                     "task_review_send_back": can_update
                         && resolved.allows_action("coordination_manage", "task_review_send_back", universe),
+                    "approval_resolve": resolved.allows_tool("approval_resolve"),
+                    "work_proposal_decide": resolved.allows_action(
+                        "coordination_manage",
+                        "work_proposal_decide",
+                        universe,
+                    ),
                 }),
             )
         }
@@ -1649,6 +1657,8 @@ fn session_profile_capabilities(hub: &ua_tools::Hub, caller: &ua_core::Caller) -
                 "message_send": false,
                 "task_review_accept": false,
                 "task_review_send_back": false,
+                "approval_resolve": false,
+                "work_proposal_decide": false,
             }),
         ),
     }
@@ -1688,6 +1698,7 @@ async fn api_session(
         v["hub_owner"] = json!(s.hub_owner);
         v["owner_dispatch_self_approve_enabled"] =
             json!(state.hub.cfg().approval_owner_dispatch_self_approve_enabled);
+        v["plan_start_approval_enabled"] = json!(state.hub.cfg().plan_start_approval_enabled);
         let user_id = s.user_id.clone();
         let orgs: Vec<Value> = state
             .hub

@@ -1,24 +1,37 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import { getStartAccess } from "./agents";
 import { ApiError, fetchSession } from "./api";
+import { parseCanonicalPositiveInt } from "./coord";
 import { needsYouKey } from "./needsYou";
 import { Problem } from "./Problem";
 import {
   buildProposalItemEdits,
   buildStartFromPlanSearch,
+  DEFAULT_PLAN_START_HOURS,
   decideWorkProposal,
   draftFromProposalItem,
   formatTimeoutLimit,
+  getPlanStartAccess,
   getProposalDecideAccess,
+  MAX_PLAN_START_HOURS,
+  MAX_PLAN_STARTS,
+  MAX_STOP_REASON_LEN,
+  type PlanStartAccess,
+  type PlanStartPreview,
+  type PlanStartRow,
+  previewWorkProposalStarts,
   PROPOSAL_BACKENDS,
   type ProposalDecisionInput,
   type ProposalItem,
   type ProposalItemEditDraft,
   proposalKeys,
   proposalStatusLabel,
+  stopWorkProposalStarts,
   type WorkProposalDetail,
+  type WorkProposalGetResponse,
+  type WorkProposalStartsStopResponse,
   workProposalDetailQuery,
 } from "./proposals";
 import { PRIORITIES, PRIORITY_LABEL, taskKeys } from "./tasks";
@@ -35,6 +48,26 @@ function itemStatusChip(status: string): string {
   return "chip";
 }
 
+function planStartChip(state: string): string {
+  if (state === "active") return "chip chip-ok";
+  if (state === "spent") return "chip chip-warn";
+  if (state === "stopped" || state === "void") return "chip chip-bad";
+  return "chip";
+}
+
+interface StartFlowState {
+  decisions: ProposalDecisionInput[];
+  label: string;
+  validHoursText: string;
+  validHours: number;
+  loading: boolean;
+  preview: PlanStartPreview | null;
+  error: Error | null;
+  hoursError: string | null;
+  changedNotice: string | null;
+  confirming: boolean;
+}
+
 export function ProposalDetailPage({ id }: { id: string }) {
   const client = useQueryClient();
   const trimmed = id.trim();
@@ -48,8 +81,13 @@ export function ProposalDetailPage({ id }: { id: string }) {
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [confirmRejectAll, setConfirmRejectAll] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [startFlow, setStartFlow] = useState<StartFlowState | null>(null);
+  const [startConflictError, setStartConflictError] = useState<Error | null>(null);
+  const [stopReceipt, setStopReceipt] = useState<WorkProposalStartsStopResponse | null>(null);
+  const previewSeqRef = useRef(0);
 
   const decideAccess = getProposalDecideAccess(sessionQuery.data);
+  const planStartAccess = getPlanStartAccess(sessionQuery.data);
   const startAccess = getStartAccess(sessionQuery.data);
 
   const decide = useMutation({
@@ -57,10 +95,12 @@ export function ProposalDetailPage({ id }: { id: string }) {
       decideWorkProposal(trimmed, vars.decisions),
     onMutate: () => {
       setNotice(null);
+      setStartConflictError(null);
     },
     onSuccess: (res, vars) => {
       setEditingIndex(null);
       setConfirmRejectAll(false);
+      setStartFlow(null);
       const decidedIndexes = new Set(vars.decisions.map((d) => d.index));
       const approvedTasks = res.proposal.items
         .filter((it) => decidedIndexes.has(it.index) && it.status === "approved" && it.task_id != null)
@@ -75,7 +115,10 @@ export function ProposalDetailPage({ id }: { id: string }) {
       } else if (rejectedCount > 0) {
         setNotice({
           ok: true,
-          text: rejectedCount === 1 ? "Rejected 1 task from this plan." : `Rejected ${rejectedCount} tasks from this plan.`,
+          text:
+            rejectedCount === 1
+              ? "Rejected 1 task from this plan."
+              : `Rejected ${rejectedCount} tasks from this plan.`,
         });
       } else {
         setNotice({ ok: true, text: `${vars.label} saved.` });
@@ -85,24 +128,190 @@ export function ProposalDetailPage({ id }: { id: string }) {
       void client.invalidateQueries({ queryKey: needsYouKey });
       void client.invalidateQueries({ queryKey: taskKeys.all });
     },
-    onError: () => {
-      // Refresh after a conflict (e.g. decided elsewhere or withdrawn) so the
-      // page never keeps showing settled items as pending with live buttons.
-      setEditingIndex(null);
-      setConfirmRejectAll(false);
+    onError: (err) => {
+      // Keep the edit form open on invalid-input refusals (400/403/etc.) so
+      // typed edits are never lost. Close and refresh only on a 409 conflict
+      // (for example, decided elsewhere or withdrawn).
+      if (err instanceof ApiError && err.status === 409) {
+        setEditingIndex(null);
+        setConfirmRejectAll(false);
+        setStartFlow(null);
+        void client.invalidateQueries({ queryKey: proposalKeys.detail(trimmed) });
+        void client.invalidateQueries({ queryKey: proposalKeys.all });
+        void client.invalidateQueries({ queryKey: needsYouKey });
+      }
+    },
+  });
+
+  const stopStarts = useMutation({
+    mutationFn: (reason?: string) => stopWorkProposalStarts(trimmed, reason),
+    onMutate: () => {
+      setNotice(null);
+      setStopReceipt(null);
+    },
+    onSuccess: (res) => {
+      setStopReceipt(res);
+      client.setQueryData<WorkProposalGetResponse>(proposalKeys.detail(trimmed), (old) =>
+        old?.proposal ? { proposal: { ...old.proposal, starts: res.starts } } : old,
+      );
       void client.invalidateQueries({ queryKey: proposalKeys.detail(trimmed) });
       void client.invalidateQueries({ queryKey: proposalKeys.all });
       void client.invalidateQueries({ queryKey: needsYouKey });
     },
   });
 
+  function loadStartPreview(
+    decisions: ProposalDecisionInput[],
+    label: string,
+    hours: number,
+    changedNotice: string | null,
+    keepEditOpen: boolean,
+  ) {
+    const seq = ++previewSeqRef.current;
+    setNotice(null);
+    setStartConflictError(null);
+    setConfirmRejectAll(false);
+    if (!keepEditOpen) setEditingIndex(null);
+    decide.reset();
+    setStartFlow({
+      decisions,
+      label,
+      validHoursText: String(hours),
+      validHours: hours,
+      loading: true,
+      preview: null,
+      error: null,
+      hoursError: null,
+      changedNotice,
+      confirming: false,
+    });
+    void previewWorkProposalStarts(trimmed, decisions, hours).then(
+      (res) => {
+        if (seq !== previewSeqRef.current) return;
+        setStartFlow((cur) =>
+          cur
+            ? {
+                ...cur,
+                loading: false,
+                preview: res.preview,
+                validHours: res.preview.valid_hours,
+                validHoursText: String(res.preview.valid_hours),
+                error: null,
+              }
+            : null,
+        );
+      },
+      (err: unknown) => {
+        if (seq !== previewSeqRef.current) return;
+        const asError = err instanceof Error ? err : new Error(String(err));
+        setStartFlow((cur) => (cur ? { ...cur, loading: false, preview: null, error: asError } : null));
+        if (asError instanceof ApiError && asError.status === 409) {
+          void client.invalidateQueries({ queryKey: proposalKeys.detail(trimmed) });
+          void client.invalidateQueries({ queryKey: proposalKeys.all });
+          void client.invalidateQueries({ queryKey: needsYouKey });
+        }
+      },
+    );
+  }
+
+  function handleChangeStartHours(text: string) {
+    setStartFlow((cur) => (cur ? { ...cur, validHoursText: text, hoursError: null } : null));
+  }
+
+  function handleApplyStartHours(e: FormEvent) {
+    e.preventDefault();
+    if (!startFlow) return;
+    const parsed = parseCanonicalPositiveInt(startFlow.validHoursText);
+    if (parsed === null || parsed > MAX_PLAN_START_HOURS) {
+      setStartFlow((cur) =>
+        cur
+          ? {
+              ...cur,
+              hoursError: `Valid hours must be a whole number between 1 and ${MAX_PLAN_START_HOURS}.`,
+            }
+          : null,
+      );
+      return;
+    }
+    loadStartPreview(startFlow.decisions, startFlow.label, parsed, null, editingIndex !== null);
+  }
+
+  function handleConfirmStartFlow() {
+    if (!startFlow || !startFlow.preview || startFlow.loading || startFlow.confirming) return;
+    const { decisions, label, preview } = startFlow;
+    const hours = preview.valid_hours;
+    const seq = ++previewSeqRef.current;
+    setStartFlow((cur) => (cur ? { ...cur, confirming: true, error: null, changedNotice: null } : null));
+    void decideWorkProposal(trimmed, decisions, {
+      expected_preview_sha256: preview.preview_sha256,
+      valid_hours: hours,
+    }).then(
+      (res) => {
+        if (seq !== previewSeqRef.current) return;
+        setStartFlow(null);
+        setEditingIndex(null);
+        setConfirmRejectAll(false);
+        const decidedIndexes = new Set(decisions.map((d) => d.index));
+        const approvedTasks = res.proposal.items
+          .filter((it) => decidedIndexes.has(it.index) && it.status === "approved" && it.task_id != null)
+          .map((it) => `#${it.task_id}`);
+        const startCount = preview.starts.length;
+        const tasksText =
+          approvedTasks.length === 1
+            ? `task ${approvedTasks[0]}`
+            : `${approvedTasks.length} tasks (${approvedTasks.join(", ")})`;
+        const startsText = startCount === 1 ? "1 approved start" : `${startCount} approved starts`;
+        setNotice({
+          ok: true,
+          text: `Approved and created ${tasksText} with ${startsText} (valid ${hours} h). Lead ${preview.lead} may start each once.`,
+        });
+        client.setQueryData(proposalKeys.detail(trimmed), { proposal: res.proposal });
+        void client.invalidateQueries({ queryKey: proposalKeys.all });
+        void client.invalidateQueries({ queryKey: needsYouKey });
+        void client.invalidateQueries({ queryKey: taskKeys.all });
+      },
+      (err: unknown) => {
+        if (seq !== previewSeqRef.current) return;
+        const asError = err instanceof Error ? err : new Error(String(err));
+        if (asError instanceof ApiError && asError.reasonCode === "plan_start_preview_changed") {
+          void client.invalidateQueries({ queryKey: proposalKeys.detail(trimmed) });
+          loadStartPreview(
+            decisions,
+            label,
+            hours,
+            "What would start changed since this preview was generated — nothing was approved. Review the updated preview below and confirm again.",
+            editingIndex !== null,
+          );
+          return;
+        }
+        if (asError instanceof ApiError && asError.status === 409) {
+          setStartFlow(null);
+          setEditingIndex(null);
+          setConfirmRejectAll(false);
+          setStartConflictError(asError);
+          void client.invalidateQueries({ queryKey: proposalKeys.detail(trimmed) });
+          void client.invalidateQueries({ queryKey: proposalKeys.all });
+          void client.invalidateQueries({ queryKey: needsYouKey });
+          return;
+        }
+        setStartFlow((cur) => (cur ? { ...cur, confirming: false, error: asError } : null));
+      },
+    );
+  }
+
+  function handleCancelStartFlow() {
+    previewSeqRef.current += 1;
+    setStartFlow(null);
+  }
+
   const proposal = detail.data?.proposal ?? null;
   const items = proposal?.items ?? [];
   const pendingItems = items.filter((it) => it.status === "pending");
+  const pendingPlannedItems = pendingItems.filter((it) => it.planned_run != null);
   const approvingCount = items.filter((it) => it.status === "approving").length;
   const approvedCount = items.filter((it) => it.status === "approved").length;
   const rejectedCount = items.filter((it) => it.status === "rejected").length;
-  const busy = decide.isPending;
+  const busy = decide.isPending || stopStarts.isPending || Boolean(startFlow?.confirming);
 
   return (
     <>
@@ -138,24 +347,50 @@ export function ProposalDetailPage({ id }: { id: string }) {
         <ProposalBody
           proposal={proposal}
           pendingItems={pendingItems}
+          pendingPlannedItems={pendingPlannedItems}
           approvingCount={approvingCount}
           approvedCount={approvedCount}
           rejectedCount={rejectedCount}
           decideAccess={decideAccess}
+          planStartAccess={planStartAccess}
           startAccess={startAccess}
           busy={busy}
           notice={notice}
-          decideError={decide.error}
+          decideError={decide.error ?? startConflictError}
           editingIndex={editingIndex}
           confirmRejectAll={confirmRejectAll}
+          startFlow={startFlow}
+          stopPending={stopStarts.isPending}
+          stopError={stopStarts.error}
+          stopReceipt={stopReceipt}
           onEditOpen={(idx) => {
             setEditingIndex(idx);
             setConfirmRejectAll(false);
+            handleCancelStartFlow();
             decide.reset();
+            setStartConflictError(null);
           }}
           onEditCancel={() => setEditingIndex(null)}
           onConfirmRejectAllChange={setConfirmRejectAll}
           onDecide={(decisions, label) => decide.mutate({ decisions, label })}
+          onOpenStartPreview={(decisions, label, keepEditOpen) =>
+            loadStartPreview(decisions, label, DEFAULT_PLAN_START_HOURS, null, keepEditOpen)
+          }
+          onChangeStartHours={handleChangeStartHours}
+          onApplyStartHours={handleApplyStartHours}
+          onRefreshStartPreview={() => {
+            if (!startFlow) return;
+            loadStartPreview(
+              startFlow.decisions,
+              startFlow.label,
+              startFlow.validHours,
+              null,
+              editingIndex !== null,
+            );
+          }}
+          onConfirmStartFlow={handleConfirmStartFlow}
+          onCancelStartFlow={handleCancelStartFlow}
+          onStopStarts={(reason) => stopStarts.mutate(reason)}
         />
       ) : null}
     </>
@@ -196,39 +431,73 @@ function ProposalError({ error }: { error: Error }) {
 function ProposalBody({
   proposal,
   pendingItems,
+  pendingPlannedItems,
   approvingCount,
   approvedCount,
   rejectedCount,
   decideAccess,
+  planStartAccess,
   startAccess,
   busy,
   notice,
   decideError,
   editingIndex,
   confirmRejectAll,
+  startFlow,
+  stopPending,
+  stopError,
+  stopReceipt,
   onEditOpen,
   onEditCancel,
   onConfirmRejectAllChange,
   onDecide,
+  onOpenStartPreview,
+  onChangeStartHours,
+  onApplyStartHours,
+  onRefreshStartPreview,
+  onConfirmStartFlow,
+  onCancelStartFlow,
+  onStopStarts,
 }: {
   proposal: WorkProposalDetail;
   pendingItems: ProposalItem[];
+  pendingPlannedItems: ProposalItem[];
   approvingCount: number;
   approvedCount: number;
   rejectedCount: number;
   decideAccess: ReturnType<typeof getProposalDecideAccess>;
+  planStartAccess: PlanStartAccess;
   startAccess: ReturnType<typeof getStartAccess>;
   busy: boolean;
   notice: { ok: boolean; text: string } | null;
   decideError: Error | null;
   editingIndex: number | null;
   confirmRejectAll: boolean;
+  startFlow: StartFlowState | null;
+  stopPending: boolean;
+  stopError: Error | null;
+  stopReceipt: WorkProposalStartsStopResponse | null;
   onEditOpen: (index: number) => void;
   onEditCancel: () => void;
   onConfirmRejectAllChange: (v: boolean) => void;
   onDecide: (decisions: ProposalDecisionInput[], label: string) => void;
+  onOpenStartPreview: (
+    decisions: ProposalDecisionInput[],
+    label: string,
+    keepEditOpen: boolean,
+  ) => void;
+  onChangeStartHours: (text: string) => void;
+  onApplyStartHours: (e: FormEvent) => void;
+  onRefreshStartPreview: () => void;
+  onConfirmStartFlow: () => void;
+  onCancelStartFlow: () => void;
+  onStopStarts: (reason?: string) => void;
 }) {
   const canDecide = decideAccess.allowed && !busy;
+  const canPlanStart = planStartAccess.visible && planStartAccess.allowed && !busy;
+  const tooManyForBatchStart = pendingPlannedItems.length > MAX_PLAN_STARTS;
+  const starts = proposal.starts ?? [];
+  const unpaidWithoutPlanned = pendingItems.length - pendingPlannedItems.length;
 
   return (
     <>
@@ -284,9 +553,20 @@ function ProposalBody({
         role="note"
         className="mt-4 rounded-lg border border-line bg-surface px-4 py-3 text-sm"
       >
-        <strong>Approving creates tasks only — nothing starts automatically.</strong>{" "}
-        After approving, use each task&apos;s <strong>Start this task</strong> link to review and
-        approve its Start preview, or open the task in Work.
+        {planStartAccess.visible ? (
+          <>
+            <strong>Approve creates tasks only — nothing starts automatically.</strong>{" "}
+            Choose <strong>Approve and start</strong> to preview the exact agent, folder, time
+            limit, and full prompt for each planned run before allowing the plan&apos;s lead to
+            start each once.
+          </>
+        ) : (
+          <>
+            <strong>Approving creates tasks only — nothing starts automatically.</strong>{" "}
+            After approving, use each task&apos;s <strong>Start this task</strong> link to review
+            and approve its Start preview, or open the task in Work.
+          </>
+        )}
       </div>
 
       {!decideAccess.loading && !decideAccess.allowed && decideAccess.message && (
@@ -294,6 +574,15 @@ function ProposalBody({
           {decideAccess.message}
         </p>
       )}
+
+      {decideAccess.allowed &&
+        planStartAccess.visible &&
+        !planStartAccess.allowed &&
+        planStartAccess.message && (
+          <p role="alert" className="mt-4 rounded-lg border border-warn bg-surface px-4 py-3 text-sm text-warn">
+            {planStartAccess.message}
+          </p>
+        )}
 
       {notice && (
         <p role="status" className={`mt-4 text-sm ${notice.ok ? "text-ok" : "text-warn"}`}>
@@ -308,56 +597,116 @@ function ProposalBody({
       )}
 
       {pendingItems.length > 0 && (
-        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface p-3">
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!canDecide}
-            onClick={() =>
-              onDecide(
-                pendingItems.map((it) => ({ index: it.index, approve: true })),
-                `Approve all (${pendingItems.length})`,
-              )
-            }
-          >
-            {busy ? "Saving…" : `Approve all pending (${pendingItems.length})`}
-          </button>
-          {!confirmRejectAll ? (
+        <div className="mt-4 grid gap-2 rounded-lg border border-line bg-surface p-3">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="btn"
+              className="btn btn-primary"
               disabled={!canDecide}
-              onClick={() => onConfirmRejectAllChange(true)}
+              onClick={() =>
+                onDecide(
+                  pendingItems.map((it) => ({ index: it.index, approve: true })),
+                  `Approve all (${pendingItems.length})`,
+                )
+              }
             >
-              Reject all pending ({pendingItems.length})
+              {busy ? "Saving…" : `Approve all pending (${pendingItems.length})`}
             </button>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="text-warn">Reject all {pendingItems.length} pending tasks?</span>
+            {planStartAccess.visible && pendingPlannedItems.length > 0 && (
               <button
                 type="button"
-                className="btn btn-danger"
-                disabled={!canDecide}
+                className="btn btn-primary"
+                disabled={!canPlanStart || tooManyForBatchStart}
                 onClick={() =>
-                  onDecide(
-                    pendingItems.map((it) => ({ index: it.index, approve: false })),
-                    `Reject all (${pendingItems.length})`,
+                  onOpenStartPreview(
+                    pendingPlannedItems.map((it) => ({ index: it.index, approve: true })),
+                    `Approve and start (${pendingPlannedItems.length})`,
+                    false,
                   )
                 }
               >
-                Confirm reject all
+                {`Approve and start (${pendingPlannedItems.length})`}
               </button>
+            )}
+            {!confirmRejectAll ? (
               <button
                 type="button"
                 className="btn"
-                disabled={busy}
-                onClick={() => onConfirmRejectAllChange(false)}
+                disabled={!canDecide}
+                onClick={() => onConfirmRejectAllChange(true)}
               >
-                Cancel
+                Reject all pending ({pendingItems.length})
               </button>
-            </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-warn">Reject all {pendingItems.length} pending tasks?</span>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!canDecide}
+                  onClick={() =>
+                    onDecide(
+                      pendingItems.map((it) => ({ index: it.index, approve: false })),
+                      `Reject all (${pendingItems.length})`,
+                    )
+                  }
+                >
+                  Confirm reject all
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => onConfirmRejectAllChange(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+          {planStartAccess.visible && tooManyForBatchStart && (
+            <p className="m-0 text-xs text-muted">
+              One decision can approve at most {MAX_PLAN_STARTS} starts. Approve items individually
+              using each item&apos;s Approve &amp; start button.
+            </p>
           )}
+          {planStartAccess.visible &&
+            pendingPlannedItems.length > 0 &&
+            !tooManyForBatchStart &&
+            unpaidWithoutPlanned > 0 && (
+              <p className="m-0 text-xs text-muted">
+                Approve and start covers the {pendingPlannedItems.length} pending{" "}
+                {pendingPlannedItems.length === 1 ? "item" : "items"} with a planned run;{" "}
+                {unpaidWithoutPlanned} {unpaidWithoutPlanned === 1 ? "item" : "items"} without a
+                planned run stay pending so you can approve or reject{" "}
+                {unpaidWithoutPlanned === 1 ? "it" : "them"} separately.
+              </p>
+            )}
         </div>
+      )}
+
+      {startFlow && (
+        <PlanStartPreviewPanel
+          flow={startFlow}
+          canConfirm={canPlanStart}
+          onChangeHours={onChangeStartHours}
+          onApplyHours={onApplyStartHours}
+          onRefresh={onRefreshStartPreview}
+          onConfirm={onConfirmStartFlow}
+          onCancel={onCancelStartFlow}
+        />
+      )}
+
+      {(starts.length > 0 || stopReceipt) && (
+        <PlanStartsSection
+          starts={starts}
+          items={proposal.items}
+          canStop={decideAccess.allowed && !busy}
+          stopPending={stopPending}
+          stopError={stopError}
+          stopReceipt={stopReceipt}
+          onStopStarts={onStopStarts}
+        />
       )}
 
       <section aria-labelledby="proposal-items-h" className="mt-5">
@@ -370,6 +719,8 @@ function ProposalBody({
               <ProposalItemCard
                 item={item}
                 canDecide={canDecide}
+                planStartAccess={planStartAccess}
+                canPlanStart={canPlanStart}
                 busy={busy}
                 startAccess={startAccess}
                 isEditing={editingIndex === item.index}
@@ -378,10 +729,24 @@ function ProposalBody({
                 onApprove={() =>
                   onDecide([{ index: item.index, approve: true }], `Approve item #${item.index + 1}`)
                 }
+                onApproveAndStart={() =>
+                  onOpenStartPreview(
+                    [{ index: item.index, approve: true }],
+                    `Approve and start item #${item.index + 1}`,
+                    false,
+                  )
+                }
                 onApproveWithEdits={(edits) =>
                   onDecide(
                     [{ index: item.index, approve: true, edits }],
                     `Edit and approve item #${item.index + 1}`,
+                  )
+                }
+                onPreviewEditsAndStart={(edits) =>
+                  onOpenStartPreview(
+                    [{ index: item.index, approve: true, edits }],
+                    `Edit, approve and start item #${item.index + 1}`,
+                    true,
                   )
                 }
                 onReject={() =>
@@ -396,27 +761,420 @@ function ProposalBody({
   );
 }
 
+function PlanStartPreviewPanel({
+  flow,
+  canConfirm,
+  onChangeHours,
+  onApplyHours,
+  onRefresh,
+  onConfirm,
+  onCancel,
+}: {
+  flow: StartFlowState;
+  canConfirm: boolean;
+  onChangeHours: (text: string) => void;
+  onApplyHours: (e: FormEvent) => void;
+  onRefresh: () => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const preview = flow.preview;
+
+  return (
+    <section
+      aria-label="Approve and start preview"
+      className="mt-4 grid gap-3 rounded-lg border border-warn bg-surface p-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold">Approve and start preview</h2>
+          <p className="mt-1 text-xs text-muted">
+            Review every agent, folder, time limit, and full prompt below. Confirming approves the
+            tasks and one start per item; any change before you confirm cancels the decision.
+          </p>
+        </div>
+        <button type="button" className="btn" disabled={flow.confirming} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+
+      <form onSubmit={onApplyHours} className="flex flex-wrap items-end gap-2 text-sm">
+        <label className="grid gap-1">
+          <span className="text-xs text-muted">Valid for (hours, 1-{MAX_PLAN_START_HOURS})</span>
+          <input
+            type="text"
+            inputMode="numeric"
+            className="field w-28"
+            value={flow.validHoursText}
+            disabled={flow.loading || flow.confirming}
+            onChange={(e) => onChangeHours(e.target.value)}
+          />
+        </label>
+        <button
+          type="submit"
+          className="btn"
+          disabled={flow.loading || flow.confirming}
+        >
+          Update preview
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={flow.loading || flow.confirming}
+          onClick={onRefresh}
+        >
+          Refresh preview
+        </button>
+      </form>
+
+      {flow.hoursError && (
+        <p role="alert" className="m-0 text-xs text-danger">
+          {flow.hoursError}
+        </p>
+      )}
+
+      {flow.changedNotice && (
+        <p role="alert" className="m-0 rounded-md border border-warn bg-bg px-3 py-2 text-sm text-warn">
+          {flow.changedNotice}
+        </p>
+      )}
+
+      {flow.loading && (
+        <p role="status" className="m-0 text-sm text-muted">
+          Loading start preview from the hub…
+        </p>
+      )}
+
+      {flow.error && <Problem error={flow.error} />}
+
+      {preview && (
+        <>
+          <dl className="grid grid-cols-1 gap-x-4 gap-y-1 rounded-md border border-line bg-bg px-3 py-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <dt className="inline text-muted">Lead agent: </dt>
+              <dd className="inline font-medium">
+                <Words>{preview.lead}</Words>
+              </dd>
+            </div>
+            <div>
+              <dt className="inline text-muted">Valid for: </dt>
+              <dd className="inline font-medium">{preview.valid_hours} h</dd>
+            </div>
+            <div>
+              <dt className="inline text-muted">Max live runs: </dt>
+              <dd className="inline font-medium">{preview.max_live_per_plan}</dd>
+            </div>
+            <div>
+              <dt className="inline text-muted">Review: </dt>
+              <dd className="inline">
+                <Words>{preview.review}</Words>
+              </dd>
+            </div>
+            <div className="sm:col-span-2 lg:col-span-4">
+              <dt className="inline text-muted">Preview SHA-256: </dt>
+              <dd className="inline font-mono break-all">{preview.preview_sha256}</dd>
+            </div>
+          </dl>
+
+          <ol className="grid gap-3 list-none p-0 m-0">
+            {preview.starts.map((s) => (
+              <li
+                key={s.index}
+                className="grid gap-2 rounded-md border border-line bg-bg p-3 text-sm"
+              >
+                <div className="font-semibold">
+                  <span className="mr-2 font-mono text-xs text-muted">#{s.index + 1}</span>
+                  <Words>{s.title}</Words>
+                </div>
+                <dl className="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                  <div>
+                    <dt className="inline text-muted">Agent: </dt>
+                    <dd className="inline font-medium">
+                      <Words>{s.agent}</Words>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="inline text-muted">Computer: </dt>
+                    <dd className="inline font-medium">
+                      <Words>{s.node}</Words>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="inline text-muted">Backend: </dt>
+                    <dd className="inline font-mono">{s.backend}</dd>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <dt className="inline text-muted">Folder: </dt>
+                    <dd className="inline font-mono break-all">
+                      <Words>{s.cwd}</Words>
+                    </dd>
+                    {s.cwd_realpath && s.cwd_realpath !== s.cwd && (
+                      <span className="ml-1 text-muted">
+                        (resolved: <span className="font-mono"><Words>{s.cwd_realpath}</Words></span>)
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    <dt className="inline text-muted">Time limit: </dt>
+                    <dd className="inline">{formatTimeoutLimit(s.timeout_s)}</dd>
+                  </div>
+                </dl>
+                <div>
+                  <p className="m-0 mb-1 text-xs font-medium text-muted">Full prompt</p>
+                  <pre className="m-0 max-h-64 overflow-auto rounded border border-line bg-surface p-2 font-mono text-xs whitespace-pre-wrap break-words">
+                    {s.prompt}
+                  </pre>
+                </div>
+              </li>
+            ))}
+          </ol>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!canConfirm || flow.loading || flow.confirming}
+              onClick={onConfirm}
+            >
+              {flow.confirming ? "Approving…" : "Confirm approve and start"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={flow.confirming}
+              onClick={onCancel}
+            >
+              Cancel
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function PlanStartsSection({
+  starts,
+  items,
+  canStop,
+  stopPending,
+  stopError,
+  stopReceipt,
+  onStopStarts,
+}: {
+  starts: PlanStartRow[];
+  items: ProposalItem[];
+  canStop: boolean;
+  stopPending: boolean;
+  stopError: Error | null;
+  stopReceipt: WorkProposalStartsStopResponse | null;
+  onStopStarts: (reason?: string) => void;
+}) {
+  const [confirmingStop, setConfirmingStop] = useState(false);
+  const [reason, setReason] = useState("");
+  const hasStoppable = starts.some((s) => s.state === "active" || s.state === "spent");
+  const itemByIndex = new Map(items.map((it) => [it.index, it]));
+
+  function handleStopSubmit(e: FormEvent) {
+    e.preventDefault();
+    onStopStarts(reason.trim() || undefined);
+    setConfirmingStop(false);
+    setReason("");
+  }
+
+  return (
+    <section
+      aria-labelledby="proposal-starts-h"
+      className="mt-5 grid gap-3 rounded-lg border border-line bg-surface p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 id="proposal-starts-h" className="text-base font-semibold">
+            Approved starts ({starts.length})
+          </h2>
+          <p className="mt-0.5 text-xs text-muted">
+            One-shot starts approved with this plan. Stopping revokes unspent starts and cancels
+            queued runs; work a node has already started is stopped via dispatch cancel.
+          </p>
+        </div>
+        {hasStoppable && !confirmingStop && (
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={!canStop || stopPending}
+            onClick={() => setConfirmingStop(true)}
+          >
+            {stopPending ? "Stopping…" : "Stop starts"}
+          </button>
+        )}
+      </div>
+
+      {confirmingStop && (
+        <form
+          aria-label="Confirm stop starts"
+          onSubmit={handleStopSubmit}
+          className="grid gap-2 rounded-md border border-warn bg-bg p-3 text-sm"
+        >
+          <label className="grid gap-1">
+            <span className="text-xs text-muted">
+              Reason (optional, up to {MAX_STOP_REASON_LEN} characters)
+            </span>
+            <input
+              type="text"
+              className="field"
+              maxLength={MAX_STOP_REASON_LEN}
+              placeholder="Why these starts are being stopped"
+              value={reason}
+              disabled={stopPending}
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="submit" className="btn btn-danger" disabled={!canStop || stopPending}>
+              {stopPending ? "Stopping…" : "Confirm stop starts"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={stopPending}
+              onClick={() => setConfirmingStop(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {stopError && <Problem error={stopError} />}
+
+      {stopReceipt && (
+        <div role="status" className="grid gap-2 rounded-md border border-line bg-bg p-3 text-sm">
+          <p className="m-0">
+            <strong>Stop starts complete:</strong>{" "}
+            {stopReceipt.stopped_tasks.length === 0 && stopReceipt.cancelled.length === 0
+              ? "No unspent starts or queued runs remained to stop."
+              : `${stopReceipt.stopped_tasks.length} unspent ${
+                  stopReceipt.stopped_tasks.length === 1 ? "start" : "starts"
+                } revoked, ${stopReceipt.cancelled.length} queued ${
+                  stopReceipt.cancelled.length === 1 ? "run" : "runs"
+                } cancelled.`}
+          </p>
+          {stopReceipt.running.length > 0 && (
+            <div role="alert" className="rounded border border-warn bg-surface p-2 text-xs text-warn">
+              <p className="m-0 font-semibold">
+                Already running on a node (not stopped by Stop starts):
+              </p>
+              <p className="m-0 mt-1">
+                Use the run page or the{" "}
+                <Link to="/agents" className="underline">
+                  Agents page
+                </Link>{" "}
+                to cancel already-running work (dispatch cancel).
+              </p>
+              <ul className="mt-1 mb-0 pl-4">
+                {stopReceipt.running.map((r) => (
+                  <li key={r.run_id}>
+                    Task #{r.task_id}:{" "}
+                    <Link to="/runs/$id" params={{ id: r.run_id }} className="font-mono underline">
+                      {r.run_id}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      <ul className="grid gap-2 list-none p-0 m-0">
+        {starts.map((s) => {
+          const item = itemByIndex.get(s.index);
+          const cwd = s.start_args?.node_cwd ?? item?.planned_run?.cwd ?? null;
+          const timeoutS = s.start_args?.node_timeout_s ?? item?.planned_run?.timeout_s ?? null;
+          return (
+            <li
+              key={`${s.index}-${s.approval_id}`}
+              className="grid gap-1 rounded-md border border-line bg-bg px-3 py-2 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={planStartChip(s.state)}>{s.state}</span>
+                  {s.state_reason && s.state_reason !== s.state && (
+                    <span className="text-muted">
+                      (<Words>{s.state_reason}</Words>)
+                    </span>
+                  )}
+                  <Link to="/work" search={{ task: s.task_id }} className="font-medium">
+                    Task #{s.task_id}
+                  </Link>
+                  <span className="text-muted">· item #{s.index + 1}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link to="/approvals/$id" params={{ id: String(s.approval_id) }}>
+                    Approval #{s.approval_id}
+                  </Link>
+                  {s.run_id && (
+                    <Link to="/runs/$id" params={{ id: s.run_id }} className="font-mono">
+                      Run {s.run_id}
+                    </Link>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-muted">
+                <span>
+                  Lead: <Words>{s.lead}</Words> → Agent: <Words>{s.agent}</Words> on{" "}
+                  <Words>{s.node}</Words>
+                </span>
+                {cwd && (
+                  <span>
+                    Folder: <span className="font-mono"><Words>{cwd}</Words></span>
+                  </span>
+                )}
+                {typeof timeoutS === "number" && <span>Time limit: {formatTimeoutLimit(timeoutS)}</span>}
+                <span>
+                  Expires:{" "}
+                  <time dateTime={s.expires_at} title={s.expires_at}>
+                    {s.expires_at}
+                  </time>
+                </span>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 function ProposalItemCard({
   item,
   canDecide,
+  planStartAccess,
+  canPlanStart,
   busy,
   startAccess,
   isEditing,
   onEditOpen,
   onEditCancel,
   onApprove,
+  onApproveAndStart,
   onApproveWithEdits,
+  onPreviewEditsAndStart,
   onReject,
 }: {
   item: ProposalItem;
   canDecide: boolean;
+  planStartAccess: PlanStartAccess;
+  canPlanStart: boolean;
   busy: boolean;
   startAccess: ReturnType<typeof getStartAccess>;
   isEditing: boolean;
   onEditOpen: () => void;
   onEditCancel: () => void;
   onApprove: () => void;
+  onApproveAndStart: () => void;
   onApproveWithEdits: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
+  onPreviewEditsAndStart: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
   onReject: () => void;
 }) {
   const pr = item.planned_run ?? null;
@@ -510,6 +1268,16 @@ function ProposalItemCard({
           <button type="button" className="btn btn-primary" disabled={!canDecide} onClick={onApprove}>
             Approve
           </button>
+          {planStartAccess.visible && pr && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!canPlanStart}
+              onClick={onApproveAndStart}
+            >
+              Approve &amp; start
+            </button>
+          )}
           <button type="button" className="btn" disabled={!canDecide} onClick={onEditOpen}>
             Edit
           </button>
@@ -524,8 +1292,11 @@ function ProposalItemCard({
           item={item}
           busy={busy}
           canDecide={canDecide}
+          showPlanStart={planStartAccess.visible}
+          canPlanStart={canPlanStart}
           onCancel={onEditCancel}
           onSubmit={onApproveWithEdits}
+          onPreviewStart={onPreviewEditsAndStart}
         />
       )}
 
@@ -570,14 +1341,20 @@ function ItemEditForm({
   item,
   busy,
   canDecide,
+  showPlanStart,
+  canPlanStart,
   onCancel,
   onSubmit,
+  onPreviewStart,
 }: {
   item: ProposalItem;
   busy: boolean;
   canDecide: boolean;
+  showPlanStart: boolean;
+  canPlanStart: boolean;
   onCancel: () => void;
   onSubmit: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
+  onPreviewStart: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
 }) {
   const [draft, setDraft] = useState<ProposalItemEditDraft>(() => draftFromProposalItem(item));
   const [error, setError] = useState<string | null>(null);
@@ -591,6 +1368,16 @@ function ItemEditForm({
     }
     setError(null);
     onSubmit(res.edits);
+  }
+
+  function handlePreviewStartClick() {
+    const res = buildProposalItemEdits(item, draft);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setError(null);
+    onPreviewStart(res.edits);
   }
 
   return (
@@ -719,6 +1506,16 @@ function ItemEditForm({
         <button type="submit" className="btn btn-primary" disabled={!canDecide}>
           {busy ? "Saving…" : "Save edits & approve"}
         </button>
+        {showPlanStart && draft.hasPlannedRun && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!canPlanStart}
+            onClick={handlePreviewStartClick}
+          >
+            Save edits &amp; preview start
+          </button>
+        )}
         <button type="button" className="btn" disabled={busy} onClick={onCancel}>
           Cancel
         </button>

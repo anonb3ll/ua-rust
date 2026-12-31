@@ -34,6 +34,8 @@ export interface SessionUiCapabilities {
   message_send?: boolean;
   task_review_accept?: boolean;
   task_review_send_back?: boolean;
+  approval_resolve?: boolean;
+  work_proposal_decide?: boolean;
 }
 
 export type UiCapabilityKey = keyof SessionUiCapabilities;
@@ -47,6 +49,7 @@ export interface Session {
   org_id?: string;
   hub_owner?: boolean;
   owner_dispatch_self_approve_enabled?: boolean;
+  plan_start_approval_enabled?: boolean;
   profile?: string;
   enforce_profile?: boolean;
   ui_capabilities?: SessionUiCapabilities;

@@ -78,12 +78,18 @@ let sessionBody: Record<string, unknown>;
 let currentProposal: WorkProposalDetail;
 let decideCalls: Array<Record<string, unknown>>;
 let decideAnswer: (params: Record<string, unknown>) => [number, unknown];
+let previewCalls: Array<Record<string, unknown>>;
+let previewAnswer: (params: Record<string, unknown>) => [number, unknown];
+let stopStartsCalls: Array<Record<string, unknown>>;
+let stopStartsAnswer: (params: Record<string, unknown>) => [number, unknown];
 let dispatchCalls: Array<Record<string, unknown>>;
 let approvalDetailBody: Record<string, unknown>;
 
 beforeEach(() => {
   localStorage.clear();
   decideCalls = [];
+  previewCalls = [];
+  stopStartsCalls = [];
   dispatchCalls = [];
   currentProposal = sampleProposal();
   sessionBody = {
@@ -95,8 +101,75 @@ beforeEach(() => {
     org_id: "default",
     hub_owner: true,
     owner_dispatch_self_approve_enabled: true,
+    plan_start_approval_enabled: false,
     profile: "coordinator",
     enforce_profile: true,
+    ui_capabilities: {
+      dispatch_task: true,
+      dispatch_cancel: true,
+      approval_resolve: true,
+      work_proposal_decide: true,
+    },
+  };
+  previewAnswer = (params) => {
+    const validHours = typeof params.valid_hours === "number" ? params.valid_hours : 8;
+    const decisions =
+      (params.decisions as Array<{ index: number; approve: boolean; edits?: Record<string, unknown> }>) ??
+      [];
+    const starts = decisions
+      .filter((d) => d.approve)
+      .map((d) => {
+        const it = currentProposal.items.find((x) => x.index === d.index)!;
+        const pr =
+          (d.edits?.planned_run as WorkProposalDetail["items"][number]["planned_run"]) ??
+          it.planned_run!;
+        return {
+          index: it.index,
+          title: typeof d.edits?.title === "string" ? d.edits.title : it.title,
+          agent: pr.agent,
+          node: pr.node,
+          backend: pr.backend,
+          cwd: pr.cwd,
+          cwd_realpath: pr.cwd,
+          timeout_s: pr.timeout_s,
+          contract_digest: it.contract_digest,
+          launch_digest: "c".repeat(64),
+          prompt: `Task #{task_id}: ${it.title}\nInspect <script>alert(2)</script> files.\nRun: {run_id}`,
+        };
+      });
+    return [
+      200,
+      {
+        preview: {
+          proposal_id: currentProposal.id,
+          lead: currentProposal.proposer,
+          approver: "owner-1",
+          valid_hours: validHours,
+          lease_seconds: 3600,
+          max_live_per_plan: 2,
+          review: "every result comes back to the approver",
+          preview_sha256: `sha-${validHours}h-v1`,
+          starts,
+        },
+      },
+    ];
+  };
+  stopStartsAnswer = () => {
+    const nextStarts = (currentProposal.starts ?? []).map((s) =>
+      s.state === "active" ? { ...s, state: "stopped", state_reason: "stopped" } : s,
+    );
+    currentProposal = { ...currentProposal, starts: nextStarts };
+    return [
+      200,
+      {
+        ok: true,
+        proposal_id: currentProposal.id,
+        stopped_tasks: [500],
+        cancelled: [],
+        running: [],
+        starts: nextStarts,
+      },
+    ];
   };
   decideAnswer = (params) => {
     const decisions = (params.decisions as Array<{ index: number; approve: boolean; edits?: Record<string, unknown> }>) ?? [];
@@ -205,6 +278,16 @@ beforeEach(() => {
       if (action === "work_proposal_decide") {
         decideCalls.push(params);
         const [status, body] = decideAnswer(params);
+        return Response.json(body, { status });
+      }
+      if (action === "work_proposal_start_preview") {
+        previewCalls.push(params);
+        const [status, body] = previewAnswer(params);
+        return Response.json(body, { status });
+      }
+      if (action === "work_proposal_starts_stop") {
+        stopStartsCalls.push(params);
+        const [status, body] = stopStartsAnswer(params);
         return Response.json(body, { status });
       }
       if (action === "needs_you") {
@@ -360,9 +443,19 @@ function openApp(initialPath: string) {
     path: "/approvals",
     component: () => <NeedsYouQueue pollMs={false} />,
   });
+  const approvalDetail = createRoute({
+    getParentRoute: () => root,
+    path: "/approvals/$id",
+    component: () => <div>Approval destination</div>,
+  });
+  const runDetail = createRoute({
+    getParentRoute: () => root,
+    path: "/runs/$id",
+    component: () => <div>Run destination</div>,
+  });
 
   const router = createRouter({
-    routeTree: root.addChildren([plans, planDetail, agents, work, approvals]),
+    routeTree: root.addChildren([plans, planDetail, agents, work, approvals, approvalDetail, runDetail]),
     basepath: "/ui/app",
     history: createMemoryHistory({ initialEntries: [initialPath] }),
   });
@@ -609,4 +702,312 @@ it("displays a proposal stuck in approving as 'approval did not finish' on Plans
 
   fireEvent.click(within(section).getByRole("link", { name: /Audit <script>alert\(1\)<\/script> frontend/ }));
   expect(await screen.findByText(/Approval did not finish for one or more items/)).toBeTruthy();
+});
+
+it("keeps the item edit form open with typed values on invalid-input refusal and closes it on conflict", async () => {
+  decideAnswer = () => [
+    400,
+    { message: "item 0 notes exceed the planned run prompt budget", reason_code: "invalid_argument" },
+  ];
+  openApp(`/ui/app/plans/${PID}`);
+  const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
+  fireEvent.click(within(item1).getByRole("button", { name: "Edit" }));
+  const editForm = screen.getByRole("form", { name: "Edit proposed task #1" });
+  const titleInput = within(editForm).getByLabelText("Task title") as HTMLInputElement;
+  fireEvent.change(titleInput, { target: { value: "Edited title kept after 400" } });
+  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & approve" }));
+
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("prompt budget");
+  // Form stays open with typed draft intact.
+  const stillOpen = screen.getByRole("form", { name: "Edit proposed task #1" });
+  expect((within(stillOpen).getByLabelText("Task title") as HTMLInputElement).value).toBe(
+    "Edited title kept after 400",
+  );
+
+  // Now simulate a 409 conflict: form closes and page refreshes to withdrawn.
+  decideAnswer = () => {
+    currentProposal = {
+      ...currentProposal,
+      status: "withdrawn",
+      items: currentProposal.items.map((it) => ({ ...it, status: "withdrawn" })),
+    };
+    return [409, { message: `work proposal ${PID} is withdrawn` }];
+  };
+  fireEvent.click(within(stillOpen).getByRole("button", { name: "Save edits & approve" }));
+  expect((await screen.findAllByText("withdrawn")).length).toBeGreaterThanOrEqual(2);
+  expect(screen.queryByRole("form", { name: "Edit proposed task #1" })).toBeNull();
+});
+
+it("hides Approve and start when plan_start_approval_enabled is false or absent", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: false };
+  openApp(`/ui/app/plans/${PID}`);
+  await screen.findByRole("button", { name: "Approve all pending (2)" });
+  expect(screen.queryByRole("button", { name: /Approve and start/i })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Approve & start/i })).toBeNull();
+
+  cleanup();
+  const { plan_start_approval_enabled: _omit, ...withoutFlag } = sessionBody;
+  sessionBody = withoutFlag;
+  openApp(`/ui/app/plans/${PID}`);
+  await screen.findByRole("button", { name: "Approve all pending (2)" });
+  expect(screen.queryByRole("button", { name: /Approve and start/i })).toBeNull();
+});
+
+it("previews full prompts and approves starts with expected_preview_sha256", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
+  decideAnswer = (params) => {
+    const nextItems = currentProposal.items.map((it) =>
+      it.index === 0
+        ? { ...it, status: "approved", decided_by: "owner-1", task_id: 500 }
+        : it,
+    );
+    currentProposal = {
+      ...currentProposal,
+      items: nextItems,
+      starts: [
+        {
+          index: 0,
+          task_id: 500,
+          approval_id: 77,
+          lead: "lead-1",
+          agent: "builder-1",
+          node: "workstation",
+          state: "active",
+          state_reason: null,
+          run_id: null,
+          expires_at: "2026-12-30T22:00:00Z",
+          start_args: {
+            task_id: 500,
+            agent: "builder-1",
+            node: "workstation",
+            backend: "agy",
+            node_cwd: "/srv/work/ua-rust",
+            node_timeout_s: 180,
+          },
+        },
+      ],
+    };
+    return [200, { ok: true, proposal: currentProposal, received_starts: params.starts }];
+  };
+
+  openApp(`/ui/app/plans/${PID}`);
+  const batchBtn = await screen.findByRole("button", { name: "Approve and start (1)" });
+  fireEvent.click(batchBtn);
+
+  const previewRegion = await screen.findByRole("region", { name: "Approve and start preview" });
+  expect(previewCalls).toHaveLength(1);
+  expect(previewCalls[0]).toEqual({
+    proposal_id: PID,
+    decisions: [{ index: 0, approve: true }],
+    valid_hours: 8,
+  });
+  expect(await within(previewRegion).findByText("sha-8h-v1")).toBeTruthy();
+  expect(within(previewRegion).getByText("builder-1")).toBeTruthy();
+  expect(within(previewRegion).getByText("/srv/work/ua-rust")).toBeTruthy();
+  expect(within(previewRegion).getByText("3 min (180 s)")).toBeTruthy();
+  expect(within(previewRegion).getByText(/Inspect <script>alert\(2\)<\/script> files\./)).toBeTruthy();
+  expect(document.querySelector("script")).toBeNull();
+
+  // Change valid hours to 4 and update preview before confirming.
+  fireEvent.change(within(previewRegion).getByLabelText("Valid for (hours, 1-24)"), {
+    target: { value: "4" },
+  });
+  fireEvent.click(within(previewRegion).getByRole("button", { name: "Update preview" }));
+  expect(await within(previewRegion).findByText("sha-4h-v1")).toBeTruthy();
+  expect(previewCalls).toHaveLength(2);
+  expect(previewCalls[1]).toEqual({
+    proposal_id: PID,
+    decisions: [{ index: 0, approve: true }],
+    valid_hours: 4,
+  });
+
+  // Confirm approve and start.
+  fireEvent.click(within(previewRegion).getByRole("button", { name: "Confirm approve and start" }));
+  expect(
+    await screen.findByText(/Approved and created task #500 with 1 approved start \(valid 4 h\)/),
+  ).toBeTruthy();
+  expect(decideCalls).toEqual([
+    {
+      proposal_id: PID,
+      decisions: [{ index: 0, approve: true }],
+      starts: { expected_preview_sha256: "sha-4h-v1", valid_hours: 4 },
+    },
+  ]);
+
+  const startsSection = await screen.findByRole("region", { name: "Approved starts (1)" });
+  expect(within(startsSection).getByText("active")).toBeTruthy();
+  expect(within(startsSection).getByRole("link", { name: "Approval #77" }).getAttribute("href")).toBe(
+    "/ui/app/approvals/77",
+  );
+});
+
+it("refreshes the preview and asks again without auto-confirming on plan_start_preview_changed", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
+  let previewRound = 0;
+  previewAnswer = () => {
+    previewRound += 1;
+    return [
+      200,
+      {
+        preview: {
+          proposal_id: PID,
+          lead: "lead-1",
+          approver: "owner-1",
+          valid_hours: 8,
+          lease_seconds: 3600,
+          max_live_per_plan: 2,
+          review: "every result comes back to the approver",
+          preview_sha256: `sha-round-${previewRound}`,
+          starts: [
+            {
+              index: 0,
+              title: "List large web/src files",
+              agent: "builder-1",
+              node: "workstation",
+              backend: "agy",
+              cwd: "/srv/work/ua-rust",
+              timeout_s: 180,
+              contract_digest: "a".repeat(64),
+              launch_digest: "c".repeat(64),
+              prompt: `Prompt round ${previewRound}`,
+            },
+          ],
+        },
+      },
+    ];
+  };
+  let attempt = 0;
+  decideAnswer = (params) => {
+    attempt += 1;
+    if (attempt === 1) {
+      return [
+        409,
+        {
+          reason_code: "plan_start_preview_changed",
+          message: "what would start is no longer what was shown",
+        },
+      ];
+    }
+    currentProposal = {
+      ...currentProposal,
+      items: currentProposal.items.map((it) =>
+        it.index === 0 ? { ...it, status: "approved", task_id: 500 } : it,
+      ),
+    };
+    return [200, { ok: true, proposal: currentProposal, starts: params.starts }];
+  };
+
+  openApp(`/ui/app/plans/${PID}`);
+  fireEvent.click(await screen.findByRole("button", { name: "Approve and start (1)" }));
+  const previewRegion = await screen.findByRole("region", { name: "Approve and start preview" });
+  expect(await within(previewRegion).findByText("sha-round-1")).toBeTruthy();
+
+  // First confirm hits plan_start_preview_changed -> loads round 2 and waits for a new click.
+  fireEvent.click(within(previewRegion).getByRole("button", { name: "Confirm approve and start" }));
+  expect(await within(previewRegion).findByText(/changed since this preview was generated/)).toBeTruthy();
+  expect(await within(previewRegion).findByText("sha-round-2")).toBeTruthy();
+  expect(within(previewRegion).getByText("Prompt round 2")).toBeTruthy();
+  expect(decideCalls).toHaveLength(1);
+
+  // Second explicit click confirms with the new digest.
+  fireEvent.click(within(previewRegion).getByRole("button", { name: "Confirm approve and start" }));
+  expect(await screen.findByText(/Approved and created task #500 with 1 approved start/)).toBeTruthy();
+  expect(decideCalls).toHaveLength(2);
+  expect(decideCalls[1]).toEqual({
+    proposal_id: PID,
+    decisions: [{ index: 0, approve: true }],
+    starts: { expected_preview_sha256: "sha-round-2", valid_hours: 8 },
+  });
+});
+
+it("stops starts even when plan_start_approval_enabled is off and names already-running runs", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: false };
+  currentProposal = sampleProposal({
+    status: "approved",
+    items: [
+      { ...sampleProposal().items[0]!, status: "approved", task_id: 500 },
+      { ...sampleProposal().items[1]!, status: "approved", task_id: 501 },
+    ],
+    starts: [
+      {
+        index: 0,
+        task_id: 500,
+        approval_id: 77,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "active",
+        state_reason: null,
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 1,
+        task_id: 501,
+        approval_id: 78,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "spent",
+        state_reason: null,
+        run_id: "run-live-1",
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+    ],
+  });
+  stopStartsAnswer = () => {
+    const nextStarts = [
+      { ...currentProposal.starts![0]!, state: "stopped", state_reason: "approval_revoked" },
+      currentProposal.starts![1]!,
+    ];
+    currentProposal = { ...currentProposal, starts: nextStarts };
+    return [
+      200,
+      {
+        ok: true,
+        proposal_id: PID,
+        stopped_tasks: [500],
+        cancelled: [{ task_id: 502, run_id: "run-queued-2" }],
+        running: [{ task_id: 501, run_id: "run-live-1" }],
+        starts: nextStarts,
+      },
+    ];
+  };
+
+  openApp(`/ui/app/plans/${PID}`);
+  const startsSection = await screen.findByRole("region", { name: "Approved starts (2)" });
+  fireEvent.click(within(startsSection).getByRole("button", { name: "Stop starts" }));
+  const confirmForm = within(startsSection).getByRole("form", { name: "Confirm stop starts" });
+  fireEvent.change(within(confirmForm).getByPlaceholderText("Why these starts are being stopped"), {
+    target: { value: "hold for review" },
+  });
+  fireEvent.click(within(confirmForm).getByRole("button", { name: "Confirm stop starts" }));
+
+  expect(await within(startsSection).findByText(/1 unspent start revoked, 1 queued run cancelled/)).toBeTruthy();
+  expect(stopStartsCalls).toEqual([{ proposal_id: PID, reason: "hold for review" }]);
+  expect(within(startsSection).getByText(/Already running on a node/)).toBeTruthy();
+  const runLinks = within(startsSection).getAllByRole("link", { name: /run-live-1/ });
+  expect(runLinks.some((a) => a.getAttribute("href") === "/ui/app/runs/run-live-1")).toBe(true);
+  expect(within(startsSection).getByText("stopped")).toBeTruthy();
+  expect(within(startsSection).getByText("approval_revoked")).toBeTruthy();
+});
+
+it("disables Approve and start with a clear profile hint when approval_resolve is missing", async () => {
+  sessionBody = {
+    ...sessionBody,
+    plan_start_approval_enabled: true,
+    profile: "operator",
+    ui_capabilities: {
+      dispatch_task: false,
+      approval_resolve: false,
+      work_proposal_decide: true,
+    },
+  };
+  openApp(`/ui/app/plans/${PID}`);
+  const btn = await screen.findByRole("button", { name: "Approve and start (1)" });
+  expect((btn as HTMLButtonElement).disabled).toBe(true);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("approval_resolve");
+  expect(alert.textContent).toContain("coordinator");
 });
