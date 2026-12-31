@@ -3218,3 +3218,77 @@ it("surfaces failed and truncated open-task reads for assigned work (#3495)", as
   expect(within(card2).getByRole("link", { name: "#710" })).toBeTruthy();
   expect(within(card2).getByText(/Assigned tasks list was truncated/)).toBeTruthy();
 });
+
+it("skips tasks assigned to the signed-in person (case-insensitive) and never creates a card for a non-roster next_owner (#3495)", async () => {
+  sessionReply = { ...sessionReply, identity: "operator" };
+  answer = (tool, args) => {
+    if (tool === "agent_list") {
+      const [status, body] = defaultAnswer(tool, args) as [number, { agents: Array<Record<string, unknown>> }];
+      return [
+        status,
+        {
+          agents: [
+            ...body.agents,
+            // Even if a roster entry shared the signed-in person's label, their tasks stay in Needs you.
+            {
+              label: "Operator",
+              status: "online",
+              kind: "human",
+              host: "hub",
+              last_seen: "2026-12-30T01:40:00Z",
+              open_sessions: 0,
+              active_tasks: 0,
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            {
+              id: 720,
+              title: "Owner approval follow-up",
+              status: "open",
+              next_owner: "Operator",
+              claimed_by: null,
+            },
+            {
+              id: 721,
+              title: "Assigned to non-roster person",
+              status: "open",
+              next_owner: "person-not-in-roster",
+              claimed_by: null,
+            },
+            {
+              id: 722,
+              title: "Assigned to real agent",
+              status: "open",
+              next_owner: "builder-2",
+              claimed_by: null,
+            },
+          ],
+          truncated: false,
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-2" });
+  expect(within(card2).getByRole("link", { name: "#722" })).toBeTruthy();
+
+  // Signed-in person's own next_owner task is skipped (even case-insensitively).
+  await waitFor(() => {
+    expect(screen.queryByText("Owner approval follow-up")).toBeNull();
+  });
+  const opCard = screen.getByRole("article", { name: "Operator" });
+  expect(within(opCard).queryByText("Assigned, waiting for claim")).toBeNull();
+
+  // A non-roster next_owner label never synthesizes an agent card.
+  expect(screen.queryByRole("article", { name: "person-not-in-roster" })).toBeNull();
+  expect(screen.queryByText("Assigned to non-roster person")).toBeNull();
+});

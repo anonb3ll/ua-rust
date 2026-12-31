@@ -234,7 +234,12 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
         }
       : undefined;
   const board = query.data
-    ? buildAgentsBoard(query.data, doneTasksQuery.data, openTasksPanel)
+    ? buildAgentsBoard(
+        query.data,
+        doneTasksQuery.data,
+        openTasksPanel,
+        sessionQuery.data?.identity,
+      )
     : null;
   const isFetching = query.isFetching || doneTasksQuery.isFetching || openTasksQuery.isFetching;
   const totalAgents = board ? board.active.length + board.offline.length : 0;

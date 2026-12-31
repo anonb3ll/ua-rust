@@ -1211,6 +1211,7 @@ export function buildAgentsBoard(
   data: AgentsBoardData,
   doneTasksPanel?: PanelResult<CompactTaskListResponse>,
   openTasksPanel?: PanelResult<CompactTaskListResponse>,
+  currentIdentity?: string | null,
 ): JoinedAgentsBoard {
   const failedPanels: PanelWarning[] = [];
   const truncatedPanels: PanelWarning[] = [];
@@ -1361,12 +1362,15 @@ export function buildAgentsBoard(
     }
   }
 
+  const viewerLower = (currentIdentity ?? "").trim().toLowerCase();
   const assignedByAgent = new Map<string, CompactTaskRow[]>();
   if (openTasksPanel?.ok) {
     const seenAssignedByAgent = new Map<string, Set<string>>();
     for (const t of openTasksPanel.data.tasks ?? []) {
       const nextOwner = asText(t.next_owner).trim();
       if (!nextOwner) continue;
+      // Tasks assigned to the signed-in person belong in Needs you, not Agents.
+      if (viewerLower && nextOwner.toLowerCase() === viewerLower) continue;
       // Only unclaimed open tasks appear as "assigned, waiting for claim".
       if (asText(t.claimed_by).trim() !== "") continue;
       const statusLower = asText(t.status).trim().toLowerCase();
@@ -1462,7 +1466,6 @@ export function buildAgentsBoard(
     ...questionsByAgent.keys(),
     ...approvalsByAgent.keys(),
     ...doingByAgent.keys(),
-    ...assignedByAgent.keys(),
     ...liveDispatchRunsByAgent.keys(),
   ]);
 
