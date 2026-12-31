@@ -4,7 +4,7 @@
  */
 import { queryOptions } from "@tanstack/react-query";
 import { isSafeAbsolutePosixPath, normalizePosixPath } from "./agents";
-import { callTool, type Session } from "./api";
+import { callTool, profileCapabilityHint, type Session, sessionHasCapability } from "./api";
 import { COORD_PAGE_SIZE, parseCanonicalPositiveInt } from "./coord";
 
 /** Matches hub-generated work proposal ids (`wp_` + 12 lowercase hex chars). */
@@ -62,6 +62,10 @@ export const MAX_PROPOSAL_TITLE = 200;
 export const MAX_PROPOSAL_NOTES = 8000;
 export const MAX_PLANNED_RUN_TIMEOUT_S = 21_600;
 export const DEFAULT_PLANNED_RUN_TIMEOUT_S = 3600;
+export const MAX_PLAN_STARTS = 10;
+export const DEFAULT_PLAN_START_HOURS = 8;
+export const MAX_PLAN_START_HOURS = 24;
+export const MAX_STOP_REASON_LEN = 500;
 
 export interface ProposalScope {
   repo?: string | null;
@@ -107,8 +111,89 @@ export interface WorkProposalSummary {
   item_counts?: Record<string, number>;
 }
 
+export interface PlanStartArgs {
+  task_id?: number;
+  agent?: string;
+  node?: string;
+  backend?: string;
+  node_cwd?: string;
+  node_timeout_s?: number;
+  lease_seconds?: number;
+  review_on_finish?: boolean;
+  reviewer_user_id?: string;
+}
+
+export interface PlanStartRow {
+  index: number;
+  task_id: number;
+  approval_id: number;
+  lead: string;
+  agent: string;
+  node: string;
+  state: string;
+  state_reason?: string | null;
+  run_id?: string | null;
+  expires_at: string;
+  start_args?: PlanStartArgs | null;
+}
+
+export interface PlanStartPreviewItem {
+  index: number;
+  title: string;
+  agent: string;
+  agent_id?: string;
+  node: string;
+  node_id?: string;
+  backend: string;
+  cwd: string;
+  cwd_realpath?: string | null;
+  timeout_s: number;
+  contract_digest: string;
+  launch_digest: string;
+  prompt: string;
+}
+
+export interface PlanStartPreview {
+  proposal_id: string;
+  lead: string;
+  lead_agent_id?: string;
+  approver: string;
+  approver_user_id?: string;
+  valid_hours: number;
+  lease_seconds: number;
+  max_live_per_plan: number;
+  review: string;
+  policy_digest?: string;
+  preview_sha256: string;
+  starts: PlanStartPreviewItem[];
+}
+
+export interface WorkProposalStartPreviewResponse {
+  preview: PlanStartPreview;
+}
+
+export interface WorkProposalStartsArg {
+  expected_preview_sha256: string;
+  valid_hours?: number;
+}
+
+export interface StoppedRunRef {
+  task_id: number;
+  run_id: string;
+}
+
+export interface WorkProposalStartsStopResponse {
+  ok: boolean;
+  proposal_id: string;
+  stopped_tasks: number[];
+  cancelled: StoppedRunRef[];
+  running: StoppedRunRef[];
+  starts: PlanStartRow[];
+}
+
 export interface WorkProposalDetail extends WorkProposalSummary {
   items: ProposalItem[];
+  starts?: PlanStartRow[];
 }
 
 export interface WorkProposalListResponse {
@@ -145,6 +230,14 @@ export interface WorkProposalDecideResponse {
 }
 
 export interface ProposalDecideAccess {
+  allowed: boolean;
+  loading: boolean;
+  message: string | null;
+}
+
+export interface PlanStartAccess {
+  /** True only when the hub enabled `plan_start_approval_enabled`. */
+  visible: boolean;
   allowed: boolean;
   loading: boolean;
   message: string | null;
@@ -199,10 +292,39 @@ export function workProposalDetailQuery(proposalId: string) {
 export function decideWorkProposal(
   proposalId: string,
   decisions: ProposalDecisionInput[],
+  starts?: WorkProposalStartsArg,
 ): Promise<WorkProposalDecideResponse> {
+  const params: Record<string, unknown> = { proposal_id: proposalId, decisions };
+  if (starts) params.starts = starts;
   return callTool<WorkProposalDecideResponse>("coordination_manage", {
     action: "work_proposal_decide",
-    params: { proposal_id: proposalId, decisions },
+    params,
+  });
+}
+
+export function previewWorkProposalStarts(
+  proposalId: string,
+  decisions: ProposalDecisionInput[],
+  validHours?: number,
+): Promise<WorkProposalStartPreviewResponse> {
+  const params: Record<string, unknown> = { proposal_id: proposalId, decisions };
+  if (typeof validHours === "number") params.valid_hours = validHours;
+  return callTool<WorkProposalStartPreviewResponse>("coordination_manage", {
+    action: "work_proposal_start_preview",
+    params,
+  });
+}
+
+export function stopWorkProposalStarts(
+  proposalId: string,
+  reason?: string,
+): Promise<WorkProposalStartsStopResponse> {
+  const params: Record<string, unknown> = { proposal_id: proposalId };
+  const trimmed = reason?.trim();
+  if (trimmed) params.reason = trimmed;
+  return callTool<WorkProposalStartsStopResponse>("coordination_manage", {
+    action: "work_proposal_starts_stop",
+    params,
   });
 }
 
@@ -234,6 +356,13 @@ export function getProposalDecideAccess(
         "Only the verified hub owner in the default organization can approve or reject proposed plans.",
     };
   }
+  if (session.ui_capabilities?.work_proposal_decide === false) {
+    return {
+      allowed: false,
+      loading: false,
+      message: profileCapabilityHint(session, "approving proposed plans", ["work_proposal_decide"]),
+    };
+  }
   const profile = session.profile?.trim().toLowerCase() ?? "";
   if (session.enforce_profile !== false && profile && NON_DECIDER_PROFILES.has(profile)) {
     const owner = session.identity?.trim() || "operator";
@@ -244,6 +373,48 @@ export function getProposalDecideAccess(
     };
   }
   return { allowed: true, loading: false, message: null };
+}
+
+/**
+ * Whether the signed-in browser session should see and use "Approve and start"
+ * (`#3491`). The control is hidden whenever `plan_start_approval_enabled` is
+ * off or absent.
+ */
+export function getPlanStartAccess(session: Session | null | undefined): PlanStartAccess {
+  if (!session) {
+    return { visible: false, allowed: false, loading: true, message: null };
+  }
+  if (session.plan_start_approval_enabled !== true) {
+    return { visible: false, allowed: false, loading: false, message: null };
+  }
+  const decide = getProposalDecideAccess(session);
+  if (!decide.allowed) {
+    return { visible: true, allowed: false, loading: false, message: decide.message };
+  }
+  const orgId = (session.org_id ?? "default").trim() || "default";
+  if (
+    session.auth !== "cookie" ||
+    session.hub_owner !== true ||
+    orgId !== "default" ||
+    session.enforce_profile === false
+  ) {
+    return {
+      visible: true,
+      allowed: false,
+      loading: false,
+      message:
+        "Approve and start requires a verified hub owner signed in to the Control Center in the default organization with profile enforcement enabled.",
+    };
+  }
+  if (!sessionHasCapability(session, "approval_resolve")) {
+    return {
+      visible: true,
+      allowed: false,
+      loading: false,
+      message: profileCapabilityHint(session, "Approve and start", ["approval_resolve"]),
+    };
+  }
+  return { visible: true, allowed: true, loading: false, message: null };
 }
 
 /** Human-readable run time limit (e.g. "3 min (180 s)" or "45 s"). */

@@ -27,6 +27,11 @@ that says who may spend it and until when.
    (`plan_start_preview_changed`) when any part differs. Nothing is decided
    then. Without `starts` it behaves as it always did.
 
+In the Control Center Plans page (`/ui/app/plans/{id}`), cookie-authenticated
+`GET /api/session` reports `plan_start_approval_enabled`. The **Approve and
+start** controls are hidden when it is off; **Stop starts** remains available
+for any active or spent starts even when the switch is later turned off.
+
 Who may do this: a verified hub owner, in the default organization, from their
 own live Control Center session, called directly, under an enforced profile
 that allows `approval_resolve`. Not an agent, a token, an OAuth sign-in or a
@@ -42,6 +47,9 @@ longer than `approval_pass_ttl_hours`. Every result comes back to the owner
 for review (`review_on_finish`).
 
 ## Starting
+
+The lead gets one message from `hub-plans` naming the plan and the tasks it
+may start. The message grants nothing.
 
 `work_proposal_get` lists the plan's `starts`; each unspent one carries
 `start_args`. The lead calls `dispatch_task` with exactly those arguments, as

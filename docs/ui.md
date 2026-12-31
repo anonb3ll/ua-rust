@@ -43,7 +43,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 |---|---|---|
 | Needs you | `/ui/app/approvals`, `/ui/app/approvals/{id}` | The queue of approvals, questions and tasks that wait for the signed-in person (`coordination_manage` `needs_you`; questions are answered in place), then the React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, what a pending `task_delete` would remove and what the requester says it is doing, separate attestation receipt strip, and live SSE updates. |
 | Work & Task | `/ui/app/work`, `/ui/app/work?task={id}` | React task list and board grouped by status, filtered by project, priority and search, create-task form, and task detail drawer (update fields, append note, comments, add/remove dependencies, assistant handoff prompts). Legacy `/ui/work` and `/ui/tasks/{id}` answer `302 Found` to `/ui/app/work` and `/ui/app/work?task={id}` preserving query strings; classic `/ui/tasks*` POST form routes are retired. |
-| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | Proposed plans (`work_proposal_list` / `work_proposal_get` / `work_proposal_decide`) with plain-text goals, per-item planned runs (agent, computer, backend, folder, time limit), approve/edit/reject controls (approving creates tasks only and starts nothing), and links from approved items to their tasks and pre-filled Start previews; plus legacy plans and delegations filtered by status. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
+| Plans | `/ui/app/plans`, `/ui/app/plans/{id}` | Proposed plans (`work_proposal_list` / `work_proposal_get` / `work_proposal_decide`) with plain-text goals, per-item planned runs (agent, computer, backend, folder, time limit), approve/edit/reject controls (approving creates tasks only and starts nothing), opt-in **Approve and start** preview and confirmation (`work_proposal_start_preview` + `starts.expected_preview_sha256`, hidden unless `plan_start_approval_enabled` is on) plus **Stop starts** (`work_proposal_starts_stop`, available even when the switch is off), and links from approved items to their tasks and pre-filled Start previews; plus legacy plans and delegations filtered by status. Legacy `/ui/plans` and `/ui/plans/{id}` answer `302 Found` to them preserving query strings. |
 | Delegation | `/ui/app/delegations/{id}` | React view of one delegation's fields and spec. Legacy `/ui/delegations/{id}` answers `302 Found` to it preserving query strings. |
 | Agents | `/ui/app/agents` | React unified per-agent roster with live sessions, current work, pending questions and approvals, last result, startability, and inline task assignment and messaging. Legacy `/ui/agents` answers `302 Found` to `/ui/app/agents` preserving query strings. |
 | Messages | `/ui/app/messages` | React read-only mailbox view (`message_list`) filtered by recipient and unread, showing server-stamped `sender_kind`, expandable HTML-escaped bodies, trust levels, and task links. Legacy `/ui/messages` answers `302 Found` to `/ui/app/messages` preserving query strings. |
@@ -62,11 +62,13 @@ policy, the approval gate and the ledger therefore apply to the UI unchanged.
 Stop, Assign, Message, Accept and Send back work out of the box in an
 authenticated browser session. Existing installs whose hub owner is still on
 the narrower `operator` profile (or any session on a profile that omits one of
-those tools) are not auto-rewritten: `GET /api/session` reports the active
-`profile`, `enforce_profile`, and `ui_capabilities`, and the Control Center
-tells the signed-in person before the click which setting to change
-(`[profiles] <owner> = "coordinator"` in `config.toml`). A write that the gate
-parks redirects back with a notice naming the pending approval. A tool the
+those tools) are not auto-rewritten: `GET /api/session` reports the active `profile`, `enforce_profile`,
+`ui_capabilities` (including `approval_resolve` and `work_proposal_decide`),
+and on cookie sessions `owner_dispatch_self_approve_enabled` and
+`plan_start_approval_enabled`, so the Control Center hides opt-in controls when
+switched off and tells the signed-in person before the click which setting to
+change (`[profiles] <owner> = "coordinator"` in `config.toml`). A write that
+the gate parks redirects back with a notice naming the pending approval. A tool the
 caller's profile does not allow shows as an error in that section rather than
 failing the page. Approve, deny and revoke run `approval_resolve`, which agent
 profiles do not expose and which refuses self-approval, so an agent token
