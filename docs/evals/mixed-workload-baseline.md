@@ -166,7 +166,8 @@ optional multi-organization / paced / noisy-neighbor inputs `orgs` (e.g.
 `1,5,10,15,20,30`, max `50`), `rate_per_org` (e.g. `120`), `burst_orgs`,
 `burst_clients` (`1`–`64`), and `seed`. The JSON results and markdown summaries
 are uploaded as the `bench-mixed-<tier>` artifact, and the summaries go to the
-job summary.
+job summary. `matched_set` runs
+[all six fairness runs in one job](#all-six-fairness-runs-on-one-machine).
 
 ### Organization limits on disposable copies
 
@@ -334,12 +335,57 @@ against the fixed settings or the disabled document, recomputes SHA-256 and
 checks that intended and effective modes agree throughout the triple.
 Use `--expect-limits` to catch a whole triple from the wrong arm.
 
+### All six fairness runs on one machine
+
+Hosted runners differ in CPU model from job to job, and the checker refuses a
+triple that mixes them. `matched_set: true` therefore runs the whole set in
+one job, from one checkout and one release build:
+[`scripts/bench-mixed-matched.sh`](../../scripts/bench-mixed-matched.sh) runs
+A2, A3a and A3b with limits off, then the same three with limits on. Each run
+is a new process with a newly seeded database. This order is fixed before the
+run; it neither alternates nor changes after a result. The other inputs must
+name the fixed set, and the plan step refuses anything else:
+
+```sh
+gh workflow run bench-mixed.yml --ref <pinned branch> -f matched_set=true \
+    -f tiers=1000 -f clients=4 -f duration=300 -f warmup=180 -f orgs=10 \
+    -f rate_per_org=120 -f seed=0x55414d4958454431
+```
+
+Before each run the script waits 60 seconds and records free disk, available
+memory and load in `machine.tsv`. It stops below 4 GiB of free disk. The first
+harness error, or a run over 20 minutes, stops the set without a retry, and an
+incomplete triple has no verdict. After each run it compares the runner class,
+instance and image and the operating system, architecture, CPU model and CPU
+count with the first run. It stops on a difference or if the report lacks one
+of them; after a difference neither triple has a verdict. The checker then
+runs on both triples. The artifact holds `off/`, `on/`, both checker outputs
+and `summary.md`.
+
+Read the result in this order:
+
+1. Compare A2 with limits off and A2 with limits on. They are the same quiet
+   workload in each half. If they differ materially, the set has no verdict.
+2. Limits off is the control. A missed latency or throughput bound there is
+   expected, is reported as context, and neither fails the job nor holds
+   progression. A correctness failure
+   there does hold progression: errors, peer refusals, stream gaps, a WAL
+   above the bound or a burst bucket without a write. The checker stops at its
+   first failed check, so after a missed bound read the reports for the rest.
+3. Limits on must pass every check, or the job fails and progression holds.
+   If a limits-on run is near CPU saturation or shows high steal, the verdict
+   is `inconclusive — runner saturated`, whatever the checker says. That is not
+   a pass. Stop there: do not repeat the set on the same runner size. A larger
+   runner costs money, so that decision goes to the owner. In the limits-off
+   bursts saturation is recorded as context only.
+
 Keep the same runner class and image family across all six reports.
 `meta.runner` records the class, image, image version and instance (workflow
 run, attempt and tier identify the runner job). Record any differences
 between triples. Never compare absolute CPU across runner instances.
-If either arm shows utilization near saturation or high steal, mark CPU
-attribution inconclusive and hold progression. Review this manually.
+If a limits-on run shows utilization near saturation or high steal, the verdict
+is `inconclusive — runner saturated` and progression holds. In the limits-off
+bursts record it as context. Review this manually.
 
 The checker requires the new counters and one phase per file. It compares
 each peer to the same organization in A2, then aggregates over those nine

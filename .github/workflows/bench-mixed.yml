@@ -12,6 +12,9 @@ name: bench-mixed
 # the dispatched ref on the same runner, and appends a comparison table to the
 # job summary. The baseline ref must already contain the harness
 # (crates/ua-server/examples/bench_mixed.rs).
+#
+# With `matched_set`, one job runs the six fixed fairness runs on one machine
+# (scripts/bench-mixed-matched.sh) and checks both triples.
 on:
   workflow_dispatch:
     inputs:
@@ -61,6 +64,11 @@ on:
         description: "Optional PRNG seed (decimal or 0x-prefixed hex)"
         required: false
         default: ""
+      matched_set:
+        description: "Run the six fixed fairness runs in one job (the other inputs must name the fixed set)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -89,6 +97,7 @@ jobs:
           BURST_CLIENTS: ${{ inputs.burst_clients }}
           SEED: ${{ inputs.seed }}
           ORG_LIMITS: ${{ inputs.org_limits }}
+          MATCHED_SET: ${{ inputs.matched_set }}
         run: |
           set -euo pipefail
           [[ "$ORG_LIMITS" == off || "$ORG_LIMITS" == on ]] || { echo "::error::org_limits must be off or on"; exit 1; }
@@ -164,6 +173,14 @@ jobs:
             [[ $SEED =~ ^(0x[0-9a-fA-F]{1,16}|0|[1-9][0-9]{0,19})$ ]] || { echo "::error::seed must be a u64 decimal or lowercase 0x-prefixed hex value"; exit 1; }
           fi
 
+          # The matched set has fixed settings. Every input must say so, and the
+          # three that change from run to run must keep their defaults.
+          if [[ "$MATCHED_SET" == true ]]; then
+            got="tiers=$TIERS_CLEAN clients=$CLIENTS_CLEAN duration=$DURATION warmup=$WARMUP orgs=$ORGS_CLEAN rate_per_org=$RATE_PER_ORG seed=$SEED org_limits=$ORG_LIMITS burst_orgs=$BURST_ORGS burst_clients=$BURST_CLIENTS baseline_ref=$BASELINE_REF"
+            want="tiers=1000 clients=4 duration=300 warmup=180 orgs=10 rate_per_org=120 seed=0x55414d4958454431 org_limits=off burst_orgs= burst_clients= baseline_ref="
+            [[ "$got" == "$want" ]] || { echo "::error::matched_set needs exactly: $want (got: $got)"; exit 1; }
+          fi
+
           # Budget total scheduled phase time inside the 300m job timeout,
           # reserving 2h for release builds, sequential seeding, and drain.
           # Matches bench_mixed::run: positive burst_orgs enables pacing.
@@ -176,6 +193,9 @@ jobs:
             phases=$org_tiers
           else
             phases=$(( org_tiers * ${#client_arr[@]} ))
+          fi
+          if [[ "$MATCHED_SET" == true ]]; then
+            phases=6
           fi
           revisions=1
           if [ -n "$BASELINE_REF" ]; then
@@ -245,6 +265,9 @@ jobs:
           workspaces: |
             candidate -> target
             baseline -> target
+      - name: Self-test the matched set script
+        if: inputs.matched_set
+        run: candidate/scripts/bench-mixed-matched-selftest.sh
       - name: Build the baseline harness
         if: inputs.baseline_ref != ''
         working-directory: baseline
@@ -291,7 +314,13 @@ jobs:
             --label baseline \
             --revision "$(git rev-parse HEAD)" \
             --out "../results/baseline-$TIER.json" --summary-md "../results/baseline-$TIER.md"
+      - name: Run the matched set
+        if: inputs.matched_set
+        run: |
+          candidate/scripts/bench-mixed-matched.sh \
+            candidate/target/release/examples/bench_mixed candidate "$GITHUB_SHA" results
       - name: Run the candidate
+        if: ${{ !inputs.matched_set }}
         run: |
           set -euo pipefail
           mkdir -p results
@@ -327,6 +356,9 @@ jobs:
       - name: Summary
         if: always()
         run: |
+          if [ -f results/summary.md ]; then
+            cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
           for f in results/baseline-"$TIER".md results/candidate-"$TIER".md; do
             if [ -f "$f" ]; then
               echo "#### $(basename "$f" .md)" >> "$GITHUB_STEP_SUMMARY"
