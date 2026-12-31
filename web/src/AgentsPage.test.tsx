@@ -241,6 +241,9 @@ function defaultAnswer(tool: string, args: Record<string, unknown>): [number, un
       },
     ];
   }
+  if (tool === "task_list" && args.status === "open") {
+    return [200, { tasks: [], truncated: false }];
+  }
   if (tool === "task_list" && args.status === "done") {
     return [
       200,
@@ -403,10 +406,10 @@ it("joins roster, sessions, waits, last results, startability, and lazy action b
   expect(FakeEventSource.instances[0]!.url).toContain("agent.approval.requested");
   expect(FakeEventSource.instances[0]!.url).toContain("agent.message.request");
 
-  // Initial mount makes only the 8 board/done reads (no lazy open-task or message_list reads).
-  expect(calls).toHaveLength(8);
+  // Initial mount makes only the 9 board/done/open reads (message_list stays lazy).
+  expect(calls).toHaveLength(9);
   expect(calls.some((c) => c.tool === "message_list")).toBe(false);
-  expect(calls.some((c) => c.tool === "task_list" && c.args.status === "open")).toBe(false);
+  expect(calls.some((c) => c.tool === "task_list" && c.args.status === "open")).toBe(true);
   expect(calls.every((c) => c.csrf === "csrf-agents-1")).toBe(true);
   const doneCall = calls.find((c) => c.tool === "task_list" && c.args.status === "done");
   expect(doneCall?.args.limit).toBe(1000);
@@ -639,7 +642,10 @@ it("never guesses cross-agent node ownership and clears cache on 401 out of Prom
 it("handles truncated completed/active task pages honestly and keeps non-blocking questions below working", async () => {
   // 1. Truncated doneTasks page must not display a stale task as newest.
   answer = (tool, args) => {
-    if (tool === "task_list" && args.status === "done") {
+    if (tool === "task_list" && args.status === "open") {
+    return [200, { tasks: [], truncated: false }];
+  }
+  if (tool === "task_list" && args.status === "done") {
       return [
         200,
         {
@@ -727,36 +733,48 @@ it("handles truncated completed/active task pages honestly and keeps non-blockin
   expect(within(card1).getAllByText("working").length).toBeGreaterThanOrEqual(1);
 });
 
-it("refreshes live board without re-fetching completed tasks on session events", async () => {
+it("refreshes live board without re-fetching completed or open tasks on session events", async () => {
   vi.useFakeTimers();
   try {
     openAgents();
-    await vi.waitFor(() => expect(calls).toHaveLength(8));
+    await vi.waitFor(() => expect(calls).toHaveLength(9));
     const initialDoneCalls = calls.filter(
       (c) => c.tool === "task_list" && c.args.status === "done",
     ).length;
+    const initialOpenCalls = calls.filter(
+      (c) => c.tool === "task_list" && c.args.status === "open",
+    ).length;
     expect(initialDoneCalls).toBe(1);
+    expect(initialOpenCalls).toBe(1);
 
     const source = FakeEventSource.instances[0]!;
     source.emitOpen();
     source.emitChannel("agent.session.started");
 
-    // Advance past the 2s settle debounce: board refetches (7 calls), done tasks does NOT refetch.
+    // Advance past the 2s settle debounce: board refetches (7 calls), done/open tasks do NOT refetch.
     await vi.advanceTimersByTimeAsync(2100);
-    await vi.waitFor(() => expect(calls).toHaveLength(15));
+    await vi.waitFor(() => expect(calls).toHaveLength(16));
     const afterSessionDoneCalls = calls.filter(
       (c) => c.tool === "task_list" && c.args.status === "done",
     ).length;
+    const afterSessionOpenCalls = calls.filter(
+      (c) => c.tool === "task_list" && c.args.status === "open",
+    ).length;
     expect(afterSessionDoneCalls).toBe(1);
+    expect(afterSessionOpenCalls).toBe(1);
 
-    // Completing a task invalidates the done-tasks query after the 15s task settle window.
+    // Completing a task invalidates the done-tasks and open-tasks queries after the 15s task settle window.
     source.emitChannel("agent.task.completed");
     await vi.advanceTimersByTimeAsync(15_100);
     await vi.waitFor(() => {
       const doneCount = calls.filter(
         (c) => c.tool === "task_list" && c.args.status === "done",
       ).length;
+      const openCount = calls.filter(
+        (c) => c.tool === "task_list" && c.args.status === "open",
+      ).length;
       expect(doneCount).toBe(2);
+      expect(openCount).toBe(2);
     });
 
     // Message events with no open message panel do NOT trigger message_list calls.
@@ -3079,4 +3097,198 @@ it("hides Stop and shows a pre-click profile hint when the profile lacks dispatc
     expect(stopNote?.textContent).toContain("dispatch_cancel");
     expect(stopNote?.textContent).toContain('[profiles] operator = "coordinator"');
   });
+});
+
+it("shows assigned unclaimed open tasks separately with links, keeps offline assigned agents visible, and avoids duplication on claim (#3495)", async () => {
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            {
+              id: 701,
+              title: "Check metrics rollup",
+              status: "open",
+              next_owner: "builder-2",
+              claimed_by: null,
+            },
+            {
+              id: 702,
+              title: "Wake up offline worker",
+              status: "open",
+              next_owner: "sleeper-1",
+              claimed_by: null,
+            },
+            {
+              // Already claimed in doingTasks (#42) — must NOT duplicate under assigned.
+              id: 42,
+              title: "Wire unified Agents view",
+              status: "open",
+              next_owner: "builder-1",
+              claimed_by: null,
+            },
+            {
+              // Already has claimed_by set — must NOT appear as unclaimed assigned.
+              id: 703,
+              title: "Already claimed task",
+              status: "open",
+              next_owner: "builder-1",
+              claimed_by: "builder-1",
+            },
+            {
+              id: 704,
+              title: "Next up for builder-1",
+              status: "open",
+              next_owner: "builder-1",
+              claimed_by: null,
+            },
+          ],
+          truncated: false,
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  // builder-2 shows #701 under "Assigned, waiting for claim" with a link to /work?task=701.
+  const card2 = await screen.findByRole("article", { name: "builder-2" });
+  expect(within(card2).getByText("Assigned, waiting for claim")).toBeTruthy();
+  const link701 = within(card2).getByRole("link", { name: "#701" });
+  expect(link701.getAttribute("href")).toBe("/ui/app/work?task=701");
+  expect(within(card2).getByText("Check metrics rollup")).toBeTruthy();
+
+  // Offline sleeper-1 has assigned work, so it stays visible as an active card (not folded away).
+  const sleeperCard = await screen.findByRole("article", { name: "sleeper-1" });
+  expect(within(sleeperCard).getByText("Assigned, waiting for claim")).toBeTruthy();
+  expect(within(sleeperCard).getByRole("link", { name: "#702" }).getAttribute("href")).toBe(
+    "/ui/app/work?task=702",
+  );
+
+  // builder-1 shows only unclaimed #704 under Assigned, never duplicating #42 or claimed #703.
+  const card1 = await screen.findByRole("article", { name: "builder-1" });
+  expect(within(card1).getByText("Assigned, waiting for claim")).toBeTruthy();
+  expect(within(card1).getByRole("link", { name: "#704" })).toBeTruthy();
+  expect(within(card1).queryByText("Already claimed task")).toBeNull();
+  // #42 appears only once (on the open session), not duplicated under Assigned.
+  expect(within(card1).getAllByRole("link", { name: "#42" })).toHaveLength(1);
+});
+
+it("surfaces failed and truncated open-task reads for assigned work (#3495)", async () => {
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [500, { message: "open tasks query failed" }];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const alert = await screen.findByRole("alert", { name: "Incomplete agent data" });
+  expect(alert.textContent).toContain("Could not load assigned open tasks: open tasks query failed");
+  const card = await screen.findByRole("article", { name: "builder-2" });
+  expect(within(card).getByText("Assigned unclaimed tasks unavailable.")).toBeTruthy();
+
+  cleanup();
+  answer = (tool, args) => {
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            {
+              id: 710,
+              title: "Visible before cutoff",
+              status: "open",
+              next_owner: "builder-2",
+              claimed_by: null,
+            },
+          ],
+          truncated: true,
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const truncAlert = await screen.findByRole("alert", { name: "Incomplete agent data" });
+  expect(truncAlert.textContent).toContain("open tasks list was truncated");
+  const card2 = await screen.findByRole("article", { name: "builder-2" });
+  expect(within(card2).getByRole("link", { name: "#710" })).toBeTruthy();
+  expect(within(card2).getByText(/Assigned tasks list was truncated/)).toBeTruthy();
+});
+
+it("skips tasks assigned to the signed-in person (case-insensitive) and never creates a card for a non-roster next_owner (#3495)", async () => {
+  sessionReply = { ...sessionReply, identity: "operator" };
+  answer = (tool, args) => {
+    if (tool === "agent_list") {
+      const [status, body] = defaultAnswer(tool, args) as [number, { agents: Array<Record<string, unknown>> }];
+      return [
+        status,
+        {
+          agents: [
+            ...body.agents,
+            // Even if a roster entry shared the signed-in person's label, their tasks stay in Needs you.
+            {
+              label: "Operator",
+              status: "online",
+              kind: "human",
+              host: "hub",
+              last_seen: "2026-12-30T01:40:00Z",
+              open_sessions: 0,
+              active_tasks: 0,
+            },
+          ],
+        },
+      ];
+    }
+    if (tool === "task_list" && args.status === "open") {
+      return [
+        200,
+        {
+          tasks: [
+            {
+              id: 720,
+              title: "Owner approval follow-up",
+              status: "open",
+              next_owner: "Operator",
+              claimed_by: null,
+            },
+            {
+              id: 721,
+              title: "Assigned to non-roster person",
+              status: "open",
+              next_owner: "person-not-in-roster",
+              claimed_by: null,
+            },
+            {
+              id: 722,
+              title: "Assigned to real agent",
+              status: "open",
+              next_owner: "builder-2",
+              claimed_by: null,
+            },
+          ],
+          truncated: false,
+        },
+      ];
+    }
+    return defaultAnswer(tool, args);
+  };
+
+  openAgents();
+  const card2 = await screen.findByRole("article", { name: "builder-2" });
+  expect(within(card2).getByRole("link", { name: "#722" })).toBeTruthy();
+
+  // Signed-in person's own next_owner task is skipped (even case-insensitively).
+  await waitFor(() => {
+    expect(screen.queryByText("Owner approval follow-up")).toBeNull();
+  });
+  const opCard = screen.getByRole("article", { name: "Operator" });
+  expect(within(opCard).queryByText("Assigned, waiting for claim")).toBeNull();
+
+  // A non-roster next_owner label never synthesizes an agent card.
+  expect(screen.queryByRole("article", { name: "person-not-in-roster" })).toBeNull();
+  expect(screen.queryByText("Assigned to non-roster person")).toBeNull();
 });

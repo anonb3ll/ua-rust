@@ -165,6 +165,7 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
   const live = useAgentsLive(client);
   const query = useQuery(agentsBoardQuery());
   const doneTasksQuery = useQuery(agentsDoneTasksQuery());
+  const openTasksQuery = useQuery(agentOpenTasksQuery());
   const sessionQuery = useQuery({
     queryKey: ["session"],
     queryFn: ({ signal }) => fetchSession(signal),
@@ -221,8 +222,26 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
           missingAgentTools,
         )
       : null;
-  const board = query.data ? buildAgentsBoard(query.data, doneTasksQuery.data) : null;
-  const isFetching = query.isFetching || doneTasksQuery.isFetching;
+  const openTasksPanel = openTasksQuery.isSuccess
+    ? { ok: true as const, data: openTasksQuery.data }
+    : openTasksQuery.isError
+      ? {
+          ok: false as const,
+          error:
+            openTasksQuery.error instanceof Error
+              ? openTasksQuery.error
+              : new Error(String(openTasksQuery.error)),
+        }
+      : undefined;
+  const board = query.data
+    ? buildAgentsBoard(
+        query.data,
+        doneTasksQuery.data,
+        openTasksPanel,
+        sessionQuery.data?.identity,
+      )
+    : null;
+  const isFetching = query.isFetching || doneTasksQuery.isFetching || openTasksQuery.isFetching;
   const totalAgents = board ? board.active.length + board.offline.length : 0;
   const waitingCount = board
     ? board.active.filter((a) => a.summaryState === "waiting_on_person").length
@@ -239,6 +258,7 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
   function handleRefresh() {
     void query.refetch();
     void doneTasksQuery.refetch();
+    void openTasksQuery.refetch();
     void client.invalidateQueries({ queryKey: agentsKeys.messagesAll() });
   }
 
@@ -382,6 +402,8 @@ export function AgentsPage({ search }: { search?: AgentsSearch } = {}) {
                           messageHint={messageHint}
                           sessionsFailed={board.sessionsFailed}
                           doingTasksFailed={board.doingTasksFailed}
+                          openTasksFailed={board.openTasksFailed}
+                          openTasksTruncated={board.openTasksTruncated}
                           waitStatusIncomplete={board.waitStatusIncomplete}
                           lastResultIncomplete={board.lastResultIncomplete}
                           doneTasksTruncated={board.doneTasksTruncated}
@@ -565,6 +587,8 @@ function AgentCard({
   messageHint,
   sessionsFailed,
   doingTasksFailed,
+  openTasksFailed,
+  openTasksTruncated,
   waitStatusIncomplete,
   lastResultIncomplete,
   doneTasksTruncated,
@@ -581,6 +605,8 @@ function AgentCard({
   messageHint: string | null;
   sessionsFailed: boolean;
   doingTasksFailed: boolean;
+  openTasksFailed: boolean;
+  openTasksTruncated: boolean;
   waitStatusIncomplete: boolean;
   lastResultIncomplete: boolean;
   doneTasksTruncated: boolean;
@@ -724,6 +750,40 @@ function AgentCard({
                 ? ` (roster reports ${agent.rosterActiveTasks} active)`
                 : ""}
               .
+            </p>
+          )}
+
+          {agent.assignedTasks.length > 0 && (
+            <div className="mt-2">
+              <p className="text-xs font-medium text-muted">Assigned, waiting for claim</p>
+              <ul className="mt-1 list-disc pl-5 text-sm">
+                {agent.assignedTasks.map((t) => {
+                  const taskId = parseTaskId(t.id);
+                  return (
+                    <li key={String(t.id)}>
+                      {taskId !== null ? (
+                        <Link to="/work" search={{ task: taskId }}>
+                          #{taskId}
+                        </Link>
+                      ) : (
+                        <span>#{String(t.id)}</span>
+                      )}{" "}
+                      <bdi className="break-words">{asText(t.title)}</bdi>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {openTasksFailed && (
+            <p className="mt-1 text-xs text-warn">Assigned unclaimed tasks unavailable.</p>
+          )}
+
+          {openTasksTruncated && (
+            <p className="mt-1 text-xs text-warn">
+              Assigned tasks list was truncated; some assigned tasks waiting for a claim may not be
+              shown.
             </p>
           )}
 
