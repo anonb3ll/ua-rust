@@ -310,6 +310,7 @@ async fn an_approved_plan_lets_its_lead_start_exactly_the_shown_work_once() {
     let run_id = out["run_id"].as_str().unwrap().to_string();
     let prompt = shown["starts"][0]["prompt"].as_str().unwrap();
     let prompt = prompt.replace("{task_id}", &tid.to_string()).replace("{run_id}", &run_id);
+    assert!(prompt.contains("at most 7000 characters"), "the node keeps 8000 and drops the rest: {prompt}");
     assert_eq!(h.text("SELECT prompt FROM node_dispatch"), prompt);
     assert_eq!(h.start_state().0, "spent");
     assert_eq!(h.approval(&s), "consumed");
@@ -653,6 +654,9 @@ async fn real_changes_end_a_start_even_when_they_are_undone() {
     assert_eq!(reason(&e), "plan_start_ended", "{e}");
 }
 
+const ENDED: &str = "SELECT payload FROM event_log WHERE channel = 'agent.work_proposal.start_ended'";
+const ENDED_COUNT: &str = "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.work_proposal.start_ended'";
+
 #[tokio::test]
 async fn the_node_checks_again_before_the_work_begins() {
     // A renamed worker no longer reaches its node at all.
@@ -665,6 +669,12 @@ async fn the_node_checks_again_before_the_work_begins() {
         assert_eq!(h.text("SELECT status FROM node_dispatch"), "cancelled", "{name}");
         assert_eq!(h.start_state().0, "stopped", "{name}");
         assert!(h.start_state().1.contains(why), "{name}: {:?}", h.start_state());
+        // The end is recorded once, with its reason and the run it was for.
+        let ended = h.text(ENDED);
+        assert!(ended.contains(why) && ended.contains("\"state\":\"stopped\""), "{name}: {ended}");
+        assert!(ended.contains(&h.text("SELECT run_id FROM plan_starts")), "{name}: {ended}");
+        h.claim().await;
+        assert_eq!(h.num(ENDED_COUNT), 1, "{name}");
     }
     let h = H::new().await;
     h.queued().await;
@@ -687,6 +697,7 @@ async fn a_stop_ends_what_has_not_begun_and_lists_what_has() {
     assert_eq!(v["stopped_tasks"], json!([p["starts"][1]["task_id"]]), "{v}");
     assert_eq!(v["cancelled"][0]["task_id"], p["starts"][0]["task_id"], "{v}");
     assert!(h.claim().await["item"].is_null());
+    assert_eq!(h.num(ENDED_COUNT), 2, "the unused start and the queued one");
     assert_eq!(h.approval(&p["starts"][1]), "revoked");
     let e = h.call(&lead, "dispatch_task", p["starts"][1]["start_args"].clone()).await.unwrap_err();
     assert_eq!(reason(&e), "plan_start_ended", "{e}");

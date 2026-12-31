@@ -839,7 +839,7 @@ pub(crate) async fn work_proposal_starts_stop(ctx: ToolCtx, a: StopArgs) -> UaRe
                         let run_id = s.run_id.clone().unwrap_or_default();
                         match store::item_of_run(tx, &org, &run_id)? {
                             Some((item, status)) if status == "queued" => {
-                                store::stop_spent(tx, &s, "stopped", &ts)?;
+                                store::stop_spent(tx, &s, "stopped", &who, &ts)?;
                                 node_queue::cancel_item(
                                     tx,
                                     &org,
