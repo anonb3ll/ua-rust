@@ -1,7 +1,10 @@
 //! What waits on one person (`docs/attention.md`, slice 3), through the
 //! governed registry path.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
+use ua_core::profiles::{ProfileDef, ProfileMode};
 use ua_core::{ActorKind, Caller, Config, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
@@ -38,6 +41,15 @@ impl Env {
         let mut cfg = Config::for_home(home.path());
         cfg.human_identities = vec!["operator".into()];
         cfg.approval_tools = ["task_delete".to_string()].into_iter().collect();
+        cfg.profile_definitions.insert(
+            "queue-only".into(),
+            ProfileDef {
+                mode: Some(ProfileMode::AllowList),
+                allow_tools: vec!["coordination_manage".into()],
+                allow_actions: BTreeMap::from([("coordination_manage".into(), vec!["needs_you".into()])]),
+                ..Default::default()
+            },
+        );
         Self { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), _home: home }
     }
 
@@ -130,7 +142,7 @@ async fn it_lists_what_waits_on_the_person_with_the_most_blocking_first() {
         ["All waits?", "Part waits?", "task_delete", "Sign the form", "Press the button", "Nothing waits?"]
     );
     assert_eq!((&v["total"], &v["complete"]), (&json!(6), &json!(true)));
-    for (source, n) in [("approvals", 1), ("questions", 3), ("tasks", 2)] {
+    for (source, n) in [("approvals", 1), ("questions", 3), ("tasks", 2), ("plans", 0)] {
         assert_eq!(v["sources"][source], json!({ "total": n, "shown": n }), "{source}");
     }
     let rows = v["rows"].as_array().unwrap();
@@ -217,9 +229,127 @@ async fn another_organizations_work_is_never_listed() {
     assert!(!v.to_string().contains("B question") && !v.to_string().contains("B task"), "{v}");
     assert!(!v.to_string().contains("b-builder"), "{v}");
 
-    // A person of B sees B's; without a membership there, no approval.
+    // A person of B sees B's; without a membership there, no approval or plans.
     let person = Caller { kind: ActorKind::Person, org_id: ORG_B.into(), ..human() };
     let v = e.queue(&person, json!({})).await;
     assert_eq!(titles(&v), ["B question?", "B task"]);
     assert_eq!(v["sources"]["approvals"], json!({ "total": 0, "shown": 0 }));
+    assert_eq!(v["sources"]["plans"], json!({ "total": 0, "shown": 0 }));
+}
+
+#[tokio::test]
+async fn pending_plans_appear_in_needs_you_only_for_callers_who_may_decide_them() {
+    let e = Env::new();
+    e.sql(&format!(
+        "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at)
+         VALUES ('{ORG_B}', 'b', 'B', 'active', '[\"developer\",\"coordinator\"]', 't0');"
+    ));
+    let (a, me) = (agent("builder-1"), human());
+    let b = Caller { org_id: ORG_B.into(), ..agent("b-builder") };
+
+    let p1 = e
+        .manage(
+            &a,
+            "work_proposal_file",
+            json!({
+                "title": "Plan alpha",
+                "goal": "Ship part B step 1",
+                "items": [{ "title": "Step 1" }, { "title": "Step 2" }]
+            }),
+        )
+        .await
+        .unwrap()["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p2 = e
+        .manage(&a, "work_proposal_file", json!({ "title": "Plan beta", "items": [{ "title": "Only" }] }))
+        .await
+        .unwrap()["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Withdrawn and fully decided proposals must not appear.
+    let pw = e
+        .manage(&a, "work_proposal_file", json!({ "title": "Withdrawn plan", "items": [{ "title": "No" }] }))
+        .await
+        .unwrap()["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.manage(&a, "work_proposal_withdraw", json!({ "proposal_id": pw })).await.unwrap();
+    let pd = e
+        .manage(&a, "work_proposal_file", json!({ "title": "Done plan", "items": [{ "title": "Yes" }] }))
+        .await
+        .unwrap()["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.manage(
+        &me,
+        "work_proposal_decide",
+        json!({ "proposal_id": pd, "decisions": [{ "index": 0, "approve": true }] }),
+    )
+    .await
+    .unwrap();
+    // Another org's proposal must never appear in default's queue.
+    e.manage(&b, "work_proposal_file", json!({ "title": "Org B plan", "items": [{ "title": "B" }] }))
+        .await
+        .unwrap();
+
+    e.sql(&format!(
+        "UPDATE work_proposals SET created_at = '2026-01-01T00:00:00Z' WHERE id = '{p1}';
+         UPDATE work_proposals SET created_at = '2026-01-02T00:00:00Z' WHERE id = '{p2}';"
+    ));
+
+    let v = e.queue(&me, json!({})).await;
+    assert_eq!(v["sources"]["plans"], json!({ "total": 2, "shown": 2 }));
+    assert_eq!(titles(&v), ["Plan alpha", "Plan beta"]);
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["kind"], "plan");
+    assert_eq!(rows[0]["id"], p1);
+    assert_eq!(rows[0]["from"], "builder-1");
+    assert_eq!(rows[0]["why"], "Ship part B step 1");
+    assert_eq!(rows[0]["link"], format!("/ui/app/plans/{p1}"));
+    assert_eq!(rows[0]["pending_items"], 2);
+    assert_eq!(rows[0]["total_items"], 2);
+    assert_eq!(rows[0]["trust"]["level"], "untrusted");
+    assert_eq!(rows[1]["why"], Value::Null);
+
+    // Limit cuts shown rows while keeping the source total exact.
+    let limited = e.queue(&me, json!({ "limit": 1 })).await;
+    assert_eq!(limited["sources"]["plans"], json!({ "total": 2, "shown": 1 }));
+    assert_eq!(titles(&limited), ["Plan alpha"]);
+
+    // Callers who cannot decide plans see 0 plans:
+    // 1) A non-owner person in default (ActorKind::Person)
+    let non_owner = Caller { kind: ActorKind::Person, ..me.clone() };
+    assert_eq!(e.queue(&non_owner, json!({})).await["sources"]["plans"], json!({ "total": 0, "shown": 0 }));
+    // 2) A human whose profile allows `needs_you` but lacks `work_proposal_decide`
+    let queue_only =
+        Caller { enforce_profile: true, profile: Profile::Custom("queue-only".into()), ..me.clone() };
+    assert_eq!(e.queue(&queue_only, json!({})).await["sources"]["plans"], json!({ "total": 0, "shown": 0 }));
+    let denied = e
+        .manage(
+            &queue_only,
+            "work_proposal_decide",
+            json!({ "proposal_id": p1, "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.reason_code(), Some("action_denied"));
+    // 3) A person in org-b
+    let org_b_person = Caller { kind: ActorKind::Person, org_id: ORG_B.into(), ..me.clone() };
+    assert_eq!(
+        e.queue(&org_b_person, json!({})).await["sources"]["plans"],
+        json!({ "total": 0, "shown": 0 })
+    );
+
+    // A plans source failure is named while the other sources still answer.
+    e.task(&a, "Follow up", json!({ "lane": "operator-only" })).await;
+    e.sql("DROP TABLE work_proposal_items; DROP TABLE work_proposals;");
+    let broken = e.queue(&me, json!({})).await;
+    assert_eq!(titles(&broken), ["Follow up"]);
+    assert_eq!(broken["sources"]["plans"], json!({ "error": "could not be read" }));
+    assert_eq!((&broken["total"], &broken["complete"]), (&Value::Null, &json!(false)));
 }

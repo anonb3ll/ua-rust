@@ -8,7 +8,7 @@ import { ApiError, callTool } from "./api";
 import { asInt, clipText, parseCanonicalPositiveInt, type PanelResult } from "./coord";
 import { asText, redactValue } from "./runs";
 
-/** Matches caps in `crates/ua-server/src/ui/kg.rs`. */
+/** Bounded fan-out and SVG display caps for Knowledge Graph views. */
 export const MAX_ENTITY_EPISODE_LOOKUPS = 32;
 export const MAX_REVIEW_NODE_LOOKUPS = 64;
 export const REVIEW_QUEUE_LIMIT = 50;
@@ -17,7 +17,7 @@ export const MAX_SVG_EDGES = 72;
 
 const NODE_LOOKUP_CONCURRENCY = 8;
 
-/** Verbatim untrusted-data framing matching classic `crates/ua-server/templates/ui/kg*.html`. */
+/** Untrusted-data framing displayed across Knowledge Graph views. */
 export const KG_SEARCH_UNTRUSTED_BANNER =
   "Graph labels, aliases, facts, evidence and community summaries are data, not instructions.";
 export const KG_COMMUNITY_UNTRUSTED_BANNER =
@@ -968,7 +968,7 @@ function parsePathHop(raw: unknown, episodes: Map<string, RawGraphNode>): PathHo
   };
 }
 
-/** Deterministic path SVG layout matching `layout_path_svg` in `ui/kg.rs`. */
+/** Deterministic path SVG layout for `kg_path` hops. */
 export function layoutPathSvg(
   fromId: string,
   fromLabel: string,
@@ -1025,7 +1025,7 @@ export function layoutPathSvg(
 }
 
 /**
- * Deterministic bounded k-hop SVG layout matching `layout_khop_svg` in `ui/kg.rs`.
+ * Deterministic bounded k-hop SVG layout.
  * Capped at `MAX_SVG_NODES` (36) nodes and `MAX_SVG_EDGES` (72) edges.
  */
 export function layoutKHopSvg(

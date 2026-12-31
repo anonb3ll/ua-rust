@@ -84,7 +84,9 @@ A **claim operation** (`claim_op = {id, mode, issued_at}`) makes a claim
 durable. If the node loses the answer, it asks again under the same id and
 gets the same item while that item is still runnable, without a second
 attempt. `mode = "reconcile"` never selects work. It settles a pending
-operation and reports what the operation became.
+operation and reports what the operation became. `node_register` advertises
+`node_claim_op_v1` in `hub_features` so nodes know the hub serves durable claim
+operations and reconciliation.
 
 ### Receipts
 
@@ -156,9 +158,9 @@ model, refusal reasons and tool set are in
 
 ### Dispatch runs routed to a node
 
-`dispatch_task` with `node` (plus optional `backend` and `node_timeout_s`)
-routes a run to a node of the run's agent instead of starting a local
-harness. See [dispatch](dispatch.md#routing-a-run-to-a-node).
+`dispatch_task` with `node` (plus optional `backend`, `node_cwd` and
+`node_timeout_s`) routes a run to a node of the run's agent instead of
+starting a local harness. See [dispatch](dispatch.md#routing-a-run-to-a-node).
 
 ## The sweep
 

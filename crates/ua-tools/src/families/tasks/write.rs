@@ -239,6 +239,8 @@ async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
                     evidence_ref,
                     lane,
                     status: "open",
+                    next_owner: None,
+                    worktree_path: None,
                     event_fields: Map::new(),
                 },
                 &by,
@@ -270,6 +272,10 @@ pub(crate) struct NewTask {
     pub lane: Option<String>,
     /// Initial status: `open`, or `blocked` for work queued behind other work.
     pub status: &'static str,
+    /// Optional initial `next_owner` slug (e.g. from an approved planned run).
+    pub next_owner: Option<String>,
+    /// Optional initial `worktree_path` (e.g. from an approved planned run).
+    pub worktree_path: Option<String>,
     /// Fields the creating path adds to the `agent.task.created` payload. They
     /// never replace the ones [`insert_task`] writes itself, and they are not
     /// redacted: pass ids, slugs and labels, not free text.
@@ -291,6 +297,8 @@ impl NewTask {
             evidence_ref: None,
             lane: None,
             status: "open",
+            next_owner: None,
+            worktree_path: None,
             event_fields: Map::new(),
         }
     }
@@ -332,8 +340,8 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &
     let ts = now();
     tx.execute(
         "INSERT INTO tasks (title, notes, priority, parent_id, created_at, updated_at, untrusted, \
-         project, domain, due_at, evidence_ref, lane, org_id, status) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         project, domain, due_at, evidence_ref, lane, org_id, status, next_owner, worktree_path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             t.title,
             t.notes,
@@ -348,6 +356,8 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &
             lane.unwrap_or_else(|| "default".into()),
             org,
             t.status,
+            t.next_owner,
+            t.worktree_path,
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -415,7 +425,7 @@ fn opt_text(v: Option<String>) -> Sql {
     v.map(Sql::Text).unwrap_or(Sql::Null)
 }
 
-fn require_completion(tx: &rusqlite::Connection, org: &str, id: i64, notes: &str) -> UaResult<()> {
+pub(crate) fn require_completion(tx: &rusqlite::Connection, org: &str, id: i64, notes: &str) -> UaResult<()> {
     if has_marker(notes, PROJECT_SPEC_MARKER) {
         let r = rollup(tx, org, id)?;
         if r["complete"] != json!(true) {
@@ -434,16 +444,41 @@ fn require_completion(tx: &rusqlite::Connection, org: &str, id: i64, notes: &str
     Ok(())
 }
 
+fn owner_review_conflict(
+    task_id: i64,
+    hold: ua_store::task_review::ReviewHold,
+    action_desc: &str,
+) -> UaError {
+    match hold {
+        ua_store::task_review::ReviewHold::Pending { run_id } => UaError::conflict_code(
+            "owner_review_required",
+            format!(
+                "task {task_id} is awaiting owner review of run {run_id}; a verified person must Accept, Send back, or close/cancel it before {action_desc}"
+            ),
+        ),
+        ua_store::task_review::ReviewHold::InFlight { run_id } => UaError::conflict_code(
+            "owner_review_required",
+            format!(
+                "task {task_id} has active review_on_finish run {run_id}; a verified person must Accept/Send back after finish or close/cancel it before {action_desc}"
+            ),
+        ),
+    }
+}
+
 /// The task must still be eligible to close at the reviewed revision.
 pub(crate) fn check_release_completion(
     conn: &rusqlite::Connection,
     org: &str,
     id: i64,
     task: &serde_json::Map<String, Value>,
+    caller_is_person: bool,
 ) -> UaResult<()> {
     let status = str_field(task, "status").unwrap_or("open");
     if is_terminal(status) || str_field(task, "parked_at").is_some() {
         return Err(UaError::conflict("the reviewed task is closed or parked"));
+    }
+    if !caller_is_person && let Some(hold) = ua_store::task_review::owner_review_state(conn, org, id)? {
+        return Err(owner_review_conflict(id, hold, "releasing and closing it"));
     }
     require_completion(conn, org, id, str_field(task, "notes").unwrap_or_default())
 }
@@ -455,15 +490,18 @@ pub(crate) fn complete_after_release(
     org: &str,
     id: i64,
     who: &str,
+    caller_is_person: bool,
 ) -> UaResult<()> {
     let old = require_task(tx, org, id)?;
-    check_release_completion(tx, org, id, &old)?;
+    check_release_completion(tx, org, id, &old, caller_is_person)?;
     let old_status = str_field(&old, "status").unwrap_or("open");
     let updated = next_revision(str_field(&old, "updated_at"));
     let ts = now();
     tx.execute(
         "UPDATE tasks SET status = 'done', completed_at = COALESCE(completed_at, ?3), updated_at = ?4,
          next_owner = NULL,
+         waiting_review_run_id = NULL,
+         review_generation = review_generation + (waiting_review_run_id IS NOT NULL),
          ownership_generation = ownership_generation + (next_owner IS NOT NULL OR claimed_by IS NOT NULL)
          WHERE org_id = ?1 AND id = ?2",
         params![org, id, ts, updated],
@@ -712,6 +750,34 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                 None => {}
             }
 
+            // Owner-review guard (`#3468` R1): checked before any UPDATE so a
+            // refused non-person call leaves the row and ledger untouched.
+            if caller_is_agent
+                && let Some(hold) = ua_store::task_review::owner_review_state(tx, &org, id)?
+            {
+                match &hold {
+                    ua_store::task_review::ReviewHold::InFlight { .. } => {
+                        if a.status.as_deref().is_some_and(is_terminal) {
+                            return Err(owner_review_conflict(id, hold, "closing or cancelling it"));
+                        }
+                    }
+                    ua_store::task_review::ReviewHold::Pending { .. } => {
+                        if a.status.is_some() {
+                            return Err(owner_review_conflict(id, hold, "changing its status"));
+                        }
+                        if a.next_owner.is_some() {
+                            return Err(owner_review_conflict(id, hold, "changing next_owner"));
+                        }
+                        if a.waiting_on.is_some() {
+                            return Err(owner_review_conflict(id, hold, "changing waiting_on"));
+                        }
+                        if a.archived == Some(true) {
+                            return Err(owner_review_conflict(id, hold, "archiving it"));
+                        }
+                    }
+                }
+            }
+
             // Status transitions.
             let new_status = a.status.clone().unwrap_or_else(|| old_status.clone());
             let mut clear_claim = a.release_claim && claimed_by.is_some();
@@ -719,6 +785,12 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             let mut budget_warnings: Vec<Value> = Vec::new();
             if let Some(st) = &a.status {
                 s.set("status", text(st.clone()));
+                if (old_status == "waiting_review" && st != "waiting_review")
+                    || (old_status != "waiting_review" && st == "waiting_review")
+                {
+                    s.raw("waiting_review_run_id", "NULL");
+                    s.raw("review_generation", "review_generation + 1");
+                }
                 if st == "done" {
                     require_completion(tx, &org, id, &notes_after)?;
                     s.set("completed_at", Sql::Text(str_field(&old, "completed_at").unwrap_or(&ts).to_string()));
@@ -948,6 +1020,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
 async fn delete(ctx: ToolCtx, a: DeleteArgs) -> UaResult<Value> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
+    let caller_is_person = ua_org::authz::person(&ctx.caller);
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -955,6 +1028,12 @@ async fn delete(ctx: ToolCtx, a: DeleteArgs) -> UaResult<Value> {
             let subtree = subtree_ids(tx, &org, a.id)?;
             if subtree.is_empty() {
                 return Ok(json!({ "deleted": false, "children_deleted": 0, "worktrees": {} }));
+            }
+            if !caller_is_person
+                && let Some((held_id, hold)) =
+                    ua_store::task_review::owner_review_state_in_tasks(tx, &org, &subtree)?
+            {
+                return Err(owner_review_conflict(held_id, hold, "deleting it"));
             }
             if org != ua_core::DEFAULT_ORG {
                 drop_orphaned_task_rows(tx, &org, &subtree)?;
@@ -1104,6 +1183,11 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             }
             if is_terminal(&status) {
                 return Err(UaError::invalid(format!("task {id} is already {status}")));
+            }
+            if let Some(hold @ ua_store::task_review::ReviewHold::Pending { .. }) =
+                ua_store::task_review::owner_review_state(tx, &org, id)?
+            {
+                return Err(owner_review_conflict(id, hold, "claiming it"));
             }
             if row.get("archived_at").is_some_and(|v| !v.is_null()) {
                 return Err(UaError::invalid(format!("task {id} is archived: unarchive it before claiming")));

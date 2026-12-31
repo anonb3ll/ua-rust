@@ -1072,8 +1072,10 @@ mod bundle_corpus {
         ok(&reg, &hub, &human(), "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
             .await;
 
-        // Agent token issue, rotate, and revoke (retire), plus OAuth sessions.
+        // Agent token issue, rotate, and revoke (by id, and by a retire), plus
+        // OAuth sessions.
         let v1 = "corpus-token-value-aaaaaaaaaaaaaaaaaaaaaa";
+        let v3 = "corpus-token-value-cccccccccccccccccccccc";
         let v2 = "corpus-token-value-bbbbbbbbbbbbbbbbbbbbbb";
         ok(&reg, &hub, &human(), "agent_token_issue", json!({ "agent_label": "builder-1", "value": v1 }))
             .await;
@@ -1085,6 +1087,12 @@ mod bundle_corpus {
             json!({ "agent_label": "builder-1", "new_value": v2 }),
         )
         .await;
+        let extra =
+            ok(&reg, &hub, &human(), "agent_token_issue", json!({ "agent_label": "builder-1", "value": v3 }))
+                .await;
+        let one =
+            ok(&reg, &hub, &human(), "agent_token_revoke", json!({ "token_id": extra["token_id"] })).await;
+        assert_eq!(one["revoked"], true, "{one}");
         seed_grant(&hub, "fam-retire", "builder-1");
         seed_grant(&hub, "fam-device", "remote-agent");
         // OAuth device revoke goes through the approval gate (requested,
@@ -1257,7 +1265,7 @@ mod bundle_corpus {
             let v = verify_bundle_dir(&out, &trust).unwrap();
             assert!(v.ok, "{name} bundle over the real corpus failed to verify: {v:?}");
             let events = std::fs::read_to_string(out.join("ledger/events.jsonl")).unwrap();
-            for secret in [v1, v2] {
+            for secret in [v1, v2, v3] {
                 assert!(!events.contains(secret), "{name} bundle carries a token value");
             }
             for ch in [
@@ -1269,6 +1277,9 @@ mod bundle_corpus {
                 let in_clear = events.lines().any(|l| l.contains(&format!("\"channel\":\"{ch}\"")));
                 assert!(in_clear, "{name} bundle does not carry {ch} in clear");
             }
+            let revoked =
+                events.lines().filter(|l| l.contains("\"channel\":\"agent.token.revoked\"")).count();
+            assert_eq!(revoked, 2, "{name} bundle: the revoke by id and the retire's, both in clear");
             let unowned = events.contains("0f0f0f0f0f0f0f0f");
             assert_eq!(
                 unowned,

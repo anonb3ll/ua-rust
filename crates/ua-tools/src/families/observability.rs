@@ -1093,6 +1093,23 @@ async fn read<T: Send + 'static>(
     ctx.hub.db().read_async(f).await
 }
 
+/// [`metrics_snapshot`], and while organization limits are in force the use
+/// the caller's own organization makes of them: that organization's alone,
+/// whichever organizations the reader's events cover.
+async fn metrics(ctx: &ToolCtx) -> UaResult<Value> {
+    let path = ctx.hub.db().path().map(Path::to_path_buf);
+    let wal_peak = ctx.hub.db().wal_peak_bytes();
+    let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
+    let org = ctx.caller.org_id.clone();
+    let now = ctx.hub.cfg().clock.timestamp();
+    let mut out =
+        read(ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await?;
+    if let Some(usage) = ctx.hub.org_limits_usage(&ctx.caller) {
+        out["organization_limits"] = json!(usage);
+    }
+    Ok(out)
+}
+
 async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
     let act = canonical_action(&a.action)?;
     let p = a.params;
@@ -1104,12 +1121,7 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
         }
         "metrics" => {
             let _: NoArgs = parse_params("observability", act, p)?;
-            let path = ctx.hub.db().path().map(Path::to_path_buf);
-            let wal_peak = ctx.hub.db().wal_peak_bytes();
-            let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-            let org = ctx.caller.org_id.clone();
-            let now = ctx.hub.cfg().clock.timestamp();
-            read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await
+            metrics(&ctx).await
         }
         "anomalies" => {
             let _: NoArgs = parse_params("observability", act, p)?;
@@ -1158,6 +1170,12 @@ pub struct DoctorArgs {
     /// ledger verify, up to five minutes old.
     #[serde(default)]
     pub refresh: bool,
+}
+
+/// Whether a `system_doctor` call asks for the report alone. `refresh: true`
+/// adds the deep checks, which read the whole ledger and database file.
+pub(crate) fn is_plain_doctor(args: &Value) -> bool {
+    serde_json::from_value::<DoctorArgs>(args.clone()).is_ok_and(|a| !a.refresh)
 }
 
 const LIVE: &str = "LIVE";
@@ -1512,6 +1530,68 @@ fn hub_resource_check(caller: &Caller, capability: &str, gate: &str, check: impl
         return check();
     }
     finding(capability, DORMANT, "not available to this organization", gate)
+}
+
+/// The database writer: whether it was restored after a panic in a write,
+/// and whether it gave up and refuses every write (`docs/operations.md`).
+fn writer_check(health: &ua_store::WriterHealth) -> Value {
+    const GATE: &str = "hub restart";
+    match (&health.unusable, health.recovered_panics) {
+        (Some(why), _) => finding(
+            "store_writer",
+            DEGRADED,
+            format!("every write is refused until the hub restarts: {why}"),
+            GATE,
+        ),
+        (None, 0) => {
+            finding("store_writer", LIVE, "no panic under the database writer since the hub started", GATE)
+        }
+        (None, n) => finding(
+            "store_writer",
+            LIVE,
+            format!(
+                "{n} panic(s) under the database writer since the hub started; any open transaction was \
+                 rolled back and the writer went on. A panic is a defect: the log line marked {} names it",
+                ua_store::db::WRITER_RECOVERED_MARKER
+            ),
+            GATE,
+        ),
+    }
+}
+
+/// Organization limits (`docs/organization-limits.md`), once a file turns them
+/// on: the caller's own organization's use, and whether the file is sound.
+/// The fault text can name a path or another organization, so it is a hub
+/// resource. Nothing while limits are off, except the fault that keeps a
+/// changed file from turning them on, for the one organization that can fix it.
+fn organization_limits_checks(hub: &crate::Hub, caller: &Caller) -> Vec<Value> {
+    const GATE: &str = "organization_limits_file";
+    // Before the use: reading the fault loads a changed file.
+    let fault = hub.org_limits_fault();
+    let usage = hub.org_limits_usage(caller);
+    let refusing = matches!(hub.org_limits(), crate::admission::Limits::Faulted);
+    let mut checks = Vec::new();
+    if let Some(usage) = &usage {
+        let refused = usage.refused.values().sum::<u64>();
+        let detail = format!(
+            "{} call(s) running, {} of them writes; {refused} refused since the hub started; settings \
+             revision {}",
+            usage.in_flight, usage.writes_in_flight, usage.revision
+        );
+        let mut row = finding("organization_limits", LIVE, detail, GATE);
+        row["usage"] = json!(usage);
+        checks.push(row);
+    } else if refusing {
+        let detail = "limits are enabled and cannot be enforced; only control calls are answered";
+        checks.push(finding("organization_limits", MISCONFIGURED, detail, GATE));
+    }
+    if usage.is_some() || refusing || (fault.is_some() && caller.org_id == ua_core::DEFAULT_ORG) {
+        checks.push(hub_resource_check(caller, GATE, GATE, || match &fault {
+            Some(fault) => finding(GATE, MISCONFIGURED, fault.as_str(), GATE),
+            None => finding(GATE, LIVE, "the file is valid and in force", GATE),
+        }));
+    }
+    checks
 }
 
 /// Whether each coding-agent harness of the hub's OS user has its own sandbox
@@ -2755,6 +2835,9 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
     } else {
         (hub_resource_check(&ctx.caller, "database", "UA_DB_PATH", || Value::Null), Value::Null)
     };
+    let writer_row = hub_resource_check(&ctx.caller, "store_writer", "hub restart", || {
+        writer_check(&ctx.hub.db().writer_health())
+    });
     let mut checks = vec![
         hub_resource_check(&ctx.caller, "hub_auth", "UA_ENFORCE_AUTH, UA_AGENT_TOKENS", || {
             hub_auth_check(cfg, &facts)
@@ -2783,6 +2866,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
             None => super::ledger_anchor::doctor_read_error(cfg, "ledger anchor facts unavailable"),
         }),
         db_row,
+        writer_row,
         match &facts.schema_compat {
             Some(compat) => schema_check(compat),
             None => hub_resource_check(&ctx.caller, "schema", "schema_parts", || Value::Null),
@@ -2812,6 +2896,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         finding("edition", LIVE, format!("edition {}", cfg.edition), "UA_EDITION"),
     ];
     checks.extend(harness_sandbox_checks(&ctx.caller));
+    checks.extend(organization_limits_checks(&ctx.hub, &ctx.caller));
     let mut summary: BTreeMap<String, i64> = ["live", "dormant", "degraded", "misconfigured", "unknown"]
         .iter()
         .map(|k| (k.to_string(), 0))
@@ -3055,14 +3140,7 @@ pub fn register(r: &mut Registry) {
             "Cluster snapshot: per-agent ledger event counts by kind for the last 7 days, tasks by status, \
              done-task cycle time in days, tool-call totals (own calls only for a restricted reader) \
              and the database size.",
-            |ctx: ToolCtx, _a: NoArgs| async move {
-                let path = ctx.hub.db().path().map(Path::to_path_buf);
-                let wal_peak = ctx.hub.db().wal_peak_bytes();
-                let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-                let org = ctx.caller.org_id.clone();
-                let now = ctx.hub.cfg().clock.timestamp();
-                read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), wal_peak, now)).await
-            },
+            |ctx: ToolCtx, _a: NoArgs| async move { metrics(&ctx).await },
         )
         .family("observability")
         .read_only(),
@@ -3256,6 +3334,27 @@ mod tests {
         cfg.policy_file = Some(disabled);
         let row = policy_check(&cfg);
         assert_eq!(row["status"], LIVE, "{row}");
+    }
+
+    #[test]
+    fn the_writer_row_says_when_writes_panicked_and_when_they_are_refused() {
+        let health = |recovered_panics, unusable: Option<&str>| ua_store::WriterHealth {
+            recovered_panics,
+            unusable: unusable.map(str::to_string),
+        };
+        let row = writer_check(&health(0, None));
+        assert_eq!((row["capability"].as_str(), row["status"].as_str()), (Some("store_writer"), Some(LIVE)));
+        let row = writer_check(&health(2, None));
+        assert_eq!(row["status"], LIVE);
+        let detail = row["detail"].as_str().unwrap();
+        assert!(detail.starts_with("2 panic(s) under the database writer"), "{detail}");
+        assert!(detail.contains(ua_store::db::WRITER_RECOVERED_MARKER), "{detail}");
+        // Refusing wins over having recovered before.
+        let row = writer_check(&health(2, Some("its open transaction did not roll back")));
+        assert_eq!(row["status"], DEGRADED);
+        let detail = row["detail"].as_str().unwrap();
+        assert!(detail.contains("every write is refused until the hub restarts"), "{detail}");
+        assert!(detail.contains("did not roll back"), "{detail}");
     }
 
     #[test]

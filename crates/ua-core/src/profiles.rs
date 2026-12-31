@@ -1986,6 +1986,7 @@ mod tests {
         assert!(Profile::Operator.allows_tool("approval_resolve"));
         assert!(Profile::Operator.allows_tool("agent_token_issue"));
         assert!(Profile::Operator.allows_tool("agent_token_rotate"));
+        assert!(Profile::Operator.allows_tool("agent_token_revoke"));
         assert!(Profile::Operator.allows_tool("agent_token_list"));
         assert!(Profile::Operator.allows_tool("coordination_manage"));
         assert!(!Profile::Operator.allows_action("coordination_manage", "queue_park"));
@@ -2008,6 +2009,61 @@ mod tests {
         for t in ["memory_get", "memory_list", "memory_save", "memory_search"] {
             assert!(!Profile::AcpSession.allows_tool(t), "{t}");
         }
+    }
+
+    #[test]
+    fn operator_profile_remains_narrow_and_excludes_control_center_and_org_tools() {
+        // Task #3483: `ua init` defaults the hub owner to `coordinator` rather than
+        // widening `operator`. Pin that `Profile::Operator` stays a narrow allow-list
+        // excluding task orchestration, messaging, dispatch launch, and org admin tools.
+        for denied in [
+            "dispatch_task",
+            "task_add",
+            "task_update",
+            "message_send",
+            "message_list",
+            "org_create",
+            "org_member_add",
+            "org_member_remove",
+            "org_member_set_role",
+            "org_settings_update",
+            "org_suspend",
+            "org_reactivate",
+        ] {
+            assert!(!Profile::Operator.allows_tool(denied), "operator must stay denied {denied}");
+        }
+        for allowed in [
+            "approval_resolve",
+            "dispatch_cancel",
+            "dispatch_confirm_cancellation",
+            "dispatch_retry_cancellation",
+            "dispatch_kill_switch",
+            "agent_token_issue",
+            "agent_token_rotate",
+            "agent_token_revoke",
+            "agent_token_list",
+            "profile_definition_list",
+            "profile_definition_get",
+            "profile_definition_put",
+            "profile_definition_delete",
+            "profile_definition_rollback",
+            "coordination_manage",
+        ] {
+            assert!(Profile::Operator.allows_tool(allowed), "operator must keep {allowed}");
+        }
+        for tool in [
+            "dispatch_task",
+            "dispatch_cancel",
+            "task_add",
+            "task_update",
+            "message_send",
+            "message_list",
+            "coordination_manage",
+        ] {
+            assert!(Profile::Coordinator.allows_tool(tool), "coordinator must allow {tool}");
+        }
+        assert!(Profile::Coordinator.allows_action("coordination_manage", "task_review_accept"));
+        assert!(Profile::Coordinator.allows_action("coordination_manage", "task_review_send_back"));
     }
 
     #[test]

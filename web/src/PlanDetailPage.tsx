@@ -3,9 +3,19 @@ import { Link } from "@tanstack/react-router";
 import { ApiError } from "./api";
 import { asInt, planDetailQuery, type PlanGetResponse } from "./coord";
 import { Problem } from "./Problem";
+import { isWorkProposalId } from "./proposals";
+import { ProposalDetailPage } from "./ProposalDetailPage";
 import { asText, isTruthy } from "./runs";
 
 export function PlanDetailPage({ id }: { id: string }) {
+  const trimmed = id.trim();
+  if (isWorkProposalId(trimmed)) {
+    return <ProposalDetailPage id={trimmed} />;
+  }
+  return <LegacyPlanDetailPage id={trimmed} />;
+}
+
+function LegacyPlanDetailPage({ id }: { id: string }) {
   const trimmed = id.trim();
   const validId = trimmed.length > 0;
 

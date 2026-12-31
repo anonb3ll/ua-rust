@@ -54,15 +54,20 @@ store is merged; until then the hub's environment is the only source.
 
 | Tool | Caller |
 |---|---|
-| `dispatch_task` | A verified caller that is the target `agent`, or an operator (a verified human). A profile grants nothing. |
+| `dispatch_task` | A verified caller that is the target `agent`, or an operator (a verified human). The lead of an approved plan may start that plan's tasks, each once, when a hub owner approved it with the plan ([plan-starts.md](plan-starts.md), off by default). A profile grants nothing. |
 | `dispatch_report_self` | The run's agent only. A [run credential](#the-run-credential) may report on its own run, at its own fence, and on no other. |
 | `dispatch_resume` | The run's agent only, with its own credential. A run credential cannot reach it. |
 | `dispatch_cancel` | The run's agent, or an operator. The run records `cancelled_by`, and the cancel event says whether it acted for another agent. |
 | `dispatch_retry_cancellation`, `dispatch_confirm_cancellation` | An operator (a verified human), under a profile that lists the tools. |
 
-The shipped operator profile allowlist does not include `dispatch_task` or
-`dispatch_cancel`. A session that enforces profiles must therefore be a
-human, or run with a wider profile, to reach these tools.
+The shipped `operator` profile allowlist includes `dispatch_cancel` (plus
+`dispatch_confirm_cancellation`, `dispatch_retry_cancellation`, and
+`dispatch_kill_switch`), but does not include `dispatch_task`. Because
+authenticated HTTP and browser sessions enforce their configured profile
+(`enforce_profile = true`), a verified human running under `operator` cannot
+call `dispatch_task` — the caller must also hold a profile that admits
+`dispatch_task`, such as `coordinator` (which `ua init` writes for the initial
+hub owner).
 
 `dispatch_task` and `dispatch_resume` also run the governance claim gate
 before any approval is asked for: a paused, terminated or retired target
@@ -105,9 +110,36 @@ A pass that no longer matches what would run is reported as
 `approval_binding_changed` only when it is within the pass TTL and among the
 requester's 50 latest approved `dispatch_task` passes.
 
-Because the tool gates itself, adding `dispatch_task` to `approval_tools` or
-to a policy `require_approval` rule adds a second approval of the raw
-arguments.
+Because `dispatch_task` and `dispatch_resume` declare `gates_in_handler` and
+own their resolved-payload approval gates, adding them to `approval_tools` or
+matching them with a policy `require_approval` rule (including `preset:
+balanced`'s `preset-balanced-approve-dispatch` rule) does not park a second
+raw-argument approval: the registry forwards the matched policy rule name and
+admission policy digest into the handler's gate so the single expanded-payload
+approval still carries policy attribution, policy-digest drift refusal, and
+separation-of-duties checks. Policy `deny`, `default_action: deny`, and
+`rate_limit` rules still apply at admission before the handler runs.
+
+**Opt-in hub-owner self-approval (`#3467`, default off).** By default,
+`approval_resolve` in `default` requires a human approver distinct from the
+requester (`self_approval`). Setting
+`approval_owner_dispatch_self_approve_enabled = true` enables a narrow
+exception for one-shot `dispatch_task` approvals only: a verified hub owner
+in `default` on a direct top-level Control Center browser request
+(`UiSessionFence` with the cookie-boundary direct self-approval capability,
+preserved for the direct call at depth `0`, including when a policy file makes
+the hub run that call in its own task, and stripped on nested (`depth > 0`) and
+cancellable calls) may approve their own pending `dispatch_task` request (matching `user`
+principal pair) when the live policy document names no separation-of-duties
+rule covering `dispatch_task` (`sod_tools` or a `require_approval` rule with
+`separation_of_duties` / `require_distinct_approver` / `different_approver:
+true`) and matches the non-null park-time policy digest, recorded as
+`self_approved: true`. Decision-side browser proof is enforced; the request
+side is not proven to come from a browser. The config switch is enforced at
+resolve and pass consumption (leaving the independent-approver path intact
+when off). `dispatch_resume`, `dispatch_retry_cancellation`, reusable passes
+(`pass_scope = "session"`), nested or cancellable calls, and non-browser
+credentials keep the `self_approval` refusal.
 
 ## The run credential
 
@@ -309,10 +341,35 @@ hand it over on standard input to a CLI that reads it there: `stdin =
 
 `dispatch_task` with `node` sends the run to a registered remote node instead
 of starting a local harness. The node must belong to the run's `agent`.
-`backend` defaults to the first backend the node advertises. The working
-directory on the node is the task's worktree when it lies under one of the
-node's roots, else the node's first existing root. The approval also binds
-`node`, `backend`, `node_cwd` and `node_timeout_s`.
+`backend` defaults to the first backend the node advertises.
+
+The working directory on the node can be chosen explicitly with `node_cwd`
+(only with `node`):
+
+- When `node_cwd` is supplied, it must be an absolute, `..`-free, NUL-free
+  POSIX path inside one of the node's reported existing `worktree_roots`
+  (failing closed with `invalid_argument` if outside roots, never falling back
+  to a generic root).
+- When `node_cwd` matches a repo reported by the node (`path` or `realpath`),
+  the hub verifies `repo.realpath` lies inside `repo.root_realpath` and the
+  node's existing roots (refusing root-escaping symlinks) and binds
+  `cwd_realpath` into the approval payload and node work item so the node
+  enforces checkout identity on launch (`cwd_realpath_changed`).
+- For any other in-root path (such as a `.worktrees/<task>` subpath or a
+  root itself), no `cwd_realpath` is bound; the node's own root check on the
+  resolved path (`cwd_outside_worktree_roots`) is the guard against symlinks
+  pointing outside the root.
+- When `node_cwd` is approved and the dispatch executes, `tasks.worktree_path`
+  is updated in the same approval-consuming transaction (never while parking a
+  pending approval, and never on `dispatch_resume`).
+- When `node_cwd` is omitted, existing resolution is preserved: the task's
+  `worktree_path` when it lies under one of the node's existing roots, else
+  the node's first existing root (with no `cwd_realpath` and no rewrite of
+  `tasks.worktree_path`).
+
+The approval binds `node`, `backend`, `node_cwd`, optional `cwd_realpath` and
+`node_timeout_s`. Changing `node_cwd` or `cwd_realpath` invalidates a prior
+approved pass (`approval_binding_changed`).
 
 The run is launched as one node work item and records
 `evidence_ref = node:<node>:<item>`. Only that item moves or closes the run:

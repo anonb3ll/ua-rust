@@ -1674,3 +1674,155 @@ fn the_message_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() 
 fn new_message_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
     reference_ids::dual_write(REFERENCE_TABLES);
 }
+
+/// Verified mail provenance (`sender_kind`, task #3443):
+/// - verified agents emit `"agent"`;
+/// - verified people (including `hub-*` labels such as `"hub-owner"` and
+///   `"hub-node"`) emit `"person"`, never `"hub"`;
+/// - real `send_system` notices (`hub-questions`) emit `"hub"`;
+/// - unverified callers emit `null`;
+/// - callers cannot supply `sender_kind` through `message_send` arguments.
+#[tokio::test]
+async fn sender_kind_distinguishes_hub_agent_person_and_refuses_spoofing() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.enforce_auth = true;
+    cfg.human_identities = vec!["hub-owner".into(), "hub-node".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    let reg = builtin_registry();
+
+    let builder_1 = agent("builder-1", DEFAULT_ORG);
+    let builder_2 = agent("builder-2", DEFAULT_ORG);
+    let hub_owner = human("hub-owner", DEFAULT_ORG);
+    let hub_node_person = human("hub-node", DEFAULT_ORG);
+
+    // 1. Verified agent -> "agent".
+    let agent_sent = reg
+        .call(
+            &hub,
+            &builder_2,
+            "message_send",
+            json!({ "to_agent": "builder-1", "act": "inform", "body": "from agent" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_sent["sender_kind"], "agent", "{agent_sent}");
+
+    // 2. Verified people with `hub-*` names -> "person", never "hub".
+    for (caller, label) in [(&hub_owner, "hub-owner"), (&hub_node_person, "hub-node")] {
+        let sent = reg
+            .call(
+                &hub,
+                caller,
+                "message_send",
+                json!({ "to_agent": "builder-1", "act": "inform", "body": format!("from person {label}") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["sender_kind"], "person", "{label}: {sent}");
+        assert_eq!(sent["sender_verified"], true, "{label}: {sent}");
+    }
+
+    // 3. Real `send_system` path (`question_ask` -> `question_answer` -> `hub-questions`) -> "hub".
+    let asked = reg
+        .call(
+            &hub,
+            &builder_1,
+            "coordination_manage",
+            json!({
+                "action": "question_ask",
+                "params": {
+                    "question": "Proceed?",
+                    "why": "testing sender_kind",
+                    "blocks": "nothing",
+                    "minutes": 1,
+                    "options": [{ "key": "yes", "label": "Yes", "effect": "go" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let qid = asked["question_id"].as_str().unwrap();
+    let answered = reg
+        .call(
+            &hub,
+            &hub_owner,
+            "coordination_manage",
+            json!({
+                "action": "question_answer",
+                "params": { "question_id": qid, "option": "yes" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered["delivered"]["to_agent"], "builder-1", "{answered}");
+
+    // 4. Spoofing refusal: passing `sender_kind` in `message_send` args is rejected
+    //    and writes zero rows.
+    let before_count: i64 =
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM message_index", [], |r| r.get(0))?)).unwrap();
+    for caller in [&builder_2, &hub_owner] {
+        let err = reg
+            .call(
+                &hub,
+                caller,
+                "message_send",
+                json!({
+                    "to_agent": "builder-1",
+                    "act": "inform",
+                    "body": "spoof attempt",
+                    "sender_kind": "hub"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UaError::InvalidArgument(_)), "expected invalid args refusal, got {err:?}");
+    }
+    let after_count: i64 =
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM message_index", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(before_count, after_count, "spoofed message_send must write nothing");
+
+    // 5. Inspect via `message_inbox` (unread): agent -> "agent", both `hub-*` people -> "person",
+    //    `hub-questions` -> "hub", and `trust.level` stays "untrusted".
+    let inbox = reg
+        .call(&hub, &builder_1, "coordination_manage", json!({ "action": "message_inbox" }))
+        .await
+        .unwrap();
+    let rows = inbox["messages"].as_array().unwrap();
+    let by_body = |needle: &str| {
+        rows.iter()
+            .find(|m| m["body"].as_str().is_some_and(|b| b.contains(needle)))
+            .unwrap_or_else(|| panic!("missing message containing {needle:?}: {rows:?}"))
+    };
+    assert_eq!(by_body("from agent")["sender_kind"], "agent");
+    assert_eq!(by_body("from person hub-owner")["sender_kind"], "person");
+    assert_eq!(by_body("from person hub-owner")["trust"]["level"], "untrusted");
+    let person_hub_node = by_body("from person hub-node");
+    assert_eq!(person_hub_node["from_agent"], "hub-node");
+    assert_eq!(person_hub_node["sender_kind"], "person");
+    assert_eq!(person_hub_node["trust"]["level"], "untrusted");
+    let hub_q = rows.iter().find(|m| m["from_agent"] == "hub-questions").unwrap();
+    assert_eq!(hub_q["sender_kind"], "hub");
+    assert_eq!(hub_q["sender_verified"], true);
+    assert_eq!(hub_q["trust"]["level"], "untrusted");
+
+    // 6. Unverified caller (`enforce_auth = false`) emits `null`.
+    let mut open_cfg = Config::for_home(std::env::temp_dir());
+    open_cfg.enforce_auth = false;
+    let open_hub = Hub::in_memory(open_cfg).unwrap();
+    let unverified = Caller::local("local", Transport::Mcp);
+    let unv_sent = reg
+        .call(
+            &open_hub,
+            &unverified,
+            "message_send",
+            json!({ "from_agent": "builder-2", "to_agent": "builder-1", "act": "inform", "body": "unverified" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unv_sent["sender_kind"], Value::Null, "{unv_sent}");
+    assert_eq!(unv_sent["sender_verified"], false, "{unv_sent}");
+    let listed =
+        reg.call(&open_hub, &unverified, "message_list", json!({ "to_agent": "builder-1" })).await.unwrap();
+    assert_eq!(listed["messages"][0]["sender_kind"], Value::Null, "{listed}");
+}

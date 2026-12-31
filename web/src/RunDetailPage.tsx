@@ -1,16 +1,24 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment } from "react";
+import { dispatchStop } from "./dispatchStop";
+import { NodeRunAnswer } from "./NodeRunAnswer";
 import {
   asText,
   formatDetailFields,
+  formatTaskRunCount,
   isTruthy,
   isValidRunId,
   parseTaskId,
+  resolveNodeItemIdForRun,
   runDetailQuery,
+  runKeys,
+  type RunRow,
 } from "./runs";
+import { taskDetailQuery } from "./tasks";
 
 export function RunDetailPage({ id }: { id: string }) {
+  const client = useQueryClient();
   const trimmed = id.trim();
   const validId = isValidRunId(id);
 
@@ -18,6 +26,25 @@ export function RunDetailPage({ id }: { id: string }) {
     ...runDetailQuery(trimmed),
     enabled: validId,
   });
+
+  const run = detail.data?.run;
+  const reviewTaskId =
+    !detail.isError && run?.kind === "dispatch" && run.status === "finished"
+      ? parseTaskId(run.task_id)
+      : null;
+  const taskDetail = useQuery({
+    ...taskDetailQuery(reviewTaskId ?? 0),
+    enabled: reviewTaskId !== null,
+    staleTime: 0,
+  });
+  const reviewTask = taskDetail.data?.task;
+  const awaitingReview =
+    reviewTaskId !== null &&
+    taskDetail.isSuccess &&
+    !taskDetail.isFetching &&
+    reviewTask?.status === "waiting_review" &&
+    !!run?.run_id &&
+    reviewTask.waiting_review_run_id === run.run_id;
 
   if (!validId) {
     return (
@@ -33,7 +60,7 @@ export function RunDetailPage({ id }: { id: string }) {
     );
   }
 
-  const run = detail.data?.run;
+  const nodeItemId = run ? resolveNodeItemIdForRun(run) : null;
 
   return (
     <>
@@ -42,51 +69,48 @@ export function RunDetailPage({ id }: { id: string }) {
           ← Runs
         </Link>
         <div className="flex items-center gap-3">
-          <a href={`/ui/runs/${encodeURIComponent(id)}`} className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"
             disabled={detail.isFetching}
-            onClick={() => void detail.refetch()}
+            onClick={() => {
+              void detail.refetch();
+              if (reviewTaskId !== null) {
+                void taskDetail.refetch();
+              }
+              if (nodeItemId) {
+                void client.invalidateQueries({ queryKey: runKeys.nodeItem(nodeItemId) });
+              }
+            }}
           >
             {detail.isFetching ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
 
-      {detail.isError && (
-        <>
-          <h1 className="text-2xl font-semibold">Run unavailable</h1>
-          <p role="alert" className="my-3 text-sm text-danger">
-            {detail.error.message}
-          </p>
-        </>
-      )}
-
       {detail.isPending ? (
         <p role="status" className="text-sm text-muted">
           Loading run <span className="font-mono">{trimmed}</span>…
         </p>
-      ) : !detail.isError && !run ? (
+      ) : detail.isError || !run ? (
         <>
           <h1 className="text-2xl font-semibold">Run unavailable</h1>
           <p role="alert" className="my-3 text-sm text-danger">
-            unknown run {JSON.stringify(trimmed)}
+            {detail.isError ? detail.error.message : `unknown run ${JSON.stringify(trimmed)}`}
           </p>
         </>
-      ) : run ? (
-        <RunDetailBody run={run} />
-      ) : null}
+      ) : (
+        <RunDetailBody run={run} awaitingReview={awaitingReview} />
+      )}
     </>
   );
 }
 
-function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & Record<string, unknown>> }) {
+function RunDetailBody({ run, awaitingReview }: { run: RunRow; awaitingReview: boolean }) {
   const runId = asText(run.run_id);
   const kind = asText(run.kind);
   const status = asText(run.status);
+  const stop = dispatchStop(run);
   const agent = asText(run.agent);
   const startedAt = asText(run.started_at);
   const endedAt = asText(run.ended_at);
@@ -107,6 +131,10 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
       : null;
   const delegationId = asText(run.delegation_id) || asText(delegationObj?.id);
   const taskId = parseTaskId(run.task_id);
+  const runCountLabel = formatTaskRunCount(run.task_run_index, run.task_run_count);
+  const nodeItemId = resolveNodeItemIdForRun(run);
+  const harness = asText(run.harness).trim() || null;
+  const showAnswerSection = nodeItemId !== null || kind === "dispatch";
   const fields = formatDetailFields(run);
 
   return (
@@ -117,6 +145,15 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
       <p className="mt-2 flex flex-wrap items-center gap-1.5 text-sm">
         <span className="chip">{kind}</span>
         <span className="chip">{status}</span>
+        {awaitingReview && taskId !== null && (
+          <Link to="/work" search={{ task: taskId }} className="chip chip-warn underline">
+            Awaiting review
+          </Link>
+        )}
+        {runCountLabel && <span className="chip">{runCountLabel}</span>}
+        {stop && (
+          <span className={stop.confirmed ? "chip chip-ok" : "chip chip-warn"}>{stop.label}</span>
+        )}
         {abandoned && (
           <span className="chip chip-bad">
             abandoned{abandonReason ? `: ${abandonReason}` : ""}
@@ -127,12 +164,18 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
           {endedAt ? (
             <>
               {" "}
-              · ended <time dateTime={endedAt}>{endedAt}</time>
+              · {stop?.recorded ?? "ended"} <time dateTime={endedAt}>{endedAt}</time>
             </>
           ) : null}{" "}
           · {evidenceCount} ledger event(s)
         </span>
       </p>
+
+      {stop && !stop.confirmed && (
+        <p role="status" className="mt-2 text-sm text-warn">
+          Work may still be running. The hub blocks another dispatch for this task until the stop is confirmed.
+        </p>
+      )}
 
       <div className="mt-3 grid gap-1 text-sm">
         {taskId !== null && (
@@ -160,6 +203,15 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
           </p>
         )}
       </div>
+
+      {showAnswerSection && (
+        <NodeRunAnswer
+          itemId={nodeItemId}
+          harness={harness}
+          runStatus={status}
+          variant="detail"
+        />
+      )}
 
       <section
         aria-labelledby="fields-h"

@@ -7,7 +7,7 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
@@ -18,6 +18,7 @@ import {
   type ReusablePass,
   resetApprovalsCache,
 } from "./approvals";
+import { DispatchPreview } from "./DispatchPreview";
 import { connectApprovalsLive } from "./live";
 
 class FakeEventSource extends EventTarget {
@@ -383,6 +384,76 @@ it("resets typed reason and notices when navigating between two approval detail 
   const nextReasonInput = screen.getByLabelText("Reason") as HTMLInputElement;
   expect(nextReasonInput.value).toBe("");
   expect(screen.queryByRole("status", { name: "Second approval required" })).toBeNull();
+});
+
+const nodeDispatch = {
+  task_id: 37,
+  agent: "builder-2",
+  run_id: "run-37-abcd",
+  node: "runner-1",
+  backend: "codex",
+  node_cwd: "/projects/checkout-37",
+  node_timeout_s: 90,
+  lease_seconds: 1800,
+  prompt_source: "task",
+  prompt_text: "Count π\n\n  <b>literal</b>  ",
+  prompt_bytes: 28,
+  prompt_sha256: "db19a606ad2ce2c81720a57359a4da9deb5c54ed29fd6364fd7abae8fac65d2f",
+};
+
+it("shows the parked node binding and exact task prompt alongside the original arguments", async () => {
+  detailResp = () => [200, {
+    ...pendingRow(37),
+    tool: "dispatch_task",
+    payload_complete: true,
+    payload: { ...nodeDispatch, timeout_s: 500, workdir: "/other", extra: "raw-only" },
+  }];
+  renderRoute("/approvals/37");
+  const preview = await screen.findByRole("region", { name: "Node dispatch" });
+  for (const value of ["#37", "run-37-abcd", "builder-2", "runner-1", "codex", "/projects/checkout-37", "90 s",
+    "28 bytes", nodeDispatch.prompt_sha256]) {
+    expect(within(preview).getByText(value)).toBeTruthy();
+  }
+  expect(preview.querySelector("pre")?.textContent).toBe(nodeDispatch.prompt_text);
+  expect(preview.querySelector("b")).toBeNull();
+  expect(preview.textContent).not.toMatch(/builder-1|1800|500 s|\/other|raw-only/);
+  expect(screen.getByText("Arguments").parentElement?.textContent).toContain("raw-only");
+  expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+  expect(reqs.map((r) => [r.method, r.url])).toEqual([["GET", "/api/approvals/37"]]);
+});
+
+it("uses the supplied prompt when the caller provided it and clears stale content on refresh", () => {
+  const approval = {
+    tool: "dispatch_task",
+    payload_complete: true,
+    payload: {
+      ...nodeDispatch, prompt_source: "args", prompt: "Run tests", prompt_bytes: undefined, prompt_text: undefined,
+      prompt_sha256: "3f6d6baf482b1dc0f98b22715a15ec258561d1374e251315436de3c3ad599304",
+    },
+  };
+  const { rerender } = render(<DispatchPreview approval={approval} />);
+  expect(screen.getByText("Run tests")).toBeTruthy();
+  expect(screen.getByText("9 bytes")).toBeTruthy();
+  rerender(<DispatchPreview approval={{ ...approval, payload_complete: false }} />);
+  expect(screen.queryByText("Run tests")).toBeNull();
+});
+
+it.each([
+  { tool: "dispatch_resume" },
+  { payload_complete: undefined },
+  { payload_omissions: ["prompt_text"] },
+  { payload: null },
+  { payload: { ...nodeDispatch, node: undefined } },
+  { payload: { ...nodeDispatch, node_cwd: " " } },
+  { payload: { ...nodeDispatch, backend: { name: "other" } } },
+  { payload: { ...nodeDispatch, node_timeout_s: 0 } },
+  { payload: { ...nodeDispatch, prompt_source: "args" } },
+  { payload: { ...nodeDispatch, prompt_bytes: 27 } },
+  { payload: { ...nodeDispatch, prompt_sha256: "short" } },
+])("does not infer a preview for an unrelated or incomplete payload (%#)", (patch) => {
+  const approval = { tool: "dispatch_task", payload_complete: true, payload: nodeDispatch, ...patch };
+  const { container } = render(<DispatchPreview approval={approval} />);
+  expect(container.firstChild).toBeNull();
 });
 
 it("warns and hides Approve when payload_complete is false on detail page", async () => {

@@ -60,9 +60,12 @@ use ua_core::{UaError, UaResult};
 use ua_org::authz::{Authority, Authz};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
-use super::now;
+use super::{now, plan_starts};
 use crate::families::agents::verified;
-use crate::families::tasks::{NewTask, PRIORITIES, insert_task, ledger_text, require_org};
+use crate::families::dispatch::{NODE_PROMPT_MAX_NOTES_CHARS, validate_safe_posix_path};
+use crate::families::node_queue::{DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S, NODE_BACKENDS};
+use crate::families::nodes::validate_node_name;
+use crate::families::tasks::{NewTask, PRIORITIES, check_slug, insert_task, ledger_text, require_org};
 use crate::registry::ToolCtx;
 
 /// `organization.v1.tools.proposals`: `org_id` on `work_proposals` and
@@ -115,10 +118,23 @@ BEGIN SELECT RAISE(ABORT, 'proposal or task belongs to another organization'); E
     ),
 };
 
+/// `governance.v6.proposal_planned_run`: optional `goal` on `work_proposals`
+/// and optional `planned_run_json` on `work_proposal_items` (task `#3490`,
+/// Part B step 1). Strictly additive nullable columns; existing rows get
+/// `NULL` and keep their `contract_digest` byte for byte.
+pub const PROPOSAL_PLANNED_RUN_PART: SchemaPart = SchemaPart {
+    name: "governance.v6.proposal_planned_run",
+    sql: "
+ALTER TABLE work_proposals ADD COLUMN goal TEXT;
+ALTER TABLE work_proposal_items ADD COLUMN planned_run_json TEXT;
+",
+};
+
 const STATUSES: [&str; 5] = ["pending", "approving", "approved", "rejected", "withdrawn"];
 const REPORTING_MODES: [&str; 2] = ["final_only", "milestones"];
 const MAX_ITEMS: usize = 50;
 const MAX_TITLE: usize = 200;
+const MAX_GOAL: usize = 2000;
 const MAX_NOTES: usize = 8000;
 const MAX_FILES: usize = 200;
 const MAX_PATH: usize = 500;
@@ -176,10 +192,80 @@ fn scope_from_value(v: &Value) -> ScopeIn {
     }
 }
 
-/// SHA-256 over the canonical JSON of an item's title, notes and scope.
-pub(crate) fn contract_digest(title: &str, notes: &str, scope: &Value) -> String {
-    let body = json!({ "notes": notes, "scope": scope, "title": title });
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedRunIn {
+    /// Agent slug to run the task (sets `next_owner` on approval).
+    pub agent: String,
+    /// Node name that will execute the task.
+    pub node: String,
+    /// Agent backend on the node (as in `dispatch_task`; not `acceptance` or `command`).
+    pub backend: String,
+    /// Safe absolute POSIX working directory on the node (sets `worktree_path` on approval).
+    pub cwd: String,
+    /// Run timeout in seconds, 1-21600 (default 3600).
+    pub timeout_s: Option<i64>,
+}
+
+fn planned_run_value(pr: Option<&PlannedRunIn>) -> UaResult<Option<Value>> {
+    let Some(pr) = pr else { return Ok(None) };
+    let agent = check_slug("planned_run.agent", &pr.agent)?;
+    let node = validate_node_name(&pr.node)?;
+    let backend = pr.backend.trim().to_ascii_lowercase();
+    if !NODE_BACKENDS.contains(&backend.as_str()) {
+        let allowed = NODE_BACKENDS
+            .iter()
+            .filter(|b| !matches!(**b, "acceptance" | "command"))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(UaError::invalid(format!("planned_run.backend must be one of {allowed}")));
+    }
+    if matches!(backend.as_str(), "acceptance" | "command") {
+        return Err(UaError::invalid("planned_run.backend cannot use the acceptance or command backend"));
+    }
+    let cwd = validate_safe_posix_path("planned_run.cwd", &pr.cwd)?;
+    let timeout_s = pr.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S);
+    if !(1..=MAX_TIMEOUT_S).contains(&timeout_s) {
+        return Err(UaError::invalid(format!("planned_run.timeout_s must be 1-{MAX_TIMEOUT_S}")));
+    }
+    Ok(Some(json!({
+        "agent": agent,
+        "backend": backend,
+        "cwd": cwd,
+        "node": node,
+        "timeout_s": timeout_s,
+    })))
+}
+
+fn planned_run_from_json(raw: &str) -> UaResult<PlannedRunIn> {
+    serde_json::from_str::<PlannedRunIn>(raw)
+        .map_err(|e| UaError::internal(format!("stored planned_run_json is invalid: {e}")))
+}
+
+/// SHA-256 over the canonical JSON of an item's title, notes, scope and
+/// (when present) planned run. Items without a planned run hash only
+/// `{notes, scope, title}`, keeping pre-planned-run digests byte for byte.
+pub(crate) fn contract_digest(
+    title: &str,
+    notes: &str,
+    scope: &Value,
+    planned_run: Option<&Value>,
+) -> String {
+    let body = match planned_run {
+        Some(pr) => json!({ "notes": notes, "planned_run": pr, "scope": scope, "title": title }),
+        None => json!({ "notes": notes, "scope": scope, "title": title }),
+    };
     hex::encode(Sha256::digest(canonical(&body).as_bytes()))
+}
+
+fn check_goal(v: Option<&str>) -> UaResult<Option<String>> {
+    let Some(g) = v else { return Ok(None) };
+    if g.chars().count() > MAX_GOAL {
+        return Err(UaError::invalid(format!("goal must be a string of at most {MAX_GOAL} chars")));
+    }
+    let trimmed = g.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
 fn check_title(v: &str, field: &str) -> UaResult<String> {
@@ -214,12 +300,13 @@ fn check_priority(v: Option<&str>) -> UaResult<String> {
 
 /// A validated item with its digest.
 #[derive(Debug, Clone)]
-struct Clean {
-    title: String,
+pub(super) struct Clean {
+    pub(super) title: String,
     notes: String,
     scope: Value,
     priority: String,
-    digest: String,
+    pub(super) planned_run: Option<Value>,
+    pub(super) digest: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -233,6 +320,8 @@ pub struct ItemIn {
     pub scope: Option<ScopeIn>,
     /// `high`, `med` (default) or `low`.
     pub priority: Option<String>,
+    /// Optional planned run `{agent, node, backend, cwd, timeout_s}`.
+    pub planned_run: Option<PlannedRunIn>,
 }
 
 fn clean_item(i: &ItemIn, index: usize) -> UaResult<Clean> {
@@ -240,8 +329,9 @@ fn clean_item(i: &ItemIn, index: usize) -> UaResult<Clean> {
     let notes = check_notes(i.notes.as_deref())?;
     let scope = scope_value(i.scope.as_ref())?;
     let priority = check_priority(i.priority.as_deref())?;
-    let digest = contract_digest(&title, &notes, &scope);
-    Ok(Clean { title, notes, scope, priority, digest })
+    let planned_run = planned_run_value(i.planned_run.as_ref())?;
+    let digest = contract_digest(&title, &notes, &scope, planned_run.as_ref());
+    Ok(Clean { title, notes, scope, priority, planned_run, digest })
 }
 
 /// Closes the contract block in a spawned task's notes. Anything after it is
@@ -253,25 +343,60 @@ pub(crate) const CONTRACT_END: &str = "[end contract]";
 fn compose_task_notes(
     notes: &str,
     scope_json: &str,
+    planned_run_json: Option<&str>,
     proposal_id: &str,
     index: i64,
     digest: &str,
     mode: &str,
 ) -> String {
-    let markers = format!(
-        "[proposal: {proposal_id}#{index}]\n[contract: {digest}]\n[scope: {scope_json}]\n[reporting: {mode}]\n\
-         {CONTRACT_END}"
-    );
+    let markers = match planned_run_json {
+        Some(pr) => format!(
+            "[proposal: {proposal_id}#{index}]\n[contract: {digest}]\n[scope: {scope_json}]\n\
+             [planned_run: {pr}]\n[reporting: {mode}]\n{CONTRACT_END}"
+        ),
+        None => format!(
+            "[proposal: {proposal_id}#{index}]\n[contract: {digest}]\n[scope: {scope_json}]\n\
+             [reporting: {mode}]\n{CONTRACT_END}"
+        ),
+    };
     if notes.is_empty() { markers } else { format!("{notes}\n\n{markers}") }
+}
+
+/// Refuse an item with a planned run whose composed contract block would be
+/// truncated by `node_prompt` (which keeps at most `NODE_PROMPT_MAX_NOTES_CHARS`
+/// characters, cutting trailing contract markers if exceeded).
+fn check_planned_run_prompt_fit(
+    notes: &str,
+    scope_json: &str,
+    planned_run_json: Option<&str>,
+    proposal_id: &str,
+    index: i64,
+    digest: &str,
+    mode: &str,
+) -> UaResult<()> {
+    if planned_run_json.is_none() {
+        return Ok(());
+    }
+    let composed = compose_task_notes(notes, scope_json, planned_run_json, proposal_id, index, digest, mode);
+    let len = composed.chars().count();
+    if len > NODE_PROMPT_MAX_NOTES_CHARS {
+        return Err(UaError::invalid(format!(
+            "item {index} with a planned run produces a {len}-character contract block, exceeding the \
+             {NODE_PROMPT_MAX_NOTES_CHARS}-character node prompt limit (shorten notes or scope so the \
+             contract markers are not cut)"
+        )));
+    }
+    Ok(())
 }
 
 // --- rows -----------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Proposal {
-    id: String,
+pub(super) struct Proposal {
+    pub(super) id: String,
     title: String,
-    proposer: String,
+    goal: Option<String>,
+    pub(super) proposer: String,
     proposer_user_id: Option<String>,
     legacy_proposer_ambiguous: bool,
     status: String,
@@ -285,6 +410,7 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Proposal> {
     Ok(Proposal {
         id: r.get("id")?,
         title: r.get("title")?,
+        goal: r.get("goal")?,
         proposer: r.get("proposer")?,
         proposer_user_id: r.get("proposer_user_id")?,
         legacy_proposer_ambiguous: r.get::<_, i64>("legacy_proposer_ambiguous")? != 0,
@@ -303,6 +429,7 @@ struct Item {
     notes: String,
     scope_json: String,
     priority: String,
+    planned_run_json: Option<String>,
     status: String,
     filed_digest: String,
     contract_digest: String,
@@ -321,6 +448,7 @@ fn item_from(r: &Row<'_>) -> rusqlite::Result<Item> {
         notes: r.get("notes")?,
         scope_json: r.get("scope_json")?,
         priority: r.get("priority")?,
+        planned_run_json: r.get("planned_run_json")?,
         status: r.get("status")?,
         filed_digest: r.get("filed_digest")?,
         contract_digest: r.get("contract_digest")?,
@@ -339,7 +467,7 @@ fn valid_id(id: &str) -> bool {
 
 /// Proposal `id` of organization `org`. Another organization's proposal
 /// answers exactly as a missing one.
-fn load(c: &Connection, org: &str, id: &str) -> UaResult<Proposal> {
+pub(super) fn load(c: &Connection, org: &str, id: &str) -> UaResult<Proposal> {
     let id = id.trim();
     let row = if valid_id(id) {
         c.query_row(
@@ -384,12 +512,18 @@ fn refresh(tx: &WriteTx<'_>, org: &str, id: &str) -> UaResult<&'static str> {
 }
 
 fn public_item(i: &Item) -> Value {
+    let planned_run = i
+        .planned_run_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or(Value::Null);
     json!({
         "index": i.idx,
         "title": i.title,
         "notes": i.notes,
         "scope": serde_json::from_str::<Value>(&i.scope_json).unwrap_or(Value::Null),
         "priority": i.priority,
+        "planned_run": planned_run,
         "status": i.status,
         "filed_digest": i.filed_digest,
         "contract_digest": i.contract_digest,
@@ -407,6 +541,7 @@ fn public(c: &Connection, org: &str, p: &Proposal, with_items: bool) -> UaResult
     let mut out = json!({
         "id": p.id,
         "title": p.title,
+        "goal": p.goal,
         "proposer": p.proposer,
         "status": p.status,
         "reporting_mode": p.reporting_mode,
@@ -415,7 +550,17 @@ fn public(c: &Connection, org: &str, p: &Proposal, with_items: bool) -> UaResult
         "withdrawn_at": p.withdrawn_at,
     });
     if with_items {
-        out["items"] = json!(its.iter().map(public_item).collect::<Vec<_>>());
+        let mut rows: Vec<Value> = its.iter().map(public_item).collect();
+        for (idx, status) in ua_store::plan_starts::task_statuses(c, org, &p.id)? {
+            if let Some(row) = rows.iter_mut().find(|r| r["index"] == json!(idx)) {
+                row["task_status"] = json!(status);
+            }
+        }
+        out["items"] = json!(rows);
+        let starts = plan_starts::public(c, org, &p.id)?;
+        if !starts.is_empty() {
+            out["starts"] = json!(starts);
+        }
     } else {
         let mut counts = serde_json::Map::new();
         for i in &its {
@@ -459,7 +604,9 @@ fn ledger_digest(org: &str, digest: &str) -> Value {
 pub struct FileArgs {
     /// The proposal's one-line title.
     pub title: String,
-    /// 1-50 items `{title, notes, scope: {repo, files}, priority}`.
+    /// Optional plain-text goal describing why the plan exists, at most 2000 characters.
+    pub goal: Option<String>,
+    /// 1-50 items `{title, notes, scope: {repo, files}, priority, planned_run?}`.
     pub items: Vec<ItemIn>,
     /// File for another identity (a human caller only); defaults to the caller.
     pub proposer: Option<String>,
@@ -492,7 +639,14 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
     };
     let proposer_user_id =
         if filing_for_self { ua_org::authz::person_user_id(&ctx.caller).map(str::to_string) } else { None };
+    // The verified agent that files a plan as itself is the plan's lead.
+    let proposer_agent_id = if filing_for_self && !ua_org::authz::person(&ctx.caller) {
+        ctx.caller.actor_agent_id(&who).map(str::to_string)
+    } else {
+        None
+    };
     let title = check_title(&a.title, "title")?;
+    let goal = check_goal(a.goal.as_deref())?;
     let mode = a.reporting_mode.unwrap_or_else(|| "final_only".into());
     if !REPORTING_MODES.contains(&mode.as_str()) {
         return Err(UaError::invalid(format!("reporting_mode must be one of {REPORTING_MODES:?}")));
@@ -505,6 +659,19 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
     }
     let clean = a.items.iter().enumerate().map(|(i, it)| clean_item(it, i)).collect::<UaResult<Vec<_>>>()?;
     let id = format!("wp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    for (i, it) in clean.iter().enumerate() {
+        let scope_json = canonical(&it.scope);
+        let planned_run_json = it.planned_run.as_ref().map(canonical);
+        check_planned_run_prompt_fit(
+            &it.notes,
+            &scope_json,
+            planned_run_json.as_deref(),
+            &id,
+            i as i64,
+            &it.digest,
+            &mode,
+        )?;
+    }
     let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
@@ -520,15 +687,30 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
             }
             let ts = now();
             tx.execute(
-                "INSERT INTO work_proposals (org_id, id, title, proposer, status, reporting_mode, created_at, \
-                 updated_at, proposer_user_id) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6, ?7)",
-                params![org, id, title, who, mode, ts, proposer_user_id],
+                "INSERT INTO work_proposals (org_id, id, title, goal, proposer, status, reporting_mode, created_at, \
+                 updated_at, proposer_user_id) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?7, ?8)",
+                params![org, id, title, goal, who, mode, ts, proposer_user_id],
             )?;
+            if let Some(agent_id) = &proposer_agent_id {
+                ua_store::plan_starts::set_proposer_agent_id(tx, &org, &id, agent_id)?;
+            }
             for (i, it) in clean.iter().enumerate() {
+                let planned_run_json = it.planned_run.as_ref().map(canonical);
                 tx.execute(
                     "INSERT INTO work_proposal_items (org_id, proposal_id, idx, title, notes, scope_json, priority, \
-                     status, filed_digest, contract_digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8)",
-                    params![org, id, i as i64, it.title, it.notes, canonical(&it.scope), it.priority, it.digest],
+                     planned_run_json, status, filed_digest, contract_digest) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+                    params![
+                        org,
+                        id,
+                        i as i64,
+                        it.title,
+                        it.notes,
+                        canonical(&it.scope),
+                        it.priority,
+                        planned_run_json,
+                        it.digest
+                    ],
                 )?;
             }
             emit(
@@ -559,6 +741,11 @@ pub struct ItemEdits {
     pub notes: Option<String>,
     pub scope: Option<ScopeIn>,
     pub priority: Option<String>,
+    /// Set or replace the item's planned run `{agent, node, backend, cwd, timeout_s}`.
+    pub planned_run: Option<PlannedRunIn>,
+    /// Set to `true` to remove an existing planned run from the item.
+    #[serde(default)]
+    pub clear_planned_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -568,8 +755,8 @@ pub struct Decision {
     pub index: i64,
     /// Approve (spawns one task) or reject.
     pub approve: bool,
-    /// Approval only: change title, notes, scope or priority; the contract
-    /// is re-frozen over the edited item.
+    /// Approval only: change title, notes, scope, priority or planned_run;
+    /// the contract is re-frozen over the edited item.
     pub edits: Option<ItemEdits>,
 }
 
@@ -583,12 +770,29 @@ pub struct DecideArgs {
     /// Optional; when given it must be the verified human caller. It never
     /// grants authority.
     pub approver: Option<String>,
+    /// Also approve one start of every approved item's planned run, exactly as
+    /// `work_proposal_start_preview` showed it. A hub owner signed in to the
+    /// Control Center only; omitted, approving creates tasks and starts nothing.
+    pub starts: Option<plan_starts::StartsIn>,
+}
+
+/// Whether `ctx` holds the identity, organization authority and profile
+/// required to decide work proposals in its own organization (the exact check
+/// `work_proposal_decide` runs). Used by `needs_you` to surface the `plans`
+/// source only to callers who may decide them.
+pub(crate) fn can_decide_work_proposals(ctx: &ToolCtx) -> bool {
+    ctx.allows_action("coordination_manage", "work_proposal_decide")
+        && verified(&ctx.caller).is_some()
+        && ua_org::authz::human(&ctx.caller)
+        && Authz::new(ctx.hub.cfg())
+            .require(&ctx.caller, &[Authority::TransitionalHuman], &ctx.caller.org_id)
+            .is_ok()
 }
 
 /// The verified human deciding. The same rule as `approval_resolve`: the
 /// caller must be a verified human identity. An `approver` named in the
 /// arguments is never trusted; it must match the caller when given.
-fn approver(ctx: &ToolCtx, named: Option<&str>) -> UaResult<String> {
+pub(super) fn approver(ctx: &ToolCtx, named: Option<&str>) -> UaResult<String> {
     let refusal = "only a verified human operator may approve or reject work proposal items; agents may file \
                    proposals but not decide them";
     let named = named.map(str::trim).filter(|n| !n.is_empty());
@@ -611,44 +815,66 @@ fn approver(ctx: &ToolCtx, named: Option<&str>) -> UaResult<String> {
 
 fn apply_edits(i: &Item, edits: Option<&ItemEdits>) -> UaResult<(Clean, bool)> {
     let scope: Value = serde_json::from_str(&i.scope_json).unwrap_or(json!({ "files": [], "repo": null }));
+    let existing_pr_in = i.planned_run_json.as_deref().map(planned_run_from_json).transpose()?;
     let Some(e) = edits else {
+        let planned_run = planned_run_value(existing_pr_in.as_ref())?;
         return Ok((
             Clean {
                 title: i.title.clone(),
                 notes: i.notes.clone(),
                 scope,
                 priority: i.priority.clone(),
+                planned_run,
                 digest: i.contract_digest.clone(),
             },
             i.edited,
         ));
     };
-    if e.title.is_none() && e.notes.is_none() && e.scope.is_none() && e.priority.is_none() {
+    if e.planned_run.is_some() && e.clear_planned_run {
+        return Err(UaError::invalid(format!(
+            "edits for item {} must pass either planned_run or clear_planned_run=true, not both",
+            i.idx
+        )));
+    }
+    if e.title.is_none()
+        && e.notes.is_none()
+        && e.scope.is_none()
+        && e.priority.is_none()
+        && e.planned_run.is_none()
+        && !e.clear_planned_run
+    {
         return Err(UaError::invalid(format!("edits for item {} must change something", i.idx)));
     }
+    let merged_planned_run = if e.clear_planned_run {
+        None
+    } else if e.planned_run.is_some() {
+        e.planned_run.clone()
+    } else {
+        existing_pr_in
+    };
     let merged = ItemIn {
         title: e.title.clone().unwrap_or_else(|| i.title.clone()),
         notes: Some(e.notes.clone().unwrap_or_else(|| i.notes.clone())),
         scope: Some(e.scope.clone().unwrap_or_else(|| scope_from_value(&scope))),
         priority: Some(e.priority.clone().unwrap_or_else(|| i.priority.clone())),
+        planned_run: merged_planned_run,
     };
     Ok((clean_item(&merged, i.idx as usize)?, true))
 }
 
-/// `coordination_manage(action="work_proposal_decide")`.
-pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResult<Value> {
-    let org = ctx.caller.org_id.clone();
-    let who = approver(&ctx, a.approver.as_deref())?;
-    // The organization half of authority: a decision acts on the caller's
-    // organization's proposal, which `authz` admits only for the default
-    // organization today, so another organization's human is refused
-    // (`org_mismatch`) before anything is read.
-    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::TransitionalHuman], &org)?;
-    if a.decisions.is_empty() {
+/// The organization half of a decider's authority.
+pub(super) fn require_decider(ctx: &ToolCtx, org: &str) -> UaResult<()> {
+    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::TransitionalHuman], org)?;
+    Ok(())
+}
+
+/// Refuse a malformed list of decisions.
+pub(super) fn check_decisions(decisions: &[Decision]) -> UaResult<()> {
+    if decisions.is_empty() {
         return Err(UaError::invalid("decide needs at least one decision {index, approve, edits?}"));
     }
     let mut seen = BTreeSet::new();
-    for d in &a.decisions {
+    for d in decisions {
         if d.index < 0 {
             return Err(UaError::invalid("decision index must be a non-negative integer"));
         }
@@ -659,24 +885,117 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
             return Err(UaError::invalid(format!("only an approval may carry edits (item {})", d.index)));
         }
     }
+    Ok(())
+}
+
+/// The proposal and its items, refused unless every decided item is pending.
+fn pending_items(
+    c: &Connection,
+    org: &str,
+    pid: &str,
+    decisions: &[Decision],
+) -> UaResult<(Proposal, Vec<Item>)> {
+    let p = load(c, org, pid)?;
+    let pid = &p.id;
+    if p.status == "withdrawn" {
+        return Err(UaError::conflict(format!("work proposal {pid} is withdrawn")));
+    }
+    let rows = items(c, org, pid)?;
+    for d in decisions {
+        let Some(row) = rows.iter().find(|r| r.idx == d.index) else {
+            return Err(UaError::invalid(format!("work proposal {pid} has no item {}", d.index)));
+        };
+        if row.status != "pending" {
+            return Err(UaError::conflict(format!("item {} is {}, not pending", d.index, row.status)));
+        }
+    }
+    Ok((p, rows))
+}
+
+/// Each approved item as the decisions would freeze it.
+fn frozen_items(rows: &[Item], decisions: &[Decision]) -> UaResult<Vec<(i64, Clean)>> {
+    let mut out = Vec::new();
+    for d in decisions.iter().filter(|d| d.approve) {
+        let Some(row) = rows.iter().find(|r| r.idx == d.index) else { continue };
+        out.push((d.index, apply_edits(row, d.edits.as_ref())?.0));
+    }
+    Ok(out)
+}
+
+/// The proposal and the items `decisions` would approve, as they would be
+/// frozen (the start preview's input).
+pub(super) fn approved_items(
+    c: &Connection,
+    org: &str,
+    pid: &str,
+    decisions: &[Decision],
+) -> UaResult<(Proposal, Vec<(i64, Clean)>)> {
+    let (p, rows) = pending_items(c, org, pid, decisions)?;
+    let frozen = frozen_items(&rows, decisions)?;
+    Ok((p, frozen))
+}
+
+/// The contract block the task of item `idx` will start with.
+pub(super) fn task_notes(p: &Proposal, idx: i64, item: &Clean) -> String {
+    compose_task_notes(
+        &item.notes,
+        &canonical(&item.scope),
+        item.planned_run.as_ref().map(canonical).as_deref(),
+        &p.id,
+        idx,
+        &item.digest,
+        &p.reporting_mode,
+    )
+}
+
+/// Whether item `idx` still stands approved for `task_id` under `digest`, in
+/// a proposal nobody withdrew.
+pub(super) fn item_is_approved(
+    c: &Connection,
+    org: &str,
+    pid: &str,
+    idx: i64,
+    task_id: i64,
+    digest: &str,
+) -> UaResult<bool> {
+    let p = load(c, org, pid)?;
+    Ok(p.withdrawn_at.is_none()
+        && items(c, org, pid)?.iter().any(|i| {
+            i.idx == idx
+                && i.status == "approved"
+                && i.task_id == Some(task_id)
+                && i.contract_digest == digest
+        }))
+}
+
+/// `coordination_manage(action="work_proposal_decide")`.
+pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResult<Value> {
+    let org = ctx.caller.org_id.clone();
+    let who = approver(&ctx, a.approver.as_deref())?;
+    // The organization half of authority: a decision acts on the caller's
+    // organization's proposal, which `authz` admits only for the default
+    // organization today, so another organization's human is refused
+    // (`org_mismatch`) before anything is read.
+    require_decider(&ctx, &org)?;
+    check_decisions(&a.decisions)?;
+    let proof = a.starts.as_ref().map(|_| plan_starts::OwnerProof::of(&ctx)).transpose()?;
+    let cfg = ctx.hub.cfg().clone();
     let pid = a.proposal_id.trim().to_string();
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
-            let p = load(tx, &org, &pid)?;
-            if p.status == "withdrawn" {
-                return Err(UaError::conflict(format!("work proposal {pid} is withdrawn")));
-            }
-            let rows = items(tx, &org, &pid)?;
-            for d in &a.decisions {
-                let Some(row) = rows.iter().find(|r| r.idx == d.index) else {
-                    return Err(UaError::invalid(format!("work proposal {pid} has no item {}", d.index)));
-                };
-                if row.status != "pending" {
-                    return Err(UaError::conflict(format!("item {} is {}, not pending", d.index, row.status)));
+            let (p, rows) = pending_items(tx, &org, &pid, &a.decisions)?;
+            // What would start, resolved again here: it must be what the
+            // approver was shown, or nothing is decided.
+            let offer = match (&a.starts, &proof) {
+                (Some(asked), Some(proof)) => {
+                    let approved = frozen_items(&rows, &a.decisions)?;
+                    Some((plan_starts::offer_as_shown(tx, &cfg, proof, &org, &p, &approved, asked)?, proof))
                 }
-            }
+                _ => None,
+            };
+            let mut started = Vec::new();
             let ts = now();
             for d in a.decisions.iter().filter(|d| !d.approve) {
                 let Some(row) = rows.iter().find(|r| r.idx == d.index) else { continue };
@@ -698,20 +1017,40 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
                 let Some(row) = rows.iter().find(|r| r.idx == d.index) else { continue };
                 let (frozen, edited) = apply_edits(row, d.edits.as_ref())?;
                 let scope_json = canonical(&frozen.scope);
-                let notes =
-                    compose_task_notes(&frozen.notes, &scope_json, &pid, d.index, &frozen.digest, &p.reporting_mode);
-                // The task is created in the proposal's organization.
-                let task_id = insert_task(
-                    tx,
-                    &org,
-                    NewTask::simple(frozen.title.clone(), notes, &frozen.priority),
-                    &who,
+                let planned_run_json = frozen.planned_run.as_ref().map(canonical);
+                check_planned_run_prompt_fit(
+                    &frozen.notes,
+                    &scope_json,
+                    planned_run_json.as_deref(),
+                    &pid,
+                    d.index,
+                    &frozen.digest,
+                    &p.reporting_mode,
                 )?;
+                let notes = compose_task_notes(
+                    &frozen.notes,
+                    &scope_json,
+                    planned_run_json.as_deref(),
+                    &pid,
+                    d.index,
+                    &frozen.digest,
+                    &p.reporting_mode,
+                );
+                // The task is created in the proposal's organization. When the
+                // approved item carries a planned run, set `next_owner` and
+                // `worktree_path` atomically in the same transaction — no claim,
+                // no dispatch.
+                let mut new_task = NewTask::simple(frozen.title.clone(), notes, &frozen.priority);
+                if let Some(pr) = &frozen.planned_run {
+                    new_task.next_owner = pr.get("agent").and_then(Value::as_str).map(str::to_string);
+                    new_task.worktree_path = pr.get("cwd").and_then(Value::as_str).map(str::to_string);
+                }
+                let task_id = insert_task(tx, &org, new_task, &who)?;
                 tx.execute(
                     "UPDATE work_proposal_items SET title = ?3, notes = ?4, scope_json = ?5, priority = ?6, \
-                     contract_digest = ?7, edited = ?8, status = 'approved', approving_by = ?9, approving_at = ?10, \
-                     decided_by = ?9, decided_at = ?10, task_id = ?11 \
-                     WHERE org_id = ?12 AND proposal_id = ?1 AND idx = ?2 AND status = 'pending'",
+                     planned_run_json = ?7, contract_digest = ?8, edited = ?9, status = 'approved', \
+                     approving_by = ?10, approving_at = ?11, decided_by = ?10, decided_at = ?11, task_id = ?12 \
+                     WHERE org_id = ?13 AND proposal_id = ?1 AND idx = ?2 AND status = 'pending'",
                     params![
                         pid,
                         d.index,
@@ -719,6 +1058,7 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
                         frozen.notes,
                         scope_json,
                         frozen.priority,
+                        planned_run_json,
                         frozen.digest,
                         edited as i64,
                         who,
@@ -736,6 +1076,13 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
                             "contract_digest": ledger_digest(&org, &frozen.digest), "edited": edited,
                             "task_id": task_id }),
                 )?;
+                if let Some((offer, proof)) = &offer {
+                    plan_starts::approve(tx, &cfg, proof, &org, &pid, offer, d.index, task_id)?;
+                    started.push(task_id);
+                }
+            }
+            if let Some((offer, proof)) = &offer {
+                plan_starts::tell_lead(tx, &cfg, proof, &org, &pid, offer, &started)?;
             }
             refresh(tx, &org, &pid)?;
             Ok(json!({ "ok": true, "proposal": public(tx, &org, &load(tx, &org, &pid)?, true)? }))
@@ -1091,7 +1438,16 @@ pub(crate) fn check_contract(
     }
     let scope: Value = serde_json::from_str(&row.scope_json).unwrap_or(Value::Null);
     let scope = scope_value(Some(&scope_from_value(&scope)))?;
-    if contract_digest(&row.title, &row.notes, &scope) != row.contract_digest {
+    let planned_run = match row.planned_run_json.as_deref() {
+        Some(raw) => {
+            let parsed = serde_json::from_str::<PlannedRunIn>(raw)
+                .map_err(|_| mismatch(format!("{at}: the frozen item's planned_run is malformed")))?;
+            planned_run_value(Some(&parsed))
+                .map_err(|_| mismatch(format!("{at}: the frozen item's planned_run is invalid")))?
+        }
+        None => None,
+    };
+    if contract_digest(&row.title, &row.notes, &scope, planned_run.as_ref()) != row.contract_digest {
         return Err(mismatch(format!("{at}: the frozen item no longer matches its contract digest")));
     }
     if contracts != [row.contract_digest.clone()] {
@@ -1102,7 +1458,15 @@ pub(crate) fn check_contract(
     }
     // The whole block, closing delimiter included, must stand at the start
     // of the notes; text after it is commentary outside the work order.
-    let expected = compose_task_notes(&row.notes, &row.scope_json, &pid, idx, &row.contract_digest, &mode);
+    let expected = compose_task_notes(
+        &row.notes,
+        &row.scope_json,
+        row.planned_run_json.as_deref(),
+        &pid,
+        idx,
+        &row.contract_digest,
+        &mode,
+    );
     if !(notes == expected || notes.starts_with(&format!("{expected}\n"))) {
         return Err(mismatch(format!("{at}: the task notes differ from the approved contract")));
     }
@@ -1126,7 +1490,7 @@ mod tests {
             canonical(&body),
             r#"{"notes":"n","scope":{"files":["a.rs","b.rs"],"repo":"o/r"},"title":"t"}"#
         );
-        assert_eq!(contract_digest("t", "n", &scope).len(), 64);
+        assert_eq!(contract_digest("t", "n", &scope, None).len(), 64);
     }
 
     /// The digest sorts keys itself: a scope object built in another key
@@ -1141,17 +1505,31 @@ mod tests {
         rev.insert("files".into(), json!(["a.rs"]));
         let (fwd, rev) = (Value::Object(fwd), Value::Object(rev));
         assert_eq!(canonical(&fwd), canonical(&rev));
-        assert_eq!(contract_digest("t", "n", &fwd), contract_digest("t", "n", &rev));
+        assert_eq!(contract_digest("t", "n", &fwd, None), contract_digest("t", "n", &rev, None));
     }
 
     #[test]
     fn the_contract_block_ends_with_its_delimiter() {
-        let block = compose_task_notes("do it", "{}", "wp_0123456789ab", 0, "d", "final_only");
+        let block = compose_task_notes("do it", "{}", None, "wp_0123456789ab", 0, "d", "final_only");
         assert!(block.starts_with("do it\n\n[proposal: wp_0123456789ab#0]\n"), "{block}");
         assert!(block.ends_with(&format!("[reporting: final_only]\n{CONTRACT_END}")), "{block}");
         assert!(
-            compose_task_notes("", "{}", "wp_0123456789ab", 0, "d", "final_only").starts_with("[proposal:")
+            compose_task_notes("", "{}", None, "wp_0123456789ab", 0, "d", "final_only")
+                .starts_with("[proposal:")
         );
+        let with_pr = compose_task_notes(
+            "do it",
+            "{}",
+            Some(
+                r#"{"agent":"builder-1","backend":"agy","cwd":"/repo","node":"workstation","timeout_s":180}"#,
+            ),
+            "wp_0123456789ab",
+            0,
+            "d",
+            "final_only",
+        );
+        assert!(with_pr.contains("[planned_run: "), "{with_pr}");
+        assert!(with_pr.ends_with(&format!("[reporting: final_only]\n{CONTRACT_END}")), "{with_pr}");
     }
 
     #[test]

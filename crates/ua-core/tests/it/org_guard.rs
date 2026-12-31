@@ -20,11 +20,11 @@
 //!   a managed token's or a session credential's, which must be its
 //!   agent's), and nowhere else does;
 //! - nothing assigns `.org_id = ...` except from `DEFAULT_ORG`;
-//! - `Caller::system_for` is called nowhere except the GitHub family's
-//!   [`SYSTEM_FOR_ALLOWED`] site: callerless per-organization work (a
+//! - `Caller::system_for` and `Caller::system_job` are called nowhere except
+//!   the [`SYSTEM_FOR_ALLOWED`] sites: callerless per-organization work (a
 //!   webhook delivery verified by an organization's own secret, a poll with
-//!   its own token) acts as the hub identity in that organization, and
-//!   nowhere else does;
+//!   its own token, a steering nudge) acts as a hub job in that
+//!   organization, and nothing else does;
 //! - `github_caller_for(` (that site's wrapper, a caller for any
 //!   organization) is called only inside `families/github/`.
 //!
@@ -104,8 +104,8 @@ fn org_field(body: &str) -> Option<&str> {
     None
 }
 
-/// The only places `Caller::system_for` may be called outside tests, as
-/// (path suffix, calls allowed there): the GitHub family's
+/// The only places `Caller::system_for` or `Caller::system_job` may be called
+/// outside tests, as (path suffix, calls allowed there): the GitHub family's
 /// `github_caller_for`, and the steering reactor's `reactor_caller`, each a
 /// narrow-grant hub identity acting strictly for its own organization.
 const SYSTEM_FOR_ALLOWED: &[(&str, usize)] =
@@ -190,6 +190,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::questions::record` (task #3406): `agent.question.*` events
     // carry the organization of the question.
     ("ua-store/src/questions.rs", "org", 1),
+    // `ua_store::plan_starts::append_event` (task #3491): plan start events
+    // carry the organization of the start.
+    ("ua-store/src/plan_starts.rs", "org", 1),
     // `ua_store::handoff_bindings` (tasks #3103, #3221): binding, receipt
     // grant, and forge-merge events carry the organization of the row they
     // describe.
@@ -217,8 +220,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // events land on the affected organization's ledger partition.
     ("ua-store/src/kg.rs", "org_id", 1),
     // `approvals.rs` (task #3106): approval events (`requested`, `consumed`,
-    // `resolved`, `refused`) are written to the approval row's organization.
-    ("ua-tools/src/approvals.rs", "org", 3),
+    // `resolved`, `refused`) are written to the approval row's organization,
+    // and so are those of a plan start's approval (task #3491).
+    ("ua-tools/src/approvals.rs", "org", 6),
     ("ua-tools/src/approvals.rs", "&row.org_id", 1),
     // `ua-deliverables` (task #3107): deliverable lifecycle events (`created`,
     // `revised`, `release_*`, `tampered`) are written to the deliverable's
@@ -618,10 +622,15 @@ fn findings_with_default_ratchet(
         let unix = path.to_string_lossy().replace('\\', "/");
         let mut allowed =
             SYSTEM_FOR_ALLOWED.iter().find(|(suffix, _)| unix.ends_with(suffix)).map_or(0, |(_, n)| *n);
-        for at in find_all(&m, "system_for(") {
+        let defines = unix.ends_with("ua-core/src/identity.rs");
+        for at in find_all(&m, "system_for(").chain(find_all(&m, "system_job(")) {
             let line_start = m[..at].rfind('\n').map_or(0, |n| n + 1);
             let line = m[line_start..].lines().next().unwrap_or("");
             if line.contains("fn system_for(") || line.contains("Self::system_for(DEFAULT_ORG)") {
+                continue;
+            }
+            // `system_job` is `system_for` under a label; its calls count here.
+            if defines && (line.contains("fn system_job(") || line.contains("..Self::system_for(org_id)")) {
                 continue;
             }
             if allowed > 0 {
@@ -629,7 +638,7 @@ fn findings_with_default_ratchet(
                 continue;
             }
             out.push(format!(
-                "{name}:{}: calls Caller::system_for before memberships exist",
+                "{name}:{}: calls Caller::system_for or system_job outside SYSTEM_FOR_ALLOWED",
                 line_of(&m, at)
             ));
         }
@@ -704,12 +713,15 @@ fn the_guard_catches_a_caller_in_another_organization() {
             .is_empty()
     );
     assert_eq!(one("fn f() { Caller::system_for(\"org-b\"); }").len(), 1);
+    assert_eq!(one("fn f() { Caller::system_job(\"x\", \"org-b\"); }").len(), 1);
     // The GitHub family's one site is allowed, a second call there is not.
     let github = |src: &str| {
         findings(&[(PathBuf::from("crates/ua-tools/src/families/github/mod.rs"), src.to_string())])
     };
     assert!(github("fn f(o: &str) { Caller::system_for(o); }").is_empty());
     assert_eq!(github("fn f(o: &str) { Caller::system_for(o); Caller::system_for(o); }").len(), 1);
+    assert!(github("fn f(o: &str) { Caller::system_job(\"x\", o); }").is_empty());
+    assert_eq!(github("fn f(o: &str) { Caller::system_job(\"x\", o); Caller::system_for(o); }").len(), 1);
     // `github_caller_for` is callable inside the GitHub family only.
     let at = |path: &str, src: &str| findings(&[(PathBuf::from(path), src.to_string())]);
     let call = "fn f(o: &str) { let c = github_caller_for(o); }";

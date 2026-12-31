@@ -47,12 +47,14 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, UaError};
-use ua_tools::ApprovalRequest;
 use ua_tools::approvals::{self, RequestState};
+use ua_tools::org_limits::Work;
+use ua_tools::{ApprovalRequest, Spend};
 
 use crate::AppState;
 use crate::api::status_for;
 use crate::auth::{AuthIdentity, caller_for, session_key};
+use crate::limits;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -102,7 +104,7 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 
 /// External error message safe for HTTP responses: internal errors log at warn
 /// level and return `"internal error"` instead of leaking store or OS details.
-pub(crate) fn public_error_message(e: &UaError) -> String {
+pub fn public_error_message(e: &UaError) -> String {
     match e {
         UaError::Internal(msg) => {
             tracing::warn!(error = %msg, "internal error masked from HTTP response");
@@ -113,6 +115,9 @@ pub(crate) fn public_error_message(e: &UaError) -> String {
 }
 
 pub(crate) fn tool_err(e: &UaError) -> Response {
+    if let Some(refused) = limits::refused(e) {
+        return refused;
+    }
     let mut body = json!({ "error": public_error_message(e), "code": e.code() });
     if let UaError::Denied { reason_code, .. } | UaError::NotImplemented { reason_code, .. } = e {
         body["reason_code"] = json!(reason_code);
@@ -229,7 +234,9 @@ const ACTIVE: [&str; 4] = ["open", "doing", "waiting_review", "blocked"];
 
 /// Run a composed view (`GET /api/tasks`, `GET /api/board`) under `page_reads`
 /// for a verified human's browser session (0 `tool_calls` rows) or `page_view`
-/// (1 summary row under `tool`) for every other caller.
+/// (1 summary row under `tool`) for every other caller. However many reads it
+/// takes, it is one request of the organization's budget; a refused one runs
+/// nothing and writes no row.
 async fn run_page_view<F: std::future::Future<Output = Response>>(
     state: &AppState,
     id: &AuthIdentity,
@@ -238,11 +245,19 @@ async fn run_page_view<F: std::future::Future<Output = Response>>(
     tool: &'static str,
     view: F,
 ) -> Response {
-    if session.is_some() && id.verified && id.kind == ActorKind::Human {
-        ua_tools::registry::page_reads(view).await
-    } else {
-        ua_tools::registry::page_view(&state.hub, who, tool, view).await
-    }
+    let spend = Spend::Work { operation: tool, work: Work::Read };
+    let permit = match limits::request(state, who, spend).await {
+        Ok(permit) => permit,
+        Err(e) => return tool_err(&e),
+    };
+    limits::holding(permit, async {
+        if session.is_some() && id.verified && id.kind == ActorKind::Human {
+            ua_tools::registry::page_reads(view).await
+        } else {
+            ua_tools::registry::page_view(&state.hub, who, tool, view).await
+        }
+    })
+    .await
 }
 
 /// The `tool_calls` name of a `/api/tasks` view by a caller other than a
@@ -785,6 +800,7 @@ async fn approval_detail(
             // answers exactly as a missing one.
             let org = caller.org_id.clone();
             let cfg = hub.cfg().clone();
+            let ui_fence = ua_tools::people::current_ui_session();
             hub.db()
                 .read_async(move |c| {
                     let row = match approvals::get_with_cfg(c, &cfg, &org, approval_id) {
@@ -793,7 +809,7 @@ async fn approval_detail(
                         Err(other) => return Err(other),
                     };
                     let refusal = if row.status == "pending" {
-                        approvals::approve_refusal(c, &cfg, &row, &caller)?
+                        approvals::approve_refusal(c, &cfg, &row, &caller, ui_fence.as_ref())?
                     } else {
                         None
                     };
@@ -942,13 +958,13 @@ async fn approval_request(
     // secret value is not parked in the approvals table.
     // A consolidated tool's action is requested under the name its gate binds
     // (the standalone tool, or `tool:action`), as the call itself would park it.
-    let (tool, payload, reusable_eligible) = match state
+    let (tool, payload, reusable_eligible, permit) = match state
         .registry
-        .approval_request(&state.hub, &caller, &tool, payload)
+        .approval_request_held(&state.hub, &caller, &tool, payload)
         .await
     {
-        Ok(ApprovalRequest::Payload { tool, payload, reusable_eligible }) => {
-            (tool, payload, reusable_eligible)
+        Ok((ApprovalRequest::Payload { tool, payload, reusable_eligible }, permit)) => {
+            (tool, payload, reusable_eligible, permit)
         }
         Err(e) if e.reason_code() == Some("secret_args_unprojected") => {
             return (
@@ -957,10 +973,10 @@ async fn approval_request(
             )
                 .into_response();
         }
-        Ok(ApprovalRequest::NotGated) => {
+        Ok((ApprovalRequest::NotGated, _)) => {
             return err(StatusCode::CONFLICT, format!("tool {tool:?} is not configured to require approval"));
         }
-        Ok(ApprovalRequest::GatesInHandler) => {
+        Ok((ApprovalRequest::GatesInHandler, _)) => {
             return err(
                 StatusCode::CONFLICT,
                 format!(
@@ -972,7 +988,7 @@ async fn approval_request(
         Err(e) => return tool_err(&e),
     };
     let (hub, c, t, p) = (state.hub.clone(), caller.clone(), tool.clone(), payload.clone());
-    let res = state
+    let filed = state
         .hub
         .db()
         .write_async(move |tx| {
@@ -1024,8 +1040,8 @@ async fn approval_request(
                 &p,
                 reusable_eligible,
             )?))
-        })
-        .await;
+        });
+    let res = limits::holding(permit, filed).await;
     let (status, approval_id, decision, reason) = match res {
         Ok(RequestOutcome::Recorded(state)) => {
             let code = if matches!(state, RequestState::Pending { .. }) {
@@ -1132,8 +1148,10 @@ async fn sessions(
             Json(v).into_response()
         }
         Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
-        Err(e) => (status_for(&e), Json(json!({ "sessions": [], "error": public_error_message(&e) })))
-            .into_response(),
+        Err(e) => limits::refused(&e).unwrap_or_else(|| {
+            (status_for(&e), Json(json!({ "sessions": [], "error": public_error_message(&e) })))
+                .into_response()
+        }),
     }
 }
 

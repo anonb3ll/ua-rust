@@ -48,44 +48,31 @@ async fn seed(hub: &TestHub) {
     }
 }
 
-const PAGES: [&str; 2] = ["/ui/kg", "/ui/computations"];
-
 #[tokio::test]
 async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
     let hub = TestHub::new(config());
     seed(&hub).await;
     let cookie = hub.sign_in("operator").await;
     let before = total(&hub);
-    // (Not /ui/agents: `session_list` reaps stale sessions, a write, so it is
-    // not read-only and its row is kept.)
-    for uri in PAGES {
-        let resp = hub.send(get(uri, Some(&cookie), None)).await;
-        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-    }
-    // `/api/board` composes `task_list`, `dependency_list`, and `delegate_list`
-    // inside `page_reads`: a human browser session writes no `tool_calls` rows.
+    // `/api/board` and `/api/tasks` compose their inner reads inside
+    // `page_reads`: a human browser session writes no `tool_calls` rows.
     let board = hub.send(get("/api/board?include_cancelled=1", Some(&cookie), None)).await;
     assert_eq!(board.status(), StatusCode::OK);
     assert!(text_body(board).await.contains("Wire the board"));
+    let tasks = hub.send(get("/api/tasks", Some(&cookie), None)).await;
+    assert_eq!(tasks.status(), StatusCode::OK);
+    let tasks_json: Value = serde_json::from_str(&text_body(tasks).await).unwrap();
+    assert_eq!(tasks_json["total"], 2, "{tasks_json}");
+    // Retired classic routes redirect without writing any `tool_calls` row.
+    for uri in ["/ui/agents", "/ui/messages"] {
+        let resp = hub.send(get(uri, Some(&cookie), None)).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{uri}");
+    }
     assert_eq!(total(&hub), before, "a page view wrote tool_calls rows: {:?}", rows(&hub));
-
-    // An agent caller on a composed `/ui` page still records each inner read.
-    let agent_kg = hub.send(get("/ui/kg", None, Some(BUILDER))).await;
-    assert_eq!(agent_kg.status(), StatusCode::OK);
-    assert!(
-        rows(&hub).iter().any(|(tool, page, count)| tool == "kg_ontology_get" && !page && *count == 1),
-        "agent /ui/kg view should record kg_ontology_get: {:?}",
-        rows(&hub)
-    );
-    assert!(
-        rows(&hub).iter().any(|(tool, page, count)| tool == "kg_review_queue" && !page && *count == 1),
-        "agent /ui/kg view should record kg_review_queue: {:?}",
-        rows(&hub)
-    );
 }
 
-/// An agent bearer token reading the board is recorded: one summary row per
-/// view (not the six or eight inner reads), visible to the activity, perf
+/// An agent bearer token reading composed views is recorded: one summary row
+/// per view (not the six or eight inner reads), visible to the activity, perf
 /// and evidence reports.
 #[tokio::test]
 async fn an_agent_reading_the_board_leaves_one_summary_row_per_view() {
@@ -113,14 +100,15 @@ async fn an_agent_reading_the_board_leaves_one_summary_row_per_view() {
         .unwrap();
     assert_eq!(builder, 2);
 
-    // The same agent on a /ui page is recorded call by call (`kg_ontology_get` + `kg_review_queue`).
+    // `/api/tasks` likewise writes one summary row (`api_tasks`) for an agent.
     let before = total(&hub);
-    assert_eq!(hub.send(get("/ui/kg", None, Some(BUILDER))).await.status(), StatusCode::OK);
-    assert_eq!(total(&hub), before + 2, "{:?}", rows(&hub));
+    assert_eq!(hub.send(get("/api/tasks", None, Some(BUILDER))).await.status(), StatusCode::OK);
+    assert_eq!(total(&hub), before + 1, "{:?}", rows(&hub));
+    assert!(rows(&hub).contains(&("api_tasks".to_string(), false, 1)), "{:?}", rows(&hub));
 }
 
 /// With a policy file loaded every call reserves its row up front (rate
-/// limits must count it), so a page view records its reads even for a
+/// limits must count it), so a composed page view records its reads even for a
 /// human's browser session.
 #[tokio::test]
 async fn with_a_policy_file_every_page_read_keeps_its_row() {
@@ -136,9 +124,13 @@ async fn with_a_policy_file_every_page_read_keeps_its_row() {
     seed(&hub).await;
     let cookie = hub.sign_in("operator").await;
     let before = total(&hub);
-    assert_eq!(hub.send(get("/ui/kg", Some(&cookie), None)).await.status(), StatusCode::OK);
+    assert_eq!(hub.send(get("/api/board", Some(&cookie), None)).await.status(), StatusCode::OK);
     let after = rows(&hub);
-    assert_eq!(total(&hub), before + 2, "{after:?}");
+    assert!(total(&hub) > before, "policy file must record composed page reads: {after:?}");
+    assert!(
+        after.iter().any(|(tool, page, count)| tool == "task_list" && !page && *count >= 1),
+        "expected reserved task_list rows: {after:?}"
+    );
     assert!(after.iter().all(|(_, page, _)| !page), "reserved rows are ordinary rows: {after:?}");
 }
 

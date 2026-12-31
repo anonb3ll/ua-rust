@@ -83,9 +83,6 @@ export function KgEntityPage({
           ← Knowledge
         </Link>
         <div className="flex items-center gap-3">
-          <a href={`/ui/kg/entities/${encodeURIComponent(canonicalId)}`} className="text-sm">
-            Classic view
-          </a>
           <button
             type="button"
             className="btn"

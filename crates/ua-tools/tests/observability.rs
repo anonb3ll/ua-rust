@@ -667,7 +667,7 @@ async fn doctor_tells_another_organization_nothing_about_the_hub_host_database_o
         assert!(b["host"].is_null(), "{b}");
         assert!(b["database"].is_null(), "{b}");
         assert_eq!(b["deep_checks"], false, "{b}");
-        for cap in ["database", "policy_file"] {
+        for cap in ["database", "store_writer", "policy_file"] {
             let row = line(&b, cap);
             assert_eq!(row["status"], "DORMANT", "{row}");
             assert_eq!(row["detail"], "not available to this organization", "{row}");

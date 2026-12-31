@@ -61,6 +61,7 @@ use ua_tools::grant::{self, SessionGrant};
 use ua_tools::{Hub, Registry};
 
 use crate::auth::AuthIdentity;
+use crate::limits;
 use crate::mcp_mrtr::{approval_request_key, approval_url};
 use crate::mcp_sessions::CallerOwner;
 
@@ -844,7 +845,10 @@ impl McpTaskBridge {
             }
         };
 
-        self.calls.spawn(fut.instrument(span));
+        // The task's slot is held until its work and the outcome written below
+        // it have ended. For `dispatch_task` that is the launch: the run it
+        // starts is its own process, bounded by the dispatch limits.
+        self.calls.spawn(limits::carried(fut.instrument(span)));
         reserved_guard.disarm();
 
         let task = Task::new(row.task_id, TaskStatus::Working, row.created_at, row.updated_at)
@@ -859,6 +863,12 @@ impl McpTaskBridge {
     /// **before** expiring overdue tasks so finished runs polled late return
     /// their real terminal state, stops expired in-process workers immediately,
     /// and prunes expired terminal rows past retention.
+    ///
+    /// This upkeep may write, yet a `tasks/get` is charged as a read, also
+    /// when the organization has no write left. It is bounded: it touches the
+    /// one task that was asked for (and the lease of its run), writes only
+    /// when that task's state has changed, and a task's state changes a fixed
+    /// number of times.
     pub async fn get_task(
         &self,
         identity: &AuthIdentity,
@@ -1038,7 +1048,7 @@ impl McpTaskBridge {
                     let run_id_bg = run_id.clone();
                     let span = tracing::Span::current();
 
-                    self.calls.spawn(
+                    self.calls.spawn(limits::carried(
                         async move {
                             let _cleanup = cleanup;
                             let run_id_obs =
@@ -1077,6 +1087,15 @@ impl McpTaskBridge {
                                     )
                                     .await
                                 }
+                                // The resume rides on the permit of this
+                                // `tasks/update`, so only limits switched on
+                                // since can refuse it. The approval is
+                                // unspent: wait for the next update.
+                                Err(e) if limits::is_refusal(&e) => {
+                                    let now = hub.cfg().clock.now();
+                                    put_back_for_input(&hub, &org_bg, &tid_bg, approval_id, &now).await;
+                                    return;
+                                }
                                 Err(e) => Some(Err(e)),
                             };
                             let done_now = hub.cfg().clock.now();
@@ -1105,7 +1124,7 @@ impl McpTaskBridge {
                             }
                         }
                         .instrument(span),
-                    );
+                    ));
                     tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Working.as_str());
                 } else {
                     tracing::Span::current().record("ua.mcp.task_status", row.status.as_str());
@@ -2052,7 +2071,7 @@ fn resource_exhausted_error(scope: &'static str) -> ErrorData {
 
 fn cancel_refused_error(err: UaError) -> ErrorData {
     let msg = format!("task cancellation could not complete: {err}");
-    let data = Some(err.to_json());
+    let data = Some(limits::error_json(&err));
     match err.code() {
         "not_found" => ErrorData::resource_not_found(msg, data),
         "invalid_argument" => ErrorData::invalid_params(msg, data),
@@ -2072,7 +2091,7 @@ async fn persist_tool_error(hub: &Hub, org_id: &str, task_id: &str, err: UaError
     // Per SEP-2663, domain tool errors (including in-handler `ApprovalRequired`
     // on non-workflow-resume tools) settle as `completed` with a
     // `CallToolResult` carrying `isError: true`.
-    let result_json = serialize_call_tool_result(&CallToolResult::structured_error(err.to_json()));
+    let result_json = serialize_call_tool_result(&CallToolResult::structured_error(limits::error_json(&err)));
     let org_owned = org_id.to_string();
     let tid_owned = task_id.to_string();
     let now_owned = now.to_string();
@@ -2084,6 +2103,18 @@ async fn persist_tool_error(hub: &Hub, org_id: &str, task_id: &str, err: UaError
         .await
     {
         tracing::warn!(task_id = %task_id, error = %db_err, "could not persist MCP task tool error outcome");
+    }
+}
+
+/// Undo the compare-and-set of a `tasks/update` whose resume never started.
+async fn put_back_for_input(hub: &Hub, org_id: &str, task_id: &str, approval_id: i64, now: &str) {
+    let (org, tid, now) = (org_id.to_string(), task_id.to_string(), now.to_string());
+    let message = Some("approved; the resume was refused by the organization's budget");
+    let put_back = hub.db().write_async(move |tx| {
+        mcp_tasks::transition_input_required(tx, &org, &tid, approval_id, message, &now)
+    });
+    if let Err(err) = put_back.await {
+        tracing::warn!(task_id = %task_id, error = %err, "could not put an unresumed MCP task back");
     }
 }
 

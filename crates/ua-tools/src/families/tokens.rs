@@ -17,6 +17,8 @@
 //!   supplies the token value; the hub stores its digest and returns
 //!   metadata, never the value. `ua token issue` is the one path that mints
 //!   and prints a value.
+//! - `agent_token_revoke`: human-only. Ends one token by its id; the agent's
+//!   other tokens keep working. `ua token revoke-id` is the same on the host.
 //! - `agent_token_list`: metadata rows.
 //! - `oauth_device_manage`: list OAuth sessions, or revoke one session or
 //!   every session of an identity (revoke needs a one-time human approval).
@@ -27,7 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::{UaError, UaResult};
-use ua_store::{EventInput, SchemaPart, ledger};
+use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
 
 use crate::approvals::{self, GateOutcome};
 use crate::families::managed_secrets::config_fingerprint;
@@ -392,6 +394,24 @@ fn require_human_rotate(_: &ua_core::Config, caller: &ua_core::Caller, _args: &V
     require_human_caller(caller, "agent_token_rotate")
 }
 
+/// Human only, and a positive id: a malformed call is refused before it can
+/// park an approval.
+fn require_human_revoke(_: &ua_core::Config, caller: &ua_core::Caller, args: &Value) -> UaResult<()> {
+    require_human_caller(caller, "agent_token_revoke")?;
+    match args.get("token_id").and_then(Value::as_i64) {
+        Some(id) => check_token_id(id),
+        // A missing or mistyped id is the typed arguments' refusal.
+        None => Ok(()),
+    }
+}
+
+fn check_token_id(token_id: i64) -> UaResult<()> {
+    if token_id < 1 {
+        return Err(UaError::invalid("token_id must be a positive integer"));
+    }
+    Ok(())
+}
+
 pub fn is_human_label(cfg: &ua_core::Config, label: &str) -> bool {
     ua_org::authz::person_labels(cfg).any(|h| h.eq_ignore_ascii_case(label))
 }
@@ -411,7 +431,10 @@ fn check_value(value: &str) -> UaResult<()> {
     Ok(())
 }
 
-fn expires_at(ttl_days: Option<u32>) -> UaResult<Option<String>> {
+/// When a managed token issued now with `ttl_days` expires; `None` never does.
+/// The one expiry rule: `agent_token_issue`, `agent_token_rotate` and
+/// `ua token issue --ttl-days` all use it.
+pub fn expires_at(ttl_days: Option<u32>) -> UaResult<Option<String>> {
     match ttl_days {
         None => Ok(None),
         Some(0) => Err(UaError::invalid("ttl_days must be positive")),
@@ -465,6 +488,15 @@ pub struct RotateArgs {
     pub ttl_days: Option<u32>,
     /// Free-text note shown in listings.
     pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeArgs {
+    /// The id of the one token to revoke, as `agent_token_issue` and
+    /// `agent_token_list` return it.
+    #[schemars(range(min = 1))]
+    pub token_id: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -560,8 +592,40 @@ fn insert_token(
     Ok((tx.last_insert_rowid(), now))
 }
 
-/// Resolve the Control Center browser session fence for credential-issuing
-/// writes (`agent_token_issue`, `agent_token_rotate`). A verified user
+/// Revoke the one managed token `token_id` of organization `org`, recorded as
+/// done by `by`. Shared by `agent_token_revoke` and `ua token revoke-id`; each
+/// derives `org` and `by` itself, never from the request.
+///
+/// Returns whether this call revoked it. A token that is missing, another
+/// organization's, or already rotated, revoked or expired reads the same
+/// (`false`) and records nothing, so neither a retry nor the loser of a race
+/// adds a second event. No other token, session credential or OAuth sign-in
+/// of the agent is touched.
+pub fn revoke_token_by_id(tx: &mut WriteTx<'_>, org: &str, token_id: i64, by: &str) -> UaResult<bool> {
+    check_token_id(token_id)?;
+    let at = ua_core::time::now();
+    let Some(row) = ua_store::principal_ids::revoke_active_token(tx, org, token_id, &at)? else {
+        return Ok(false);
+    };
+    crate::families::agents::emit_for_org(
+        tx,
+        org,
+        "agent.token.revoked",
+        json!({
+            "agent": row.agent_label,
+            "agent_id": row.agent_id,
+            "token_ids": [token_id],
+            "count": 1,
+            "revoked_at": at,
+        }),
+        by,
+        None,
+    )?;
+    Ok(true)
+}
+
+/// Resolve the Control Center browser session fence for credential writes
+/// (`agent_token_issue`, `agent_token_rotate`, `agent_token_revoke`). A verified user
 /// principal (`PrincipalKind::User`, set only by Control Center cookie
 /// sessions) must carry a matching `UiSessionFence`; if the task-local fence
 /// is missing or names a different user, fail closed with `Unauthenticated`
@@ -706,6 +770,25 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
                 "expires_at": expires,
                 "rotated_at": previous.map(|_| issued_at.clone()),
             }))
+        })
+        .await
+}
+
+async fn revoke(ctx: ToolCtx, a: RevokeArgs) -> UaResult<Value> {
+    require_human(&ctx, "agent_token_revoke")?;
+    let token_id = a.token_id;
+    let by = ctx.caller.label.clone();
+    let org = ctx.caller.org_id.clone();
+    let ui_fence = cookie_session_fence(&ctx.caller)?;
+    let hub = ctx.hub.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            if let Some(fence) = &ui_fence {
+                crate::people::require_live_hub_owner_session(tx, hub.cfg(), fence)?;
+            }
+            let revoked = revoke_token_by_id(tx, &org, token_id, &by)?;
+            Ok(json!({ "token_id": token_id, "revoked": revoked }))
         })
         .await
 }
@@ -932,6 +1015,17 @@ pub fn register(r: &mut Registry) {
         .pre_gate(require_human_rotate)
         .gate_payload(rotate_gate_payload)
         .secret_args()
+        .family("tokens"),
+    );
+    r.add(
+        tool(
+            "agent_token_revoke",
+            "Revoke one managed agent token by its id (from agent_token_issue or agent_token_list). Human only. \
+             It stops authenticating from the next request; the agent's other tokens and sign-ins keep working. \
+             `revoked` is false when no active token of this organization has that id.",
+            |ctx: ToolCtx, a: RevokeArgs| revoke(ctx, a),
+        )
+        .pre_gate(require_human_revoke)
         .family("tokens"),
     );
     r.add(

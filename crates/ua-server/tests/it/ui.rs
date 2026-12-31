@@ -45,6 +45,19 @@ fn app(cfg: Config) -> (Router, AppState) {
     (ua_server::router(state.clone(), CancellationToken::new()), state)
 }
 
+/// A small POST probe under `/ui` wrapped in the exact production middleware
+/// stack (`guard::protect` -> `auth::authenticate` -> `ui::csrf::protect`), so
+/// valid-token pass-through stays covered after all classic `/ui` POST forms
+/// are retired.
+fn csrf_probe_router(state: AppState) -> Router {
+    Router::new()
+        .route("/ui/_csrf_probe", axum::routing::post(|| async { StatusCode::OK }))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), ua_server::ui::csrf::protect))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), ua_server::auth::authenticate))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), ua_server::guard::protect))
+        .with_state(state)
+}
+
 fn builder() -> Caller {
     Caller {
         label: "builder-1".into(),
@@ -98,7 +111,7 @@ fn post_json(uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
 
 /// GET a UI page and return the CSRF cookie it sets.
 async fn csrf_cookie(app: &Router, token: Option<&str>) -> String {
-    let resp = send(app, get("/ui/kg", token)).await;
+    let resp = send(app, get("/ui/app", token)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cookie = resp.headers().get(header::SET_COOKIE).expect("csrf cookie").to_str().unwrap().to_string();
     assert!(cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"), "{cookie}");
@@ -195,40 +208,12 @@ async fn every_page_renders_with_its_key_elements() {
         .await
         .unwrap();
 
-    let pages: Vec<(String, Vec<&str>)> = vec![
-        ("/ui/agents".into(), vec!["builder-1", "Open sessions", "live"]),
-        ("/ui/messages".into(), vec!["hello from builder", "unread"]),
-        (
-            "/ui/kg".into(),
-            vec![
-                "<h1>Knowledge Graph</h1>",
-                "Review summary",
-                "Classes",
-                "Predicates",
-                "/login",
-                "href=\"/ui/app/work\"",
-                "href=\"/ui/app/plans\"",
-                "href=\"/ui/app/memory\"",
-                "href=\"/ui/app/activity\"",
-                "href=\"/ui/app/sign-ins\"",
-                "OAuth sign-ins",
-                "href=\"/ui/computations\"",
-            ],
-        ),
-        ("/ui/kg/review".into(), vec!["<h1>Knowledge Review Queue</h1>", "Proposed facts", "Draft ontology"]),
-        ("/ui/kg/graph".into(), vec!["<h1>Knowledge Graph View</h1>", "kg_path", "k_hop"]),
-    ];
-    for (uri, needles) in pages {
-        let resp = send(&app, get(&uri, None)).await;
-        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-        let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().to_string();
-        assert!(csp.contains("script-src 'self'"), "{uri}: {csp}");
-        let html = body_text(resp).await;
-        assert!(html.contains("hx-headers='{\"X-CSRF-Token\":"), "{uri} lacks the csrf header");
-        for n in needles {
-            assert!(html.contains(n), "{uri} lacks {n:?}");
-        }
-    }
+    // React Control Center shell renders with CSP security headers.
+    let resp = send(&app, get("/ui/app", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("script-src 'self'"), "/ui/app: {csp}");
+    assert!(body_text(resp).await.contains("id=\"root\""));
 
     // Legacy classic Work and Task detail routes redirect 302 to React /ui/app/work.
     let resp = send(&app, get("/ui/work?project=demo&priority=high", None)).await;
@@ -260,16 +245,39 @@ async fn every_page_renders_with_its_key_elements() {
     assert_eq!(resp.headers()[header::LOCATION], "/ui/app/activity?channel_prefix=agent.memory.");
     let resp = send(&app, get("/ui/activity/stream", None)).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // Legacy classic Agents, Messages, Runs, Routines, Costs, Knowledge Graph, and Computations routes redirect 302 to React /ui/app.
+    for (from, to) in [
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
+        ("/ui/messages", "/ui/app/messages"),
+        ("/ui/messages?agent=builder-1&unread=1", "/ui/app/messages?agent=builder-1&unread=1"),
+        ("/ui/runs?agent=builder-1", "/ui/app/runs?agent=builder-1"),
+        ("/ui/runs/run-1", "/ui/app/runs/run-1"),
+        ("/ui/routines", "/ui/app/routines"),
+        ("/ui/costs?group_by=session", "/ui/app/costs?group_by=session"),
+        ("/ui/kg?q=Billing", "/ui/app/kg?q=Billing"),
+        ("/ui/kg/entities/ent-1", "/ui/app/kg/entities/ent-1"),
+        ("/ui/kg/review", "/ui/app/kg/review"),
+        ("/ui/kg/graph?mode=khop&seed=ent-1", "/ui/app/kg/graph?mode=khop&seed=ent-1"),
+        ("/ui/computations?metric=tasks_by_status", "/ui/app/computations?metric=tasks_by_status"),
+        ("/ui/computations/comp-1", "/ui/app/computations/comp-1"),
+    ] {
+        let resp = send(&app, get(from, None)).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
+        assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
+    }
     let resp = send(&app, get("/ui", None)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let resp = send(&app, get("/ui/static/htmx-2.0.11.min.js", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let resp = send(&app, get("/ui/static/ui.css", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    // Retired classic static assets are gone (404).
+    for gone in ["/ui/static/htmx-2.0.11.min.js", "/ui/static/ui.css", "/ui/static/handoff.js"] {
+        let resp = send(&app, get(gone, None)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{gone}");
+    }
 }
 
 /// The React page answers at every path its router owns, and each file it
-/// names is one the hub serves.
+/// names is one the hub serves with security headers, while retired classic
+/// static files answer 404.
 #[tokio::test]
 async fn the_react_page_and_its_assets_are_served() {
     let (app, _) = app(local_config());
@@ -279,6 +287,9 @@ async fn the_react_page_and_its_assets_are_served() {
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "{uri}");
         assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{uri}");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+        assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY", "{uri}");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "same-origin", "{uri}");
         html = body_text(resp).await;
         assert!(html.contains("id=\"root\""), "{uri}");
     }
@@ -288,7 +299,15 @@ async fn the_react_page_and_its_assets_are_served() {
         "{html}"
     );
     for uri in assets {
-        assert_eq!(send(&app, get(uri, None)).await.status(), StatusCode::OK, "{uri}");
+        let resp = send(&app, get(uri, None)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{uri}");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+        assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY", "{uri}");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "same-origin", "{uri}");
+    }
+    for gone in ["/ui/static/htmx-2.0.11.min.js", "/ui/static/ui.css", "/ui/static/handoff.js"] {
+        assert_eq!(send(&app, get(gone, None)).await.status(), StatusCode::NOT_FOUND, "{gone}");
     }
 }
 
@@ -342,6 +361,7 @@ async fn inbox_and_approval_detail_redirect_302_to_react_app() {
 #[tokio::test]
 async fn state_changes_without_a_valid_csrf_token_are_refused() {
     let (app, state) = app(local_config());
+    let probe = csrf_probe_router(state.clone());
     call(
         &state,
         &builder(),
@@ -350,34 +370,48 @@ async fn state_changes_without_a_valid_csrf_token_are_refused() {
     )
     .await
     .unwrap();
-    let uri = "/ui/kg/review/ontology/publish";
+    let uri = "/ui/_csrf_probe";
     let body = "kind=class&name=CsrfTarget";
     let csrf = csrf_cookie(&app, None).await;
     let other = "b".repeat(64);
 
     // No cookie, no token.
-    let resp = send(&app, form(uri, None, None, None, body)).await;
+    let resp = send(&probe, form(uri, None, None, None, body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // Cookie but no token.
-    let resp = send(&app, form(uri, None, Some(&csrf), None, body)).await;
+    let resp = send(&probe, form(uri, None, Some(&csrf), None, body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // Token that does not match the cookie, in the header and in the form.
-    let resp = send(&app, form(uri, None, Some(&csrf), Some(&other), body)).await;
+    let resp = send(&probe, form(uri, None, Some(&csrf), Some(&other), body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let resp = send(&app, form(uri, None, Some(&csrf), None, &format!("{body}&_csrf={other}"))).await;
+    let resp = send(&probe, form(uri, None, Some(&csrf), None, &format!("{body}&_csrf={other}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A valid token from another site.
     let mut req = form(uri, None, Some(&csrf), Some(&csrf), body);
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
-    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&probe, req).await.status(), StatusCode::FORBIDDEN);
     // ... that forges `X-Forwarded-Host` to match its own origin. No proxy is
     // trusted (and no peer is known here), so the header counts for nothing.
     let mut req = form(uri, None, Some(&csrf), Some(&csrf), body);
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     req.headers_mut().insert("x-forwarded-host", "evil.example.net".parse().unwrap());
-    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&probe, req).await.status(), StatusCode::FORBIDDEN);
+
+    // Valid double-submit tokens pass through (header and no-JS form field).
+    let resp = send(&probe, form(uri, None, Some(&csrf), Some(&csrf), body)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(&probe, form(uri, None, Some(&csrf), None, &format!("{body}&_csrf={csrf}"))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Retired classic KG write routes still reject missing CSRF (403) and are gone (404) with valid CSRF.
+    let retired = "/ui/kg/review/ontology/publish";
+    assert_eq!(send(&app, form(retired, None, None, None, body)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&app, form(retired, None, Some(&csrf), Some(&csrf), body)).await.status(),
+        StatusCode::NOT_FOUND
+    );
 
     let ont = call(&state, &local(), "kg_ontology_get", json!({})).await.unwrap();
     let published = ont["classes"]
@@ -385,7 +419,7 @@ async fn state_changes_without_a_valid_csrf_token_are_refused() {
         .unwrap()
         .iter()
         .any(|c| c["name"] == "CsrfTarget" && c["status"] == "published");
-    assert!(!published, "refused CSRF write must not publish ontology class: {ont}");
+    assert!(!published, "refused/retired write must not publish ontology class: {ont}");
 }
 
 #[tokio::test]
@@ -407,13 +441,49 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
         ("/ui/delegations/17", "/ui/app/delegations/17"),
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
+        ("/ui/messages", "/ui/app/messages"),
+        ("/ui/messages?agent=builder-1&unread=1", "/ui/app/messages?agent=builder-1&unread=1"),
         ("/ui/memory", "/ui/app/memory"),
         ("/ui/memory?q=cache&tag=ops", "/ui/app/memory?q=cache&tag=ops"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
         ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
+        ("/ui/kg", "/ui/app/kg"),
+        ("/ui/kg?q=Billing&mode=global&explain=1", "/ui/app/kg?q=Billing&mode=global&explain=1"),
+        ("/ui/kg/entities/ent-1", "/ui/app/kg/entities/ent-1"),
+        (
+            "/ui/kg/entities/Service%201?predicate=depends_on_service&include_proposed=1",
+            "/ui/app/kg/entities/Service%201?predicate=depends_on_service&include_proposed=1",
+        ),
+        ("/ui/kg/review", "/ui/app/kg/review"),
+        ("/ui/kg/review?from=nav", "/ui/app/kg/review?from=nav"),
+        ("/ui/kg/graph", "/ui/app/kg/graph"),
+        (
+            "/ui/kg/graph?mode=path&from=ent-1&to=ent-2&max_hops=4",
+            "/ui/app/kg/graph?mode=path&from=ent-1&to=ent-2&max_hops=4",
+        ),
         ("/ui/activity", "/ui/app/activity"),
         ("/ui/activity?verify=1", "/ui/app/activity"),
         ("/ui/activity?channel_prefix=agent.task.&verify=1", "/ui/app/activity?channel_prefix=agent.task."),
+        ("/ui/runs", "/ui/app/runs"),
+        (
+            "/ui/runs?agent=builder-1&kind=session&status=failed",
+            "/ui/app/runs?agent=builder-1&kind=session&status=failed",
+        ),
+        ("/ui/runs/run-1", "/ui/app/runs/run-1"),
+        ("/ui/runs/run%201?tab=details", "/ui/app/runs/run%201?tab=details"),
+        ("/ui/routines", "/ui/app/routines"),
+        ("/ui/routines?from=nav", "/ui/app/routines?from=nav"),
+        ("/ui/costs", "/ui/app/costs"),
+        (
+            "/ui/costs?group_by=session&since=2026-01-01T00:00:00Z",
+            "/ui/app/costs?group_by=session&since=2026-01-01T00:00:00Z",
+        ),
+        ("/ui/computations", "/ui/app/computations"),
+        ("/ui/computations?metric=tasks_by_status", "/ui/app/computations?metric=tasks_by_status"),
+        ("/ui/computations/comp-1", "/ui/app/computations/comp-1"),
+        ("/ui/computations/comp%201?from=memory", "/ui/app/computations/comp%201?from=memory"),
     ] {
         let resp = send(&app, get(from, None)).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
@@ -434,10 +504,30 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         ("/ui/plans/plan%20alpha?tab=steps", "/ui/app/plans/plan%20alpha?tab=steps"),
         ("/ui/delegations/17", "/ui/app/delegations/17"),
         ("/ui/delegations/17?from=run", "/ui/app/delegations/17?from=run"),
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/agents?from=nav", "/ui/app/agents?from=nav"),
+        ("/ui/messages", "/ui/app/messages"),
+        ("/ui/messages?agent=builder-1&unread=1", "/ui/app/messages?agent=builder-1&unread=1"),
         ("/ui/memory/note-1", "/ui/app/memory/note-1"),
         ("/ui/memory/note%201?from=kg", "/ui/app/memory/note%201?from=kg"),
+        ("/ui/kg", "/ui/app/kg"),
+        ("/ui/kg?q=Billing&explain=1", "/ui/app/kg?q=Billing&explain=1"),
+        ("/ui/kg/entities/ent-1", "/ui/app/kg/entities/ent-1"),
+        (
+            "/ui/kg/entities/Service%201?include_proposed=1",
+            "/ui/app/kg/entities/Service%201?include_proposed=1",
+        ),
+        ("/ui/kg/review", "/ui/app/kg/review"),
+        ("/ui/kg/graph?mode=khop&seed=ent-1", "/ui/app/kg/graph?mode=khop&seed=ent-1"),
         ("/ui/activity", "/ui/app/activity"),
         ("/ui/activity?channel_prefix=agent.task.&verify=1", "/ui/app/activity?channel_prefix=agent.task."),
+        ("/ui/runs", "/ui/app/runs"),
+        ("/ui/runs/run-1", "/ui/app/runs/run-1"),
+        ("/ui/runs/run%201?tab=details", "/ui/app/runs/run%201?tab=details"),
+        ("/ui/routines", "/ui/app/routines"),
+        ("/ui/costs?group_by=session", "/ui/app/costs?group_by=session"),
+        ("/ui/computations?metric=tasks_by_status", "/ui/app/computations?metric=tasks_by_status"),
+        ("/ui/computations/comp-1", "/ui/app/computations/comp-1"),
     ] {
         let req = Request::get(from).header("hx-request", "true").body(Body::empty()).unwrap();
         let resp = send(&app, req).await;
@@ -448,7 +538,7 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         assert!(body_text(resp).await.is_empty(), "hx {from} body must be empty");
     }
 
-    // All six retired classic Work form POST routes are gone (404/405 with valid CSRF, 403 without).
+    // All retired classic Work, KG, and Computation form POST routes are gone (404/405 with valid CSRF, 403 without).
     for retired in [
         "/ui/tasks",
         "/ui/tasks/1/update",
@@ -456,6 +546,10 @@ async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_dro
         "/ui/tasks/1/comments",
         "/ui/tasks/1/dependencies",
         "/ui/tasks/1/dependencies/1/remove",
+        "/ui/kg/review/facts/1",
+        "/ui/kg/review/merges",
+        "/ui/kg/review/ontology/publish",
+        "/ui/computations/1/verify",
     ] {
         let no_csrf = send(&app, form(retired, None, None, None, "title=x")).await;
         assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN, "{retired} without CSRF");
@@ -482,8 +576,9 @@ async fn a_gated_ui_write_parks_and_says_so() {
     )
     .await
     .unwrap();
+    // Classic form endpoint is retired (404 even with valid CSRF).
     let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
-    let resp = send(
+    let retired = send(
         &app,
         form(
             "/ui/kg/review/ontology/publish",
@@ -494,20 +589,41 @@ async fn a_gated_ui_write_parks_and_says_so() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let loc = resp.headers()[header::LOCATION].to_str().unwrap().to_string();
-    assert_eq!(loc, "/ui/kg/review?flash=parked&approval=1");
-    let html = body_text(send(&app, get(&loc, Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("approval #1 is pending"));
+    assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+
+    // The React review queue's tool call parks with 202 Accepted and the pending approval id.
+    let resp = send(
+        &app,
+        post_json(
+            "/api/tools/kg_ontology_publish",
+            Some(OPERATOR_TOKEN),
+            json!({ "kind": "class", "name": "GatedClass" }),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"], "approval_required", "{body}");
+    assert_eq!(body["approval_id"], 1, "{body}");
+    assert_eq!(approval_status(&state, 1), "pending");
 }
 
 #[tokio::test]
 async fn profile_limits_show_as_section_errors() {
     let (app, _state) = app(config());
-    // The operator profile has no agent_list tool (while session_list is allowed).
-    let html = body_text(send(&app, get("/ui/agents", Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("agent_list is not available to your profile"), "{html}");
-    for (from, to) in [("/ui/work", "/ui/app/work"), ("/ui/plans", "/ui/app/plans")] {
+    // The operator profile has neither message_list nor agent_list.
+    for tool in ["message_list", "agent_list"] {
+        let denied =
+            send(&app, post_json(&format!("/api/tools/{tool}"), Some(OPERATOR_TOKEN), json!({}))).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{tool}");
+        assert_eq!(body_json(denied).await["reason_code"], "profile_denied", "{tool}");
+    }
+    for (from, to) in [
+        ("/ui/work", "/ui/app/work"),
+        ("/ui/plans", "/ui/app/plans"),
+        ("/ui/agents", "/ui/app/agents"),
+        ("/ui/messages", "/ui/app/messages"),
+    ] {
         let resp = send(&app, get(from, Some(OPERATOR_TOKEN))).await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
         assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
@@ -1094,7 +1210,7 @@ fn hidden_input(html: &str, name: &str) -> Option<String> {
 async fn sign_out_is_a_post_form_with_the_session_csrf_token() {
     let hub = common::TestHub::new(common::config());
     let cookie = hub.sign_in("operator").await;
-    let page = hub.send(common::get("/ui/kg", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/login/passkeys", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     let html = common::text_body(page).await;
 
@@ -1370,55 +1486,36 @@ async fn a_switched_session_sees_only_its_organizations_inbox() {
     assert!(common::location(&page).starts_with("/login?next="));
 }
 
-/// The CSRF token a rendered page puts in `hx-headers` on `<body>`.
-fn hx_header_token(html: &str) -> Option<String> {
-    let key = "\"X-CSRF-Token\": \"";
-    let at = html.find("hx-headers=")?;
-    let start = at + html[at..].find(key)? + key.len();
-    Some(html[start..start + html[start..].find('"')?].to_string())
-}
-
 fn task_count(state: &AppState) -> i64 {
     state.hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?)).unwrap()
 }
 
 /// A signed-in browser (cookie session, no bearer) posting to `/ui`: the
-/// token the page renders, in the htmx header or in the no-JS form field, is
-/// the one the check expects; a wrong or missing token is refused (#2938).
+/// session's CSRF token, in the `X-CSRF-Token` header or in a no-JS `_csrf`
+/// form field, is the one `ui::csrf::protect` expects; a wrong or missing
+/// token is refused (#2938). Valid-token pass-through is exercised against a
+/// small `/ui/_csrf_probe` handler wrapped in the identical production
+/// middleware stack now that all classic `/ui` POST forms are retired.
 #[tokio::test]
 async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     let mut cfg = common::config();
     cfg.profiles.insert("operator".into(), "coordinator".into());
     let hub = common::TestHub::new(cfg);
-    // Seed two draft ontology classes so `/ui/kg/review` renders `_csrf` form fields.
-    for name in ["SessionHtmxClass", "SessionFormClass"] {
-        call(
-            &hub.state,
-            &builder(),
-            "kg_ontology_propose",
-            json!({ "class": { "name": name, "parent": "Service", "description": "csrf session test" } }),
-        )
-        .await
-        .unwrap();
-    }
+    let probe = csrf_probe_router(hub.state.clone());
     let cookie = hub.sign_in("operator").await;
     let session_token = hub.csrf(&cookie).await;
 
-    let page = hub.send(common::get("/ui/kg/review", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/ui/app", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     // A session needs no `ua_csrf` cookie: its own token is the one checked.
     assert!(
         !page.headers().get_all(header::SET_COOKIE).iter().any(|v| v.as_bytes().starts_with(b"ua_csrf=")),
         "a session page set a ua_csrf cookie"
     );
-    let html = common::text_body(page).await;
-    let hx = hx_header_token(&html).expect("hx-headers carries a CSRF token");
-    let field = hidden_input(&html, "_csrf").expect("the review form carries a _csrf field");
-    assert_eq!(hx, field, "the page renders one token");
-    assert_eq!(hx, session_token, "the page renders the session's token");
+    let hx = session_token.clone();
 
     let post = |header_token: Option<&str>, body: &str| {
-        let mut b = Request::post("/ui/kg/review/ontology/publish")
+        let mut b = Request::post("/ui/_csrf_probe")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::COOKIE, cookie.as_str())
             .header(header::HOST, "hub.example.com")
@@ -1430,47 +1527,51 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     };
 
     // (a) htmx: the header token from the page.
-    let resp = hub.send(post(Some(&hx), "kind=class&name=SessionHtmxClass")).await;
+    let resp = send(&probe, post(Some(&hx), "kind=class&name=SessionHtmxClass")).await;
     let status = resp.status();
-    assert_eq!(status, StatusCode::SEE_OTHER, "{}", common::text_body(resp).await);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/kg/review?flash=kg_ontology_published");
-    // (b) no JavaScript: only the form field from the page.
-    let resp = hub.send(post(None, &format!("kind=class&name=SessionFormClass&_csrf={field}"))).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/kg/review?flash=kg_ontology_published");
+    assert_eq!(status, StatusCode::OK, "{}", common::text_body(resp).await);
+    // (b) no JavaScript: only the `_csrf` form field with the session's token.
+    let resp = send(&probe, post(None, &format!("kind=class&name=SessionFormClass&_csrf={hx}"))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
 
     // (c) a wrong token, in the header or the field.
     let wrong = "x".repeat(session_token.len());
-    assert_eq!(hub.send(post(Some(&wrong), "kind=class&name=Wrong")).await.status(), StatusCode::FORBIDDEN);
-    let resp = hub.send(post(None, &format!("kind=class&name=Wrong&_csrf={wrong}"))).await;
+    assert_eq!(
+        send(&probe, post(Some(&wrong), "kind=class&name=Wrong")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let resp = send(&probe, post(None, &format!("kind=class&name=Wrong&_csrf={wrong}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A wrong header is not rescued by a right field.
-    let resp = hub.send(post(Some(&wrong), &format!("kind=class&name=Wrong&_csrf={field}"))).await;
+    let resp = send(&probe, post(Some(&wrong), &format!("kind=class&name=Wrong&_csrf={hx}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // The double-submit cookie scheme does not apply to a session: a
     // matching `ua_csrf` cookie and header are still refused.
     let double = "c".repeat(64);
     let mut req = post(Some(&double), "kind=class&name=DoubleSubmit");
     req.headers_mut().insert(header::COOKIE, format!("{cookie}; ua_csrf={double}").parse().unwrap());
-    assert_eq!(hub.send(req).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&probe, req).await.status(), StatusCode::FORBIDDEN);
     // (d) no token at all.
-    assert_eq!(hub.send(post(None, "kind=class&name=Missing")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&probe, post(None, "kind=class&name=Missing")).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        hub.send(post(Some(""), "kind=class&name=Empty&_csrf=")).await.status(),
+        send(&probe, post(Some(""), "kind=class&name=Empty&_csrf=")).await.status(),
         StatusCode::FORBIDDEN
     );
     // The right token from another site: the origin check still runs.
     let mut req = post(Some(&hx), "kind=class&name=CrossSite");
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
-    assert_eq!(hub.send(req).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&probe, req).await.status(), StatusCode::FORBIDDEN);
 
-    // No `/ui` write route takes a cookie session without the token, and the
-    // refusal is `protect`'s (an HTML page), not the auth middleware's JSON
-    // `missing or wrong X-CSRF-Token`, which `/ui` no longer uses.
+    // No `/ui` path (including retired POSTs and static files) takes a cookie
+    // session write without the token, and the refusal is `protect`'s (an HTML
+    // page), not the auth middleware's JSON `missing or wrong X-CSRF-Token`,
+    // which `/ui` no longer uses.
     for uri in [
         "/ui/kg/review/facts/1",
         "/ui/kg/review/merges",
         "/ui/kg/review/ontology/publish",
+        "/ui/static/x",
+        "/ui/nope",
         "/ui/computations/1/verify",
     ] {
         let resp =
@@ -1480,28 +1581,19 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
         assert!(body.contains("missing or invalid CSRF token"), "{uri}: {body}");
     }
 
-    // A path no `/ui` route matches, and the static files, take no write
-    // without the token either.
-    for uri in ["/ui/static/x", "/ui/nope"] {
-        let resp = hub.send(common::form(uri, &[("title", "x")], Some(&cookie))).await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
-        let body = common::text_body(resp).await;
-        assert!(body.contains("missing or invalid CSRF token"), "{uri}: {body}");
-    }
-
     // A multipart body is never searched for `_csrf`: only the header or a
     // urlencoded field counts.
     let boundary = "XyZb0undary";
     let multipart = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{field}\r\n\
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{hx}\r\n\
          --{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nMultipart\r\n--{boundary}--\r\n"
     );
-    let req = Request::post("/ui/kg/review/ontology/publish")
+    let req = Request::post("/ui/_csrf_probe")
         .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
         .header(header::COOKIE, cookie.as_str())
         .body(Body::from(multipart))
         .unwrap();
-    let resp = hub.send(req).await;
+    let resp = send(&probe, req).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
 
@@ -1527,17 +1619,10 @@ async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
     cfg.profiles.insert("operator".into(), "coordinator".into());
     cfg.agent_tokens = Some(SecretString::from(format!("operator:{OPERATOR_TOKEN}")));
     let hub = common::TestHub::new(cfg);
-    call(
-        &hub.state,
-        &builder(),
-        "kg_ontology_propose",
-        json!({ "class": { "name": "BearerClass", "parent": "Service", "description": "bearer csrf test" } }),
-    )
-    .await
-    .unwrap();
+    let probe = csrf_probe_router(hub.state.clone());
     let cookie = hub.sign_in("operator").await;
     let session_token = hub.csrf(&cookie).await;
-    let uri = "/ui/kg/review/ontology/publish";
+    let uri = "/ui/_csrf_probe";
     let submit = |cookies: String, header_token: Option<&str>, body: String| {
         let mut b = Request::post(uri)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -1552,25 +1637,29 @@ async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
     // The session's token, in the header or the field, without a `ua_csrf`
     // cookie: refused.
     let resp =
-        hub.send(submit(cookie.clone(), Some(&session_token), "kind=class&name=BearerClass".into())).await;
+        send(&probe, submit(cookie.clone(), Some(&session_token), "kind=class&name=BearerClass".into()))
+            .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing CSRF cookie"));
-    let resp = hub
-        .send(submit(cookie.clone(), None, format!("kind=class&name=BearerClass&_csrf={session_token}")))
-        .await;
+    let resp = send(
+        &probe,
+        submit(cookie.clone(), None, format!("kind=class&name=BearerClass&_csrf={session_token}")),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A `ua_csrf` cookie with the session's token presented: refused.
     let double = "d".repeat(64);
     let both = format!("{cookie}; ua_csrf={double}");
     let resp =
-        hub.send(submit(both.clone(), Some(&session_token), "kind=class&name=BearerClass".into())).await;
+        send(&probe, submit(both.clone(), Some(&session_token), "kind=class&name=BearerClass".into())).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
 
-    // The double-submit pair is what passes, as the bearer.
-    let resp = hub.send(submit(both, Some(&double), "kind=class&name=BearerClass".into())).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/kg/review?flash=kg_ontology_published");
+    // The double-submit pair is what passes, as the bearer (header or form field).
+    let resp = send(&probe, submit(both.clone(), Some(&double), "kind=class&name=BearerClass".into())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(&probe, submit(both, None, format!("kind=class&name=BearerClass&_csrf={double}"))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -1609,21 +1698,31 @@ async fn a_run_lists_and_its_detail_links_the_task() {
         .unwrap();
     let sid = start_session(&state, "builder-1", Some(task)).await;
 
+    // Legacy classic /ui/runs and /ui/runs/{id} redirect to the React app.
     let resp = send(&app, get("/ui/runs", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(html.contains(&format!("href=\"/ui/runs/{sid}\"")), "{html}");
-    assert!(html.contains(&format!("href=\"/ui/tasks/{task}\"")), "{html}");
-    assert!(html.contains("aria-current=\"page\">Runs</a>"), "{html}");
-
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/runs");
     let resp = send(&app, get(&format!("/ui/runs/{sid}"), None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(html.contains(&format!("<a href=\"/ui/tasks/{task}\">#{task}</a>")), "{html}");
-    assert!(html.contains("builder-1") && html.contains("session_kind"), "{html}");
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/runs/{sid}"));
 
-    // An unknown id is the tool's not-found, rendered on the page.
-    let resp = send(&app, get("/ui/runs/no-such-run", None)).await;
+    // Underlying governed tool calls backing the React Runs views list the run
+    // and link it back to its task.
+    let list_resp = send(&app, post_json("/api/tools/run_list", None, json!({ "limit": 200 }))).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = body_json(list_resp).await;
+    let listed = list_json["runs"].as_array().expect("runs array");
+    assert!(listed.iter().any(|r| r["run_id"] == sid && r["task_id"] == task), "{list_json}");
+
+    let detail_resp = send(&app, post_json("/api/tools/run_get", None, json!({ "run_id": sid }))).await;
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json = body_json(detail_resp).await;
+    assert_eq!(detail_json["run"]["task_id"], task, "{detail_json}");
+    assert_eq!(detail_json["run"]["agent"], "builder-1", "{detail_json}");
+    assert!(detail_json["run"].get("session_kind").is_some(), "{detail_json}");
+
+    // An unknown id is the tool's not-found.
+    let resp = send(&app, post_json("/api/tools/run_get", None, json!({ "run_id": "no-such-run" }))).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert!(body_text(resp).await.contains("unknown run"));
 }
@@ -1635,30 +1734,40 @@ async fn run_filters_narrow_the_list() {
     let theirs = start_session(&state, "builder-2", None).await;
     call(&state, &local(), "session_end", json!({ "session_id": theirs, "status": "failed" })).await.unwrap();
 
-    let page = |uri: &'static str| {
+    // Legacy /ui/runs preserves filter query parameters across the redirect.
+    let redir = send(&app, get("/ui/runs?agent=builder-1&status=failed&kind=dispatch", None)).await;
+    assert_eq!(redir.status(), StatusCode::FOUND);
+    assert_eq!(redir.headers()[header::LOCATION], "/ui/app/runs?agent=builder-1&status=failed&kind=dispatch");
+
+    let list = |args: Value| {
         let app = app.clone();
         async move {
-            let resp = send(&app, get(uri, None)).await;
-            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-            body_text(resp).await
+            let resp = send(&app, post_json("/api/tools/run_list", None, args)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
         }
     };
-    let all = page("/ui/runs").await;
-    assert!(all.contains(&mine) && all.contains(&theirs), "{all}");
+    let ids = |v: &Value| -> Vec<String> {
+        v["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["run_id"].as_str().map(str::to_string))
+            .collect()
+    };
 
-    let by_agent = page("/ui/runs?agent=builder-1").await;
-    assert!(by_agent.contains(&mine) && !by_agent.contains(&theirs), "{by_agent}");
-    assert!(by_agent.contains("value=\"builder-1\""), "{by_agent}");
+    let all = list(json!({ "limit": 200 })).await;
+    assert!(ids(&all).contains(&mine) && ids(&all).contains(&theirs), "{all}");
+    assert!(
+        all["runs"].as_array().unwrap().iter().any(|r| r["run_id"] == theirs && r["status"] == "failed"),
+        "{all}"
+    );
 
-    let by_status = page("/ui/runs?status=failed").await;
-    assert!(by_status.contains(&theirs) && !by_status.contains(&mine), "{by_status}");
+    let by_agent = list(json!({ "limit": 200, "agent": "builder-1" })).await;
+    assert!(ids(&by_agent).contains(&mine) && !ids(&by_agent).contains(&theirs), "{by_agent}");
 
-    let by_kind = page("/ui/runs?kind=dispatch").await;
-    assert!(!by_kind.contains(&mine) && by_kind.contains("No runs."), "{by_kind}");
-
-    // An unknown kind is dropped rather than refused.
-    let bogus = page("/ui/runs?kind=bogus").await;
-    assert!(bogus.contains(&mine), "{bogus}");
+    let by_kind = list(json!({ "limit": 200, "kind": "dispatch" })).await;
+    assert!(ids(&by_kind).is_empty(), "{by_kind}");
 }
 
 #[tokio::test]
@@ -1684,21 +1793,29 @@ async fn routines_show_their_newest_fire_receipts() {
         .unwrap();
     call(&state, &me, "routine_pause", json!({ "routine_id": quiet })).await.unwrap();
 
+    // Legacy /ui/routines redirects 302 to React /ui/app/routines.
     let resp = send(&app, get("/ui/routines", None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/routines");
+
+    // Governed `routine_list` backing the React Routines view returns active + paused
+    // routines with their newest fire receipts and created task links.
+    let resp = send(
+        &app,
+        post_json("/api/tools/routine_list", None, json!({ "include_paused": true, "recent_runs": 5 })),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    for needle in [
-        "Nightly &#60;sweep&#62;",
-        "<span class=\"chip\">created</span>",
-        &format!("<a href=\"/ui/tasks/{task}\">#{task}</a>"),
-        "Quiet one",
-        "<span class=\"chip warn\">paused</span>",
-        "No fires yet.",
-        "aria-current=\"page\">Routines</a>",
-    ] {
-        assert!(html.contains(needle), "lacks {needle:?}: {html}");
-    }
-    assert!(!html.contains("Nightly <sweep>"), "unescaped title");
+    let json = body_json(resp).await;
+    let routines = json["routines"].as_array().expect("routines array");
+    let nightly = routines.iter().find(|r| r["title"] == "Nightly <sweep>").expect("nightly routine");
+    assert_eq!(nightly["paused"], json!(0), "{nightly}");
+    let fires = nightly["recent_runs"].as_array().expect("recent_runs");
+    assert!(fires.iter().any(|f| f["status"] == "created" && f["task_id"] == task), "{nightly}");
+
+    let paused = routines.iter().find(|r| r["title"] == "Quiet one").expect("quiet routine");
+    assert_eq!(paused["paused"], json!(1), "{paused}");
+    assert!(paused["recent_runs"].as_array().expect("recent_runs").is_empty(), "{paused}");
 }
 
 #[tokio::test]
@@ -1710,28 +1827,28 @@ async fn refused_run_and_routine_reads_show_the_refusal() {
     let sid = start_session(&state, "builder-1", None).await;
 
     // The operator profile reads runs and routines (task #2936); research reads neither.
-    let resp = send(&app, get("/ui/routines", Some(OPERATOR_TOKEN))).await;
+    let resp = send(&app, post_json("/api/tools/routine_list", Some(OPERATOR_TOKEN), json!({}))).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(!html.contains("is not available to your profile"), "{html}");
-    let resp = send(&app, get("/ui/routines", Some(BUILDER_TOKEN))).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(body_text(resp).await.contains("routine_list is not available to your profile"));
-    let resp = send(&app, get("/ui/runs", Some(OPERATOR_TOKEN))).await;
+    let resp = send(&app, post_json("/api/tools/routine_list", Some(BUILDER_TOKEN), json!({}))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_text(resp).await.contains("routine_list"));
+
+    let resp = send(&app, post_json("/api/tools/run_list", Some(OPERATOR_TOKEN), json!({}))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_text(resp).await.contains(&sid));
 
-    let resp = send(&app, get("/ui/runs", Some(BUILDER_TOKEN))).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(html.contains("run_list is not available to your profile"), "{html}");
-    assert!(!html.contains(&sid));
-
-    let resp = send(&app, get(&format!("/ui/runs/{sid}"), Some(BUILDER_TOKEN))).await;
+    let resp = send(&app, post_json("/api/tools/run_list", Some(BUILDER_TOKEN), json!({}))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let html = body_text(resp).await;
-    assert!(html.contains("run_get is not available to your profile"), "{html}");
-    assert!(html.contains("Run unavailable"), "{html}");
+    let body = body_text(resp).await;
+    assert!(body.contains("run_list"), "{body}");
+    assert!(!body.contains(&sid));
+
+    let resp =
+        send(&app, post_json("/api/tools/run_get", Some(BUILDER_TOKEN), json!({ "run_id": sid }))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = body_text(resp).await;
+    assert!(body.contains("run_get"), "{body}");
+    assert!(!body.contains("session_kind"));
 }
 
 #[tokio::test]
@@ -1949,33 +2066,62 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
 
     let csrf_tok = csrf_cookie(&router, None).await;
 
-    // 1. /ui/computations renders all 4 states cleanly and NEVER renders tampered sentinel.
-    let resp = send(&router, get("/ui/computations", None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_text(resp).await;
-    assert!(body.contains(&format!("/ui/computations/{cid_verified}")), "{body}");
-    assert!(body.contains("Attested"), "{body}");
-    assert!(body.contains("Stale definition"), "{body}");
-    assert!(body.contains("Not yet attested"), "{body}");
-    assert!(body.contains("Attestation failed (tampered_receipt)"), "{body}");
+    // 1. Legacy /ui/computations redirects 302 to React /ui/app/computations, and
+    //    `POST /api/tools/computation_list` returns all 4 states without leaking tampered sentinel.
+    let redir = send(&router, get("/ui/computations", None)).await;
+    assert_eq!(redir.status(), StatusCode::FOUND);
+    assert_eq!(redir.headers()[header::LOCATION], "/ui/app/computations");
+    let list_resp =
+        send(&router, post_json("/api/tools/computation_list", None, json!({ "limit": 25 }))).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body = body_text(list_resp).await;
+    let list_json: Value = serde_json::from_str(&list_body).unwrap();
+    let comps = list_json["computations"].as_array().expect("computations array");
     assert!(
-        !body.contains("987654321987654"),
-        "failed tampered value must NEVER appear in /ui/computations: {body}"
+        comps.iter().any(|c| c["computation_id"] == cid_verified && c["attestation_status"] == "verified")
+    );
+    assert!(comps.iter().any(|c| c["attestation_status"] == "stale"));
+    assert!(comps.iter().any(|c| c["computation_id"] == cid_pending && c["attestation_status"] == "pending"));
+    assert!(
+        comps.iter().any(|c| c["computation_id"] == cid_failed && c["attestation_status"] == "failed"),
+        "{list_json}"
+    );
+    assert!(
+        !list_body.contains("987654321987654"),
+        "failed tampered value must NEVER appear in computation_list: {list_body}"
     );
 
-    // 2. /ui/computations/{failed} refuses value and never leaks sentinel or result_salt.
-    let f_resp = send(&router, get(&format!("/ui/computations/{cid_failed}"), None)).await;
+    // 2. Legacy /ui/computations/{failed} redirects 302; `computation_get` reports
+    //    tampered_receipt failure and never leaks sentinel or result_salt.
+    let f_redir = send(&router, get(&format!("/ui/computations/{cid_failed}"), None)).await;
+    assert_eq!(f_redir.status(), StatusCode::FOUND);
+    assert_eq!(f_redir.headers()[header::LOCATION], format!("/ui/app/computations/{cid_failed}"));
+    let f_resp = send(
+        &router,
+        post_json(
+            "/api/tools/computation_get",
+            None,
+            json!({ "computation_id": cid_failed, "include_rows": true }),
+        ),
+    )
+    .await;
     assert_eq!(f_resp.status(), StatusCode::OK);
     let f_body = body_text(f_resp).await;
-    assert!(f_body.contains("Attestation failed (tampered_receipt)"), "{f_body}");
-    assert!(
-        !f_body.contains("987654321987654"),
-        "failed detail page must not render tampered value: {f_body}"
-    );
-    assert!(!f_body.contains("result_salt"), "detail page must never leak result_salt: {f_body}");
+    let f_json: Value = serde_json::from_str(&f_body).unwrap();
+    assert_eq!(f_json["attestation_status"], json!("failed"), "{f_body}");
+    assert_eq!(f_json["mismatch_code"], json!("tampered_receipt"), "{f_body}");
+    assert!(!f_body.contains("result_salt"), "computation_get must never leak result_salt: {f_body}");
 
-    // 3. Unknown computation -> 404.
-    let miss = send(&router, get("/ui/computations/01MISSING000000000000000000", None)).await;
+    // 3. Unknown computation -> 404 from computation_get.
+    let miss = send(
+        &router,
+        post_json(
+            "/api/tools/computation_get",
+            None,
+            json!({ "computation_id": "01MISSING000000000000000000", "include_rows": true }),
+        ),
+    )
+    .await;
     assert_eq!(miss.status(), StatusCode::NOT_FOUND);
 
     // 4. Legacy /ui/memory/{id} redirects 302 to /ui/app/memory/{id} and memory_get carries the computation evidence link.
@@ -1993,14 +2139,24 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
         "memory_get evidence must link to verified computation: {note_json}"
     );
 
-    // 5. Reviewer profile does not see Verify now button; POST /verify enforces CSRF and succeeds with token.
+    // 5. Reviewer profile is refused `computation_verify` (403); legacy POST /ui/computations/{id}/verify
+    //    is retired (403 without CSRF, 404/405 with valid CSRF); governed `POST /api/tools/computation_verify`
+    //    verifies `cid_pending` cleanly.
     let mut rev_cfg = config();
     rev_cfg.enforce_auth = true;
     rev_cfg.profiles.insert("rev-1".into(), "reviewer".into());
     rev_cfg.agent_tokens = Some(SecretString::from("rev-1:rev-tok-0001".to_string()));
     let (rev_router, _) = app(rev_cfg);
-    let rev_body = body_text(send(&rev_router, get("/ui/computations", Some("rev-tok-0001"))).await).await;
-    assert!(!rev_body.contains("Verify now"), "reviewer must not be shown Verify now button");
+    let rev_verify = send(
+        &rev_router,
+        post_json(
+            "/api/tools/computation_verify",
+            Some("rev-tok-0001"),
+            json!({ "computation_id": cid_pending }),
+        ),
+    )
+    .await;
+    assert_eq!(rev_verify.status(), StatusCode::FORBIDDEN, "reviewer must be refused computation_verify");
 
     let no_csrf = send(
         &router,
@@ -2015,7 +2171,7 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
     .await;
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 
-    let ok_verify = send(
+    let retired_verify = send(
         &router,
         form(
             &format!("/ui/computations/{cid_pending}/verify"),
@@ -2026,13 +2182,32 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
         ),
     )
     .await;
-    assert_eq!(ok_verify.status(), StatusCode::SEE_OTHER);
-    let loc = ok_verify.headers().get(header::LOCATION).unwrap().to_str().unwrap();
-    assert!(loc.contains("flash=computation_verified"), "got location {loc}");
+    assert!(
+        matches!(retired_verify.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+        "retired verify POST returned {}",
+        retired_verify.status()
+    );
 
-    let verified_after =
-        body_text(send(&router, get(&format!("/ui/computations/{cid_pending}"), None)).await).await;
-    assert!(verified_after.contains(r#"<span class="chip ok">Attested</span>"#), "{verified_after}");
+    let ok_verify = send(
+        &router,
+        post_json("/api/tools/computation_verify", None, json!({ "computation_id": cid_pending })),
+    )
+    .await;
+    assert_eq!(ok_verify.status(), StatusCode::OK);
+    let v_json = body_json(ok_verify).await;
+    assert_eq!(v_json["status"], json!("verified"), "{v_json}");
+
+    let verified_after = send(
+        &router,
+        post_json(
+            "/api/tools/computation_get",
+            None,
+            json!({ "computation_id": cid_pending, "include_rows": true }),
+        ),
+    )
+    .await;
+    assert_eq!(verified_after.status(), StatusCode::OK);
+    assert_eq!(body_json(verified_after).await["attestation_status"], json!("verified"));
 }
 
 #[tokio::test]
@@ -2065,16 +2240,29 @@ async fn slice2_computations_fail_closed_on_post_verify_tamper() {
         .await
         .unwrap();
 
-    let html_tampered_list = body_text(send(&router, get("/ui/computations", None)).await).await;
-    assert!(html_tampered_list.contains("Attestation failed (tampered_receipt)"), "{html_tampered_list}");
-    assert!(!html_tampered_list.contains("987654321987654"), "tampered value leaked on /ui/computations");
+    let list_body = body_text(
+        send(&router, post_json("/api/tools/computation_list", None, json!({ "limit": 25 }))).await,
+    )
+    .await;
+    assert!(!list_body.contains("987654321987654"), "tampered value leaked in computation_list: {list_body}");
 
-    let html_tampered_detail =
-        body_text(send(&router, get(&format!("/ui/computations/{cid_tampered}"), None)).await).await;
-    assert!(html_tampered_detail.contains("Attestation failed (tampered_receipt)"), "{html_tampered_detail}");
+    let detail_resp = send(
+        &router,
+        post_json(
+            "/api/tools/computation_get",
+            None,
+            json!({ "computation_id": cid_tampered, "include_rows": true }),
+        ),
+    )
+    .await;
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_body = body_text(detail_resp).await;
+    let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
+    assert_eq!(detail_json["attestation_status"], json!("failed"), "{detail_body}");
+    assert_eq!(detail_json["mismatch_code"], json!("tampered_receipt"), "{detail_body}");
     assert!(
-        !html_tampered_detail.contains("987654321987654"),
-        "tampered value leaked on /ui/computations/{{id}}"
+        !detail_body.contains("result_salt"),
+        "computation_get must never leak result_salt: {detail_body}"
     );
 }
 

@@ -42,8 +42,166 @@ pub fn is_evidence_channel(channel: &str) -> bool {
         || channel.starts_with("sdk.")
 }
 
-/// Extract the sorted list of tools requiring separation of duties from a
-/// parsed `config_revisions.document` JSON value.
+/// Zero-dependency glob matcher for policy tool patterns (`*`, `?`, `[...]`,
+/// and simple `{a,b}` alternation), matching the tool-glob semantics of
+/// `policy.rs` without pulling `globset` into the standalone `ua-verify` crate.
+///
+/// Fails closed (returns `true`, treating the pattern as covering `tool`) for
+/// `globset` syntax this lightweight matcher does not parse directly — namely
+/// backslash escapes (`\`), nested or unbalanced braces, character classes
+/// combined with braces, or more than 4 brace groups — so a policy SoD rule
+/// accepted by `globset` can never fail open and permit self-approval.
+pub fn sod_pattern_matches_tool(pattern: &str, tool: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if has_unsupported_sod_glob_syntax(p) {
+        return true;
+    }
+    sod_pattern_matches_simple(p, tool)
+}
+
+fn has_unsupported_sod_glob_syntax(p: &str) -> bool {
+    if p.contains('\\') {
+        return true;
+    }
+    if p.contains('[') && (p.contains('{') || p.contains('}')) {
+        return true;
+    }
+    let mut brace_depth = 0usize;
+    let mut brace_groups = 0usize;
+    for b in p.bytes() {
+        match b {
+            b'{' => {
+                brace_depth += 1;
+                if brace_depth > 1 {
+                    return true;
+                }
+                brace_groups += 1;
+                if brace_groups > 4 {
+                    return true;
+                }
+            }
+            b'}' => {
+                if brace_depth == 0 {
+                    return true;
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    brace_depth != 0
+}
+
+fn sod_pattern_matches_simple(p: &str, tool: &str) -> bool {
+    if let (Some(open), Some(close)) = (p.find('{'), p.find('}'))
+        && open < close
+    {
+        let prefix = &p[..open];
+        let suffix = &p[close + 1..];
+        return p[open + 1..close].split(',').any(|alt| {
+            let mut candidate = String::with_capacity(prefix.len() + alt.len() + suffix.len());
+            candidate.push_str(prefix);
+            candidate.push_str(alt);
+            candidate.push_str(suffix);
+            sod_pattern_matches_simple(&candidate, tool)
+        });
+    }
+    glob_match_bytes(p.as_bytes(), tool.as_bytes())
+}
+
+fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == b'?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'[' {
+            if let Some((next_pi, matched)) = match_char_class(pat, pi, text[ti]) {
+                if matched {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if text[ti] == b'[' {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn match_char_class(pat: &[u8], start: usize, ch: u8) -> Option<(usize, bool)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negate = pat[i] == b'!' || pat[i] == b'^';
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        if pat[i] == b']' && !first {
+            return Some((i + 1, if negate { !matched } else { matched }));
+        }
+        first = false;
+        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == pat[i] {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Whether any separation-of-duties pattern in `sod_tools` covers `tool`.
+pub fn sod_tools_cover(sod_tools: &[String], tool: &str) -> bool {
+    sod_tools.iter().any(|pat| sod_pattern_matches_tool(pat, tool))
+}
+
+/// Extract the sorted list of tool patterns requiring separation of duties from
+/// a parsed `config_revisions.document` JSON value.
+///
+/// Matches `policy.rs`: an explicit `require_approval` rule that omits `tool`
+/// defaults to `"*"`, and any of the three SoD keys set to `true` activates
+/// separation of duties even if another alias is `false`.
 pub fn extract_sod_tools_from_doc(doc: &Value) -> Vec<String> {
     let mut tools = BTreeSet::new();
     let Some(obj) = doc.as_object() else {
@@ -62,16 +220,23 @@ pub fn extract_sod_tools_from_doc(doc: &Value) -> Vec<String> {
             if r.get("action").and_then(Value::as_str) != Some("require_approval") {
                 continue;
             }
-            let explicit_sod = r
-                .get("separation_of_duties")
-                .and_then(Value::as_bool)
-                .or_else(|| r.get("require_distinct_approver").and_then(Value::as_bool))
-                .or_else(|| r.get("different_approver").and_then(Value::as_bool));
-            if explicit_sod == Some(true)
-                && let Some(tool) =
-                    r.get("tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            {
-                tools.insert(tool.to_string());
+            let explicit_sod = ["separation_of_duties", "require_distinct_approver", "different_approver"]
+                .iter()
+                .any(|k| r.get(*k).and_then(Value::as_bool) == Some(true));
+            if !explicit_sod {
+                continue;
+            }
+            match r.get("tool") {
+                None | Some(Value::Null) => {
+                    tools.insert("*".to_string());
+                }
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        tools.insert(trimmed.to_string());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -402,6 +567,419 @@ pub fn requested_approval_id_and_source(payload: &Value) -> Option<(i64, &'stati
     }
     raw.parse().ok().map(|aid| (aid, REQUESTED_ID_BY_REF_ID))
 }
+
+/// The one tool covered by the `#3467` default-organization hub-owner
+/// browser-session self-approval exception.
+const OWNER_DISPATCH_SELF_APPROVE_TOOL: &str = "dispatch_task";
+
+/// Collect every `approval_id` associated with a reusable (non-one-shot)
+/// approval pass in the bundle's hash-verified events:
+/// - any `source_approval_id` of an `agent.approval.pass_granted` event, or
+/// - any `approval_id` of an `agent.approval.consumed` event carrying a
+///   `pass_id` or a `pass_scope` other than `"once"`.
+pub(crate) fn reusable_approval_ids(events: &[Event]) -> BTreeSet<i64> {
+    let mut ids = BTreeSet::new();
+    for ev in events {
+        if !ev.hash_verified() {
+            continue;
+        }
+        match ev.channel.as_str() {
+            "agent.approval.pass_granted" => {
+                if let Ok(p) = parse_strict_json(&ev.payload)
+                    && let Some(aid) = p.get("source_approval_id").and_then(Value::as_i64)
+                {
+                    ids.insert(aid);
+                }
+            }
+            "agent.approval.consumed" => {
+                if let Ok(p) = parse_strict_json(&ev.payload) {
+                    let has_pass_id = p.get("pass_id").is_some_and(|v| !v.is_null());
+                    let non_once_scope =
+                        p.get("pass_scope").is_some_and(|v| !v.is_null() && v.as_str() != Some("once"));
+                    if (has_pass_id || non_once_scope)
+                        && let Some(aid) = p.get("approval_id").and_then(Value::as_i64)
+                    {
+                        ids.insert(aid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// Canonical SHA-256 of the hub's built-in default allow policy (`policy_file`
+/// unset), matching `ua_tools::policy_binding::builtin_default_sha256`.
+fn builtin_default_policy_sha256() -> String {
+    let doc = serde_json::json!({
+        "version": 1,
+        "enabled": true,
+        "default_action": "allow",
+        "rules": []
+    });
+    sha256_hex(to_hub_canonical_string(&doc).as_bytes())
+}
+
+/// Fail-closed check of a single bundled `PolicyRevision`: returns `true` only
+/// when the revision carries a valid JSON `document` whose canonical SHA-256
+/// matches `document_sha256` and neither `extract_sod_tools_from_doc` nor
+/// `pol.sod_tools` covers `dispatch_task`.
+fn policy_revision_allows_dispatch_self_approval(pol: &PolicyRevision) -> bool {
+    if sod_tools_cover(&pol.sod_tools, OWNER_DISPATCH_SELF_APPROVE_TOOL) {
+        return false;
+    }
+    let Some(doc_str) = pol.document.as_deref() else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(doc_str) else {
+        return false;
+    };
+    let recomputed = sha256_hex(to_hub_canonical_string(&parsed).as_bytes());
+    if !recomputed.eq_ignore_ascii_case(&pol.document_sha256) {
+        return false;
+    }
+    !sod_tools_cover(&extract_sod_tools_from_doc(&parsed), OWNER_DISPATCH_SELF_APPROVE_TOOL)
+}
+
+/// Whether a requester-approved (`same == true`) `agent.approval.resolved`
+/// event qualifies for the narrow `#3467` exception in the offline verifier.
+///
+/// Accepts **only** when all five hold:
+/// 1. resolved event payload carries `self_approved: true`,
+/// 2. event (and receipt / bundle, when scoped) is in organization `"default"`,
+/// 3. tool is exactly `"dispatch_task"`,
+/// 4. approval is one-shot (no reusable pass grant or non-`once` scope),
+/// 5. bundled policy document in force names no separation-of-duties rule
+///    covering `"dispatch_task"` (failing closed on `unregistered_drift`,
+///    unmatched non-builtin `policy_document_sha256`, duplicate policy revision
+///    numbers, missing/tampered `document`, or matching SoD rules/globs).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn owner_dispatch_self_approval_permitted(
+    ev: &Event,
+    ev_idx: usize,
+    payload: &Value,
+    raw_aid: i64,
+    receipt: Option<&Receipt>,
+    bundle_org_id: Option<&str>,
+    reusable_ids: &BTreeSet<i64>,
+    policy_revisions: &[PolicyRevision],
+    timeline: &PolicyTimeline,
+) -> bool {
+    if payload.get("self_approved") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    if ev.org_id != DEFAULT_ORG
+        || receipt.is_some_and(|r| r.org_id != DEFAULT_ORG)
+        || bundle_org_id.is_some_and(|o| o != DEFAULT_ORG)
+    {
+        return false;
+    }
+    if payload.get("tool").and_then(Value::as_str) != Some(OWNER_DISPATCH_SELF_APPROVE_TOOL)
+        || receipt.is_some_and(|r| r.tool != OWNER_DISPATCH_SELF_APPROVE_TOOL)
+    {
+        return false;
+    }
+    if reusable_ids.contains(&raw_aid)
+        || payload.get("pass_scope").is_some_and(|v| !v.is_null() && v.as_str() != Some("once"))
+    {
+        return false;
+    }
+
+    let binding_mode = payload.get("policy_binding_mode").and_then(Value::as_str);
+    if binding_mode == Some("unregistered_drift") {
+        return false;
+    }
+
+    let mut policy_by_rev: HashMap<i64, &PolicyRevision> = HashMap::new();
+    for pol in policy_revisions.iter().filter(|p| p.kind == "policy") {
+        // Fail closed in Core mode too if duplicate policy revision numbers appear.
+        if policy_by_rev.insert(pol.revision, pol).is_some() {
+            return false;
+        }
+    }
+    let mut checked_any = false;
+
+    if let Some(pr) = payload.get("policy_revision").and_then(Value::as_i64) {
+        checked_any = true;
+        let Some(pol) = policy_by_rev.get(&pr) else {
+            return false;
+        };
+        if !policy_revision_allows_dispatch_self_approval(pol) {
+            return false;
+        }
+    }
+    if let Some(sha) = payload.get("policy_document_sha256").and_then(Value::as_str) {
+        let mut matched_sha = false;
+        for pol in policy_by_rev.values() {
+            if pol.document_sha256.eq_ignore_ascii_case(sha) {
+                matched_sha = true;
+                checked_any = true;
+                if !policy_revision_allows_dispatch_self_approval(pol) {
+                    return false;
+                }
+            }
+        }
+        if !matched_sha {
+            let is_builtin = sha.eq_ignore_ascii_case(&builtin_default_policy_sha256())
+                && binding_mode != Some("config_revision");
+            if !is_builtin {
+                return false;
+            }
+            checked_any = true;
+        }
+    }
+    if let Some((rev, _)) = timeline.in_force_at(Some(ev_idx), &ev.created_at) {
+        checked_any = true;
+        let Some(pol) = policy_by_rev.get(&rev) else {
+            return false;
+        };
+        if !policy_revision_allows_dispatch_self_approval(pol) {
+            return false;
+        }
+    }
+    if !checked_any {
+        // No revision was explicitly cited or placed by the timeline; require
+        // at least one verified bundled policy revision at or before this
+        // event, failing closed when the bundle carries no policy evidence.
+        for pol in policy_by_rev.values() {
+            if cmp_ts(&pol.created_at, &ev.created_at) != std::cmp::Ordering::Greater {
+                if !policy_revision_allows_dispatch_self_approval(pol) {
+                    return false;
+                }
+                checked_any = true;
+            }
+        }
+    }
+    checked_any
+}
+
+#[cfg(test)]
+mod sod_self_approval_tests {
+    use super::*;
+
+    #[test]
+    fn sod_glob_and_doc_extraction_rules() {
+        assert!(sod_pattern_matches_tool("dispatch_task", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_*", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("*", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_?ask", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_[a-z]ask", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("{run_cmd,dispatch_task}", "dispatch_task"));
+        assert!(sod_pattern_matches_tool(r"dispatch\_task", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("{run_cmd,{plan_delete,dispatch_task}}", "dispatch_task"));
+        assert!(sod_pattern_matches_tool("dispatch_[t{,]ask", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("{run_cmd,plan_delete}", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("dispatch_resume", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("plan_*", "dispatch_task"));
+        assert!(!sod_pattern_matches_tool("dispatch_[!t]ask", "dispatch_task"));
+
+        // Omitted `tool` defaults to "*" and multi-key aliases must not short-circuit on false.
+        let doc = serde_json::json!({
+            "version": 1,
+            "rules": [
+                {
+                    "name": "all_sod",
+                    "action": "require_approval",
+                    "separation_of_duties": false,
+                    "require_distinct_approver": true
+                }
+            ]
+        });
+        let extracted = extract_sod_tools_from_doc(&doc);
+        assert_eq!(extracted, vec!["*".to_string()]);
+        assert!(sod_tools_cover(&extracted, "dispatch_task"));
+    }
+
+    #[test]
+    fn owner_self_approval_fails_closed_on_duplicates_drift_and_non_string_pass_scope() {
+        let clean_doc = serde_json::json!({ "version": 1, "rules": [] });
+        let clean_str = to_hub_canonical_string(&clean_doc);
+        let clean_sha = sha256_hex(clean_str.as_bytes());
+        let sod_doc = serde_json::json!({
+            "version": 1,
+            "rules": [{ "name": "sod", "action": "require_approval", "tool": "dispatch_*", "separation_of_duties": true }]
+        });
+        let sod_str = to_hub_canonical_string(&sod_doc);
+        let sod_sha = sha256_hex(sod_str.as_bytes());
+
+        let ev = Event {
+            seq: Some(1),
+            org_seq: None,
+            ulid: "01TEST".into(),
+            channel: "agent.approval.resolved".into(),
+            payload: String::new(),
+            originator: Some("operator".into()),
+            episode_id: None,
+            causal_parent_id: None,
+            created_at: "2026-11-20T00:05:00Z".into(),
+            dedupe_key: None,
+            prev_hash: None,
+            entry_hash: Some("h".into()),
+            org_id: DEFAULT_ORG.into(),
+            hash_v: 1,
+            redacted: false,
+            redacted_class: None,
+        };
+        let rev_clean = PolicyRevision {
+            id: Some(1),
+            kind: "policy".into(),
+            revision: 1,
+            action: "commit".into(),
+            actor: "operator".into(),
+            document: Some(clean_str),
+            document_sha256: clean_sha.clone(),
+            raw_sha256: clean_sha.clone(),
+            sod_tools: Vec::new(),
+            approval_id: None,
+            event_ulid: None,
+            created_at: "2026-11-20T00:01:00Z".into(),
+        };
+        let rev_sod = PolicyRevision {
+            document: Some(sod_str),
+            document_sha256: sod_sha.clone(),
+            raw_sha256: sod_sha,
+            sod_tools: vec!["dispatch_*".into()],
+            ..rev_clean.clone()
+        };
+        let empty_reusable = BTreeSet::new();
+        let timeline = PolicyTimeline::default();
+
+        let base_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_revision": 1,
+            "policy_document_sha256": clean_sha,
+            "policy_binding_mode": "config_revision"
+        });
+        assert!(owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &base_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            std::slice::from_ref(&rev_clean),
+            &timeline,
+        ));
+
+        // Duplicate revision number (first SoD, second clean) must fail closed even in Core mode.
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &base_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[rev_sod, rev_clean.clone()],
+            &timeline,
+        ));
+
+        // Unregistered drift must fail closed.
+        let drift_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_document_sha256": clean_sha,
+            "policy_binding_mode": "unregistered_drift"
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &drift_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            std::slice::from_ref(&rev_clean),
+            &timeline,
+        ));
+
+        // Unmatched non-builtin policy_document_sha256 with empty revisions must fail closed.
+        let unmatched_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_document_sha256": "f".repeat(64)
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &unmatched_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[],
+            &timeline,
+        ));
+
+        // No policy evidence at all (no policy_revision, no policy_document_sha256,
+        // empty timeline, empty policy_revisions) must fail closed.
+        let empty_policy_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task"
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &empty_policy_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[],
+            &timeline,
+        ));
+
+        // Built-in default SHA with unregistered_builtin mode and empty revisions is accepted.
+        let builtin_payload = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "policy_document_sha256": builtin_default_policy_sha256(),
+            "policy_binding_mode": "unregistered_builtin"
+        });
+        assert!(owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &builtin_payload,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            &[],
+            &timeline,
+        ));
+
+        // Non-string non-null pass_scope must fail closed.
+        let bad_scope = serde_json::json!({
+            "self_approved": true,
+            "tool": "dispatch_task",
+            "pass_scope": 123,
+            "policy_revision": 1,
+            "policy_document_sha256": clean_sha,
+            "policy_binding_mode": "config_revision"
+        });
+        assert!(!owner_dispatch_self_approval_permitted(
+            &ev,
+            0,
+            &bad_scope,
+            10,
+            None,
+            Some(DEFAULT_ORG),
+            &empty_reusable,
+            std::slice::from_ref(&rev_clean),
+            &timeline,
+        ));
+    }
+}
+
+/// Canonical wording required by `#3467` whenever a default-org `dispatch_task`
+/// approval was resolved by its own requester: a bundle cannot prove hub-owner
+/// identity on its own, so the verifier reports it as a hub statement rather
+/// than independent approval.
+pub(crate) const OWNER_SELF_APPROVED_PHRASE: &str =
+    "approved by its requester (hub owner, as recorded by the hub)";
 
 /// The hash-verified approval history in a bundle's unredacted rows.
 #[derive(Debug, Clone, Default)]
@@ -1944,7 +2522,9 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
         }
     }
 
+    let reusable_ids = reusable_approval_ids(events);
     let mut approves = 0usize;
+    let mut owner_self_approves = 0usize;
     let mut approves_bound = 0usize;
     let mut approves_by_pair = 0usize;
     let mut pair_missing_resolver = 0usize;
@@ -1985,20 +2565,34 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
                 },
             };
             if same {
-                let aid = receipt.map_or(*raw_aid, |r| r.approval_id);
-                verdict.separation_of_duties = Claim::new(
-                    Status::Refused,
-                    format!("approval {aid}: an approve was resolved by its requester"),
-                );
-                verdict.set_refuse(
-                    "receipt_sod_violation",
-                    format!(
-                        "approval {aid} was approved by its own requester {:?} (separation of duties)",
-                        resolver.unwrap_or("[redacted-label]")
-                    ),
-                    Some(json!({ "approval_id": aid, "field": "resolver" })),
-                );
-                return Err(());
+                if owner_dispatch_self_approval_permitted(
+                    &events[*idx],
+                    *idx,
+                    p,
+                    *raw_aid,
+                    receipt,
+                    bundle_org_id,
+                    &reusable_ids,
+                    policy_revisions,
+                    timeline,
+                ) {
+                    owner_self_approves += 1;
+                } else {
+                    let aid = receipt.map_or(*raw_aid, |r| r.approval_id);
+                    verdict.separation_of_duties = Claim::new(
+                        Status::Refused,
+                        format!("approval {aid}: an approve was resolved by its requester"),
+                    );
+                    verdict.set_refuse(
+                        "receipt_sod_violation",
+                        format!(
+                            "approval {aid} was approved by its own requester {:?} (separation of duties)",
+                            resolver.unwrap_or("[redacted-label]")
+                        ),
+                        Some(json!({ "approval_id": aid, "field": "resolver" })),
+                    );
+                    return Err(());
+                }
             }
             let ev_time = &events[*idx].created_at;
             let in_force = timeline.in_force_at(Some(*idx), ev_time);
@@ -2119,6 +2713,36 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
         Claim::new(Status::NotApplicable, "no approvals of this organization are in an org bundle")
     } else if approves == 0 {
         Claim::new(Status::NotApplicable, "no approve resolution in clear in this bundle")
+    } else if owner_self_approves > 0 {
+        let independent = approves - owner_self_approves;
+        let mut msg = if independent == 0 {
+            format!(
+                "{approves} approve resolution(s): {owner_self_approves} dispatch_task approval(s) \
+                 {OWNER_SELF_APPROVED_PHRASE}; hub-owner identity cannot be proven from the bundle alone"
+            )
+        } else {
+            format!(
+                "{approves} approve resolution(s): {independent} independent, {owner_self_approves} \
+                 dispatch_task approval(s) {OWNER_SELF_APPROVED_PHRASE}; hub-owner identity cannot be \
+                 proven from the bundle alone"
+            )
+        };
+        let mut caveats: Vec<String> = Vec::new();
+        if approves_bound < approves {
+            caveats.push(format!("{} with a label or the policy unbound", approves - approves_bound));
+        }
+        if withheld_default > 0 {
+            caveats.push(format!(
+                "{withheld_default} pre-migration approval(s) in this window still reference the default \
+                 organization's ledger ({CLASS_APPROVALS_IN_DEFAULT_LEDGER})"
+            ));
+        }
+        caveats.extend(asserted_notes.into_iter().map(str::to_string));
+        if !caveats.is_empty() {
+            msg.push_str("; ");
+            msg.push_str(&caveats.join("; "));
+        }
+        Claim::new(Status::HubAsserted, msg)
     } else if withheld_default == 0
         && approves_bound == approves
         && approves_by_pair == approves

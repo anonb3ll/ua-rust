@@ -1171,7 +1171,7 @@ async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> Ua
 
     let configured_workspace = ctx.hub.cfg().workspace_root();
 
-    tokio::task::spawn_blocking(move || {
+    ua_store::hold::spawn_blocking(move || {
         let workspace_root = configured_workspace
             .canonicalize()
             .map_err(|_| UaError::not_found("the workspace root does not exist on this host"))?;

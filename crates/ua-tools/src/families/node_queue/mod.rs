@@ -39,7 +39,7 @@
 //! Every change is ledgered on `agent.node` in the same transaction.
 
 pub(crate) mod acceptance;
-mod claim;
+pub(crate) mod claim;
 pub(crate) mod command;
 pub mod credentials;
 mod receipt;
@@ -51,7 +51,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{ActorKind, Caller, UaError, UaResult};
-use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
+use ua_store::{EventInput, SchemaPart, WriteTx, ledger, plan_starts};
 
 use super::agents::verified;
 use super::{governance, nodes};
@@ -437,6 +437,8 @@ pub(crate) struct NodeRow {
     /// The owner's id (`nodes.agent_id`, slice I5b's dual-write), `NULL` on a
     /// legacy row. Ownership is checked by it when set (slice I7c).
     pub agent_id: Option<String>,
+    /// The node's own id (`nodes.node_id`), `NULL` on a legacy row.
+    pub node_id: Option<String>,
     pub facts: Map<String, Value>,
     pub last_heartbeat: Option<String>,
     pub heartbeat_floor: Option<String>,
@@ -478,7 +480,7 @@ impl NodeRow {
 /// answers exactly like a missing one.
 pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Option<NodeRow>> {
     Ok(c.query_row(
-        "SELECT node, agent, facts_json, last_heartbeat, heartbeat_floor, retired_at, org_id, agent_id FROM nodes \
+        "SELECT node, agent, facts_json, last_heartbeat, heartbeat_floor, retired_at, org_id, agent_id, node_id FROM nodes \
          WHERE node = ?1 AND org_id = ?2",
         params![node, org],
         |r| {
@@ -488,6 +490,7 @@ pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Optio
                 node: r.get(0)?,
                 agent: r.get(1)?,
                 agent_id: r.get(7)?,
+                node_id: r.get(8)?,
                 facts: serde_json::from_str::<Value>(&facts)
                     .ok()
                     .and_then(|v| v.as_object().cloned())
@@ -1396,6 +1399,7 @@ pub(crate) fn cancel_item(
         record(tx, org, "cancelled", json!({ "node": item.node, "item_id": id, "reason": reason }), actor)?;
         relay::drop_open_followups(tx, org, id, "item_cancelled")?;
         credentials::revoke_for_item(tx, org, id, "cancelled", actor)?;
+        plan_starts::end_unclaimed(tx, org, item.run_id.as_deref(), plan_starts::RUN_CANCELLED, actor, &ts)?;
         let run = close_linked_cancel(tx, &item, actor)?;
         return Ok(
             json!({ "item_id": id, "status": "cancelled", "cancel_requested": true, "changed": true, "run_outcome": run }),
@@ -1711,7 +1715,11 @@ pub(crate) async fn node_item_restart(ctx: ToolCtx, a: ItemArgs) -> UaResult<Val
 /// organization.
 pub fn sweep(hub: &Hub, node: Option<(&str, &str)>) -> UaResult<Value> {
     let owned = node.map(|(org, name)| (org.to_string(), name.to_string()));
+    let cfg = hub.cfg().clone();
     let out = hub.db().write(move |tx| {
+        if owned.is_none() {
+            super::governance::plan_starts::sweep(tx, &cfg)?;
+        }
         sweep_tx(tx, owned.as_ref().map(|(org, name)| (org.as_str(), name.as_str())), "node-queue-sweep")
     })?;
     let scope = node.map_or(command::NoticeScope::All, |(org, name)| command::NoticeScope::Node(org, name));
@@ -1755,6 +1763,14 @@ pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<(&str, &str)>, actor: 
                 actor,
             )?;
             relay::drop_open_followups(tx, &item.org_id, &item.id, "session_ended_before_delivery")?;
+            plan_starts::end_unclaimed(
+                tx,
+                &item.org_id,
+                item.run_id.as_deref(),
+                plan_starts::WAIT_EXPIRED,
+                actor,
+                &ts,
+            )?;
             command::record_completion(tx, &item, "failed", &receipt)?;
             close_linked_run(tx, &item, "failed", Some(WAIT_EXPIRED), actor, false)?;
             expired.push(item.id);

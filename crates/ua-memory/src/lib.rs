@@ -74,7 +74,7 @@ pub use schema::{
     VERSIONS_SCHEMA, org_parts, schema_parts,
 };
 
-use ua_core::{UaError, UaResult};
+use ua_core::UaResult;
 
 /// True when this build has local ONNX embeddings (`embeddings` or
 /// `embeddings-dynamic` cargo feature).
@@ -82,7 +82,5 @@ pub const EMBEDDINGS_ENABLED: bool = cfg!(any(feature = "embeddings", feature = 
 
 /// Run blocking work (an embedding model) off the async runtime.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+    ua_store::hold::run(f).await
 }

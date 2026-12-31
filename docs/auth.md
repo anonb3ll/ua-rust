@@ -291,8 +291,8 @@ Rules the server enforces:
 - **Per-grant one-shot approval binding and ledger provenance (`approvals.v10.oauth_grant_binding`).**
   Every OAuth caller built by `caller_for` carries its verified grant
   attribution (`grant_id`, `ua-oauth-grant-v1` 64-hex `grant_digest`, and
-  `client_id`) directly on `Caller.oauth` (`skip_serializing`,
-  `skip_deserializing`), so it moves automatically across every `/api`,
+  `client_id`) directly on `Caller.oauth` (`skip_serializing`;
+  `Caller` is not `Deserialize`), so it moves automatically across every `/api`,
   sessionful/stateless `/mcp`, `tokio::spawn`, and MCP `tasks/*` path without
   changing non-OAuth wire shapes. `Registry` and HTTP/MCP handlers seed
   `WriteTx` ledger provenance from `Caller.oauth`, and any OAuth caller with a
@@ -689,11 +689,19 @@ In `crates/ua-tools/src/families/tokens.rs`:
 |---|---|
 | `agent_token_issue` | Human only (included in the `operator` allow-list profile). The caller supplies the value (32+ characters); the hub stores its digest and returns metadata, never the value. |
 | `agent_token_rotate` | Human only (included in the `operator` allow-list profile). Replaces the identity's newest active token; the old one stops working at once. |
+| `agent_token_revoke` | Human only (included in the `operator` allow-list profile). Revokes the one token `token_id` names; it stops working from the next request, and the identity's other tokens, session credentials and OAuth sign-ins are untouched. Returns `token_id` and `revoked`, which is `false` for any id that is not an active token of the caller's organization. |
 | `agent_token_list` | Metadata only (digests, status, dates; included in the `operator` allow-list profile). |
 | `oauth_device_manage` | `list` the live OAuth sessions (one per approved sign-in, with client name, agent label, scope, and last use — never token material), or `revoke` one `session_id` or every session of an `identity`. Verified organization operators (hub owners in `default`, active `org_owner` in another organization; browser cookie sessions re-check live session authority in the committing transaction) revoke directly; other callers need a one-time human approval. |
 
 `ua token issue <label>` remains the one path that mints and prints a token
-value.
+value. On the hub host, `ua token revoke <label>` revokes every active token of
+an identity and `ua token revoke-id <token-id>` revokes only one.
+
+`ua token issue <label> --ttl-days <n>` issues a token that stops working after
+`n` days, by the same rule as `ttl_days` of `agent_token_issue`. The token is
+the only thing on stdout, and stderr gets one line,
+`token_id=<id> expires_at=<time>`, so a script can keep the id for
+`ua token revoke-id`. Without the option the token does not expire.
 
 ## Ledger events
 

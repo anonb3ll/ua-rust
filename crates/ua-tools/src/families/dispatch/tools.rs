@@ -57,6 +57,23 @@ pub struct TaskArgs {
     /// Wall-clock limit on the node, 1-21600 seconds (default 3600). Only with `node`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_timeout_s: Option<i64>,
+    /// Working directory on the remote node (must be an absolute, `..`-free,
+    /// NUL-free POSIX path inside one of the node's reported existing
+    /// `worktree_roots`). Only with `node`. When approved and started, persisted
+    /// onto `tasks.worktree_path` in the approval-consuming transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_cwd: Option<String>,
+    /// When true, a `finished` outcome moves the task into `waiting_review` for
+    /// a verified human reviewer (instead of marking it `done`) until accepted
+    /// or sent back (`#3468` A4). Defaults to `false` for existing callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_on_finish: Option<bool>,
+    /// Explicit active human user id in the organization to receive the review
+    /// when `review_on_finish` is true. Optional when the caller is a verified
+    /// human (defaults to the caller); required when an agent or system caller
+    /// opts into `review_on_finish: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_user_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -132,7 +149,7 @@ pub fn register(r: &mut Registry) {
         )
         // Gated in the handler, not by the registry: the approval must cover
         // values resolved from the task and config, not just the arguments.
-        .handler_may_gate(crate::HandlerGate::Always)
+        .gates_in_handler()
         .task_eligible()
         .family("dispatch"),
     );
@@ -351,6 +368,11 @@ fn check_task_free(
 }
 
 /// Point the task at the run and claim it for the agent.
+///
+/// `approved_node_cwd` is supplied ONLY inside the approval-consuming
+/// `dispatch_task` transaction when the approved call carried an explicit
+/// `node_cwd` (`#3482`). `dispatch_resume` MUST pass `None` so resuming a run
+/// never rewrites `tasks.worktree_path`.
 fn bind_task(
     tx: &rusqlite::Connection,
     org: &str,
@@ -358,12 +380,14 @@ fn bind_task(
     run_id: &str,
     agent: &str,
     lease: &str,
+    approved_node_cwd: Option<&str>,
 ) -> UaResult<()> {
     tx.execute(
         "UPDATE tasks SET claimed_by = ?2, claimed_at = ?3, lock_expires_at = ?4, current_run_id = ?5, \
-         current_run_agent = ?2, status = CASE WHEN status = 'open' THEN 'doing' ELSE status END, updated_at = ?6 \
+         current_run_agent = ?2, status = CASE WHEN status = 'open' THEN 'doing' ELSE status END, \
+         worktree_path = COALESCE(?8, worktree_path), updated_at = ?6 \
          WHERE id = ?1 AND org_id = ?7",
-        params![task_id, agent, now(), lease, run_id, next_revision(None), org],
+        params![task_id, agent, now(), lease, run_id, next_revision(None), org, approved_node_cwd],
     )?;
     Ok(())
 }
@@ -391,12 +415,30 @@ fn expect_one_link(n: usize, run_id: &str) -> UaResult<()> {
 // dispatch_task
 // ---------------------------------------------------------------------------
 
-/// Argument keys of a `dispatch_task` approval payload; the rest of the
-/// payload is the binding resolved from them.
-const ARG_KEYS: [&str; 8] =
-    ["task_id", "agent", "harness", "prompt", "lease_seconds", "node", "backend", "node_timeout_s"];
-const BOUND_KEYS: [&str; 19] = [
+/// Argument keys of a `dispatch_task` approval payload that identify "the same
+/// call" when checking for a stale pass; the rest of the payload is the binding
+/// resolved from them (`BOUND_KEYS`).
+///
+/// `node_cwd` stays in `BOUND_KEYS` (not `ARG_KEYS`) so that both changing
+/// `tasks.worktree_path` behind an omitted `node_cwd` AND changing an explicit
+/// `node_cwd` (or a matched repo's `cwd_realpath`) invalidate a prior approved
+/// pass with `approval_binding_changed` instead of silently parking an
+/// unrelated approval (`#3482`).
+const ARG_KEYS: [&str; 10] = [
+    "task_id",
+    "agent",
+    "harness",
+    "prompt",
+    "lease_seconds",
+    "node",
+    "backend",
+    "node_timeout_s",
+    "review_on_finish",
+    "reviewer_user_id",
+];
+const BOUND_KEYS: [&str; 21] = [
     "node_cwd",
+    "cwd_realpath",
     "env_sha256",
     "env_denylist",
     "program",
@@ -415,6 +457,7 @@ const BOUND_KEYS: [&str; 19] = [
     "prompt_bytes",
     "prompt_text",
     "passes_session_credential_of",
+    "reviewer_label",
 ];
 
 /// What a harness launch is bound to, as approval payload fields: the
@@ -502,14 +545,28 @@ fn derive_run_id(tx: &rusqlite::Connection, org: &str, task_id: i64, agent: &str
     Ok(format!("run-{task_id}-{}", &h[..8]))
 }
 
+/// Maximum characters of task notes (or contract block) included in a
+/// generated dispatch prompt before truncation.
+pub(crate) const NODE_PROMPT_MAX_NOTES_CHARS: usize = 8000;
+
+/// Characters a run on a node is asked to keep its final answer within: the
+/// node keeps the first 8000 and drops the rest without saying so.
+const NODE_ANSWER_MAX_CHARS: usize = 7000;
+
 /// The default prompt for a run routed to a node: the node's receipt
 /// reports the outcome, so the session is not asked to report it.
 fn node_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &str, node: &str) -> String {
-    let notes: String = notes.chars().take(8000).collect();
+    node_prompt_text(&task_id.to_string(), str_field(task, "title").unwrap_or_default(), notes, run_id, node)
+}
+
+/// [`node_prompt`]'s text for a task and run named by `task_id` and `run_id`,
+/// which a plan's start preview fills with placeholders: neither exists yet.
+pub(crate) fn node_prompt_text(task_id: &str, title: &str, notes: &str, run_id: &str, node: &str) -> String {
+    let notes: String = notes.chars().take(NODE_PROMPT_MAX_NOTES_CHARS).collect();
     format!(
-        "Task #{task_id}: {}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
-         outcome from this session's end; do the work and leave a clear final summary.",
-        str_field(task, "title").unwrap_or_default()
+        "Task #{task_id}: {title}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
+         outcome from this session's end; do the work and leave a clear final summary of at most \
+         {NODE_ANSWER_MAX_CHARS} characters. A longer one is cut off."
     )
 }
 
@@ -517,7 +574,7 @@ fn node_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &st
 /// `notes` is the task's work order: its notes, or for a task an approved
 /// work proposal spawned, the contract block alone.
 fn default_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &str) -> String {
-    let notes: String = notes.chars().take(8000).collect();
+    let notes: String = notes.chars().take(NODE_PROMPT_MAX_NOTES_CHARS).collect();
     format!(
         "Task #{task_id}: {}\n\n{notes}\n\nYou are dispatch run {run_id}. When done, call \
          dispatch_report_self(state, run_id=\"{run_id}\", evidence=...).",
@@ -589,27 +646,105 @@ enum Gated {
         approval_id: i64,
         stale: Option<(i64, Vec<String>)>,
     },
+    PolicyChanged(approvals::PolicyChangedRefusal),
     Denied {
         approval_id: i64,
         reason: Option<String>,
     },
     Blocked(UaError),
+    /// The plan start was unusable; ending it is committed with this answer.
+    PlanEnded {
+        state: &'static str,
+        reason: String,
+    },
+}
+
+/// Normalize an already-validated absolute POSIX path by collapsing duplicate
+/// slashes and stripping any trailing slash (preserving `"/"`).
+fn normalize_posix_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// Validate a safe absolute POSIX path (no leading/trailing whitespace, no NUL
+/// or control bytes, no `.` or `..` segments, at most 4096 chars).
+pub(crate) fn validate_safe_posix_path(field: &str, raw: &str) -> UaResult<String> {
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(UaError::invalid(format!("{field} must not be blank or have surrounding whitespace")));
+    }
+    if raw.chars().count() > 4096 {
+        return Err(UaError::invalid(format!("{field} must be at most 4096 characters")));
+    }
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UaError::invalid(format!("{field} must not contain NUL or control characters")));
+    }
+    if !raw.starts_with('/') {
+        return Err(UaError::invalid(format!("{field} must be an absolute POSIX path")));
+    }
+    if raw.split('/').any(|c| c == "." || c == "..") {
+        return Err(UaError::invalid(format!("{field} must not contain '.' or '..' segments")));
+    }
+    Ok(normalize_posix_path(raw))
+}
+
+fn posix_path_inside(candidate: &str, root: &str) -> bool {
+    if !candidate.starts_with('/')
+        || !root.starts_with('/')
+        || candidate.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || root.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || candidate.split('/').any(|c| c == "..")
+        || root.split('/').any(|c| c == "..")
+    {
+        return false;
+    }
+    let parts =
+        |s: &str| s.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect::<Vec<_>>();
+    parts(candidate).starts_with(&parts(root))
 }
 
 /// The node a run is routed to: registered in the dispatcher's organization
 /// `org` (another organization's node answers as unregistered), in service,
-/// owned by the run's agent and advertising the backend; the backend, and
-/// the working directory on the node (the task's worktree when it lies
-/// under one of the node's roots, else the node's first existing root).
-fn node_route(
+/// owned by the run's agent and advertising the backend; the backend; the
+/// working directory on the node; and (when an explicit `node_cwd` matches a
+/// reported repo on the node) the verified `cwd_realpath`.
+///
+/// When `node_cwd` is supplied (`#3482`), it must be a safe absolute POSIX path
+/// inside one of the node's reported existing `worktree_roots` (failing closed
+/// rather than falling back to a generic root). If it matches a reported repo's
+/// `path` or `realpath`, `repo.realpath` is checked to lie inside
+/// `repo.root_realpath` and the node's existing roots, and bound as
+/// `cwd_realpath` for the node's `cwd_realpath_changed` check. For any other
+/// in-root path (such as a `.worktrees/<task>` folder or root itself), no
+/// `cwd_realpath` is bound; the node's own root check on the resolved path
+/// (`cwd_outside_worktree_roots`) is the guard. When `node_cwd` is omitted,
+/// existing resolution (`task.worktree_path` if inside roots, else first
+/// existing root, `cwd_realpath = None`) is preserved unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_route(
     tx: &rusqlite::Connection,
     cfg: &ua_core::Config,
     org: &str,
     node: &str,
     agent: &str,
     backend: Option<&str>,
+    explicit_cwd: Option<&str>,
     task: &Map<String, Value>,
-) -> UaResult<(node_queue::NodeRow, String, String)> {
+) -> UaResult<(node_queue::NodeRow, String, String, Option<String>)> {
     let name = super::super::nodes::validate_node_name(node)?;
     let Some(row) = node_queue::load_node(tx, org, &name)? else {
         return Err(UaError::not_found(format!("node {name:?} is not registered")));
@@ -632,39 +767,102 @@ fn node_route(
     if matches!(backend.as_str(), "acceptance" | "command") {
         return Err(UaError::invalid("a dispatch run cannot use the acceptance or command backend"));
     }
-    let roots: Vec<(String, bool)> = row
+    // Each existing root records (preferred realpath-or-path, optional distinct raw path).
+    let roots: Vec<(String, Option<String>, bool)> = row
         .facts
         .get("worktree_roots")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(|r| {
-                    let path = r.get("realpath").or_else(|| r.get("path")).and_then(Value::as_str)?;
-                    Some((path.to_string(), r.get("exists") != Some(&json!(false))))
+                    let real = r.get("realpath").and_then(Value::as_str).map(str::to_string);
+                    let raw = r.get("path").and_then(Value::as_str).map(str::to_string);
+                    let primary = real.or_else(|| raw.clone())?;
+                    Some((primary, raw, r.get("exists") != Some(&json!(false))))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let inside = |p: &str, root: &str| {
-        let parts = |s: &str| {
-            s.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect::<Vec<_>>()
-        };
-        p.starts_with('/') && !p.split('/').any(|c| c == "..") && parts(p).starts_with(&parts(root))
+    let inside_existing_root = |p: &str| {
+        roots.iter().any(|(primary, raw, exists)| {
+            *exists
+                && (posix_path_inside(p, primary) || raw.as_deref().is_some_and(|r| posix_path_inside(p, r)))
+        })
     };
-    let worktree = str_field(task, "worktree_path");
-    let cwd = worktree
-        .filter(|w| roots.iter().any(|(r, exists)| *exists && inside(w, r)))
-        .map(str::to_string)
-        .or_else(|| roots.iter().find(|(_, exists)| *exists).map(|(r, _)| r.clone()))
-        .ok_or_else(|| {
-            UaError::conflict_code(
-                "node_no_worktree_root",
-                format!("node {name:?} reports no usable worktree root"),
-            )
-        })?;
-    let probe = node_queue::validate_new(&name, &backend, "probe", &cwd, None, None, None, None, None, None)?;
+    let inside_existing_root_realpath =
+        |p: &str| roots.iter().any(|(primary, _, exists)| *exists && posix_path_inside(p, primary));
+
+    let (cwd, cwd_realpath) = match explicit_cwd {
+        Some(raw_cwd) => {
+            let cwd = validate_safe_posix_path("node_cwd", raw_cwd)?;
+            if !inside_existing_root(&cwd) {
+                return Err(UaError::invalid(format!(
+                    "node_cwd {cwd:?} is outside node {name:?}'s reported existing worktree_roots"
+                )));
+            }
+            let mut matched_realpath: Option<String> = None;
+            if let Some(repos) = row.facts.get("repos").and_then(Value::as_array) {
+                for repo in repos {
+                    let Some(m) = repo.as_object() else { continue };
+                    let r_path = m.get("path").and_then(Value::as_str).map(normalize_posix_path);
+                    let r_real = m.get("realpath").and_then(Value::as_str).map(normalize_posix_path);
+                    let matches_repo =
+                        r_path.as_deref() == Some(cwd.as_str()) || r_real.as_deref() == Some(cwd.as_str());
+                    if !matches_repo {
+                        continue;
+                    }
+                    let Some(raw_real) = m.get("realpath").and_then(Value::as_str) else {
+                        return Err(UaError::invalid(format!(
+                            "reported repo for node_cwd {cwd:?} is missing realpath"
+                        )));
+                    };
+                    let real = validate_safe_posix_path("repo.realpath", raw_real)?;
+                    let Some(raw_root_real) = m.get("root_realpath").and_then(Value::as_str) else {
+                        return Err(UaError::invalid(format!(
+                            "reported repo for node_cwd {cwd:?} is missing root_realpath"
+                        )));
+                    };
+                    let root_real = validate_safe_posix_path("repo.root_realpath", raw_root_real)?;
+                    if !posix_path_inside(&real, &root_real) || !inside_existing_root_realpath(&real) {
+                        return Err(UaError::invalid(format!(
+                            "reported repo realpath {real:?} for node_cwd {cwd:?} escapes worktree root {root_real:?}"
+                        )));
+                    }
+                    matched_realpath = Some(real);
+                    break;
+                }
+            }
+            (cwd, matched_realpath)
+        }
+        None => {
+            let worktree = str_field(task, "worktree_path");
+            let cwd = worktree
+                .filter(|w| inside_existing_root(w))
+                .map(str::to_string)
+                .or_else(|| roots.iter().find(|(_, _, exists)| *exists).map(|(r, _, _)| r.clone()))
+                .ok_or_else(|| {
+                    UaError::conflict_code(
+                        "node_no_worktree_root",
+                        format!("node {name:?} reports no usable worktree root"),
+                    )
+                })?;
+            (cwd, None)
+        }
+    };
+    let probe = node_queue::validate_new(
+        &name,
+        &backend,
+        "probe",
+        &cwd,
+        cwd_realpath.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
     node_queue::accepting_node(tx, cfg, org, &probe)?;
-    Ok((row, backend, cwd))
+    Ok((row, backend, cwd, cwd_realpath))
 }
 
 /// Queue the run's node work item and mark the run launched, linked to it.
@@ -678,6 +876,7 @@ fn route_to_node(
     row: &node_queue::NodeRow,
     backend: &str,
     cwd: &str,
+    cwd_realpath: Option<String>,
     prompt: &str,
     timeout_s: i64,
 ) -> UaResult<Value> {
@@ -688,7 +887,7 @@ fn route_to_node(
         backend,
         prompt,
         cwd,
-        None,
+        cwd_realpath,
         None,
         None,
         Some(timeout_s),
@@ -729,14 +928,241 @@ fn route_to_node(
     }))
 }
 
+/// The validated inputs [`resolve_start`] turns into what will run.
+pub(crate) struct StartInput<'a> {
+    pub args: &'a TaskArgs,
+    pub agent: &'a str,
+    pub lease: u64,
+    pub node: Option<&'a str>,
+    pub node_timeout: i64,
+    pub harness: Option<(String, ua_core::config::HarnessConfig)>,
+    pub task: &'a Map<String, Value>,
+    /// The task's work order: its notes, or its contract block.
+    pub notes: &'a str,
+}
+
+/// Exactly what one start will run, and the approval payload that binds it.
+pub(crate) struct ResolvedStart {
+    pub run_id: String,
+    pub prompt: String,
+    pub prompt_sha: String,
+    pub workdir: Option<PathBuf>,
+    pub harness: Option<(String, ua_core::config::HarnessConfig)>,
+    pub rerouted_from: Option<Value>,
+    pub route: Option<(node_queue::NodeRow, String, String, Option<String>)>,
+    pub review_cfg: ua_store::task_review::RunReviewConfig,
+    pub payload: Value,
+}
+
+/// Resolve what a start of the task would run and build its approval payload.
+/// `dispatch_task` and a plan's start approval both use this, so an approved
+/// plan start binds the same bytes the later dispatch presents.
+pub(crate) fn resolve_start(
+    tx: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    caller: &Caller,
+    input: StartInput<'_>,
+) -> UaResult<ResolvedStart> {
+    let StartInput { args: a, agent: ag, lease, node, node_timeout, harness: h2, task, notes } = input;
+    let tid = a.task_id;
+    // The harness's provider account must be able to take the run;
+    // with provider_fallback another harness of the provider may.
+    let (h2, rerouted_from) = match h2 {
+        None => (None, None),
+        Some((name, h)) => {
+            let (name, h, from) = provider_accounts::select_harness(tx, cfg, name, h)?;
+            provider_accounts::check_billing_env(tx, &name, &h)?;
+            (Some((name, h)), from)
+        }
+    };
+    let workdir = match &h2 {
+        None => None,
+        Some((name, h)) => {
+            let raw = str_field(task, "worktree_path")
+                .map(str::to_string)
+                .or_else(|| h.workdir.as_ref().map(|p| p.display().to_string()))
+                .ok_or_else(|| {
+                    UaError::invalid(format!(
+                        "task {tid} records no worktree and harness {name:?} sets no workdir"
+                    ))
+                })?;
+            Some(resolve_workdir(&raw, &cfg.home)?)
+        }
+    };
+    let route = match &node {
+        None => None,
+        Some(n) => Some(node_route(
+            tx,
+            cfg,
+            &caller.org_id,
+            n,
+            ag,
+            a.backend.as_deref(),
+            a.node_cwd.as_deref(),
+            task,
+        )?),
+    };
+    let run_id = derive_run_id(tx, &caller.org_id, tid, ag)?;
+    let (prompt, source) = match &a.prompt {
+        Some(p) => (p.clone(), "args"),
+        None => match &route {
+            Some((row, _, _, _)) => (node_prompt(tid, task, notes, &run_id, &row.node), "task"),
+            None => (default_prompt(tid, task, notes, &run_id), "task"),
+        },
+    };
+    if prompt.len() > PROMPT_CAP {
+        return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
+    }
+    let review_on_finish = a.review_on_finish.unwrap_or(false);
+    if !review_on_finish && a.reviewer_user_id.is_some() {
+        return Err(UaError::invalid("reviewer_user_id is valid only when review_on_finish is true"));
+    }
+    let explicit_reviewer = match a.reviewer_user_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("reviewer_user_id must not be blank"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let review_cfg = if review_on_finish {
+        let (uid, label) = if let Some(uid) = explicit_reviewer {
+            let m = ua_store::people::membership_of(tx, &caller.org_id, uid)?.ok_or_else(|| {
+                UaError::denied(
+                    "invalid_reviewer",
+                    format!("reviewer_user_id {uid:?} is not an active member of this organization"),
+                )
+            })?;
+            if !m.user_active || !m.org_active {
+                return Err(UaError::denied(
+                    "invalid_reviewer",
+                    format!("reviewer_user_id {uid:?} is inactive"),
+                ));
+            }
+            let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
+                UaError::denied("invalid_reviewer", format!("reviewer_user_id {uid:?} has unknown role"))
+            })?;
+            ua_org::authz::role_permits_call(
+                ua_org::authz::CallerMembership { role, org_active: m.org_active },
+                false,
+            )?;
+            (m.user_id, m.name)
+        } else if ua_org::authz::person(caller) {
+            if let Some(uid) = ua_org::authz::person_user_id(caller) {
+                let m = ua_org::authz::caller_membership(tx, caller)?.ok_or_else(|| {
+                    UaError::denied(
+                        "reviewer_required",
+                        "caller holds no active human membership in this organization",
+                    )
+                })?;
+                ua_org::authz::role_permits_call(m, false)?;
+                (uid.to_string(), caller.label.clone())
+            } else {
+                let m = ua_store::people::membership_by_name(tx, &caller.org_id, &caller.label)?
+                    .ok_or_else(|| {
+                        UaError::denied(
+                            "reviewer_required",
+                            "review_on_finish requires an active human membership or explicit reviewer_user_id",
+                        )
+                    })?;
+                if !m.user_active || !m.org_active {
+                    return Err(UaError::denied("reviewer_required", "caller human membership is inactive"));
+                }
+                let role = ua_org::authz::OrgRole::parse(&m.role).ok_or_else(|| {
+                    UaError::denied("reviewer_required", "caller human membership has unknown role")
+                })?;
+                ua_org::authz::role_permits_call(
+                    ua_org::authz::CallerMembership { role, org_active: m.org_active },
+                    false,
+                )?;
+                (m.user_id, m.name)
+            }
+        } else {
+            return Err(UaError::denied(
+                "reviewer_required",
+                "review_on_finish requires a verified human caller or an explicit active reviewer_user_id in the organization",
+            ));
+        };
+        ua_store::task_review::RunReviewConfig {
+            review_on_finish: true,
+            reviewer_user_id: Some(uid),
+            reviewer_label: Some(label),
+        }
+    } else {
+        ua_store::task_review::RunReviewConfig::default()
+    };
+
+    let prompt_sha = sha256_hex(&prompt);
+    let mut payload = json!({
+        "task_id": tid,
+        "agent": ag,
+        "lease_seconds": lease,
+        "run_id": run_id,
+        "prompt_source": source,
+        "prompt_sha256": prompt_sha,
+    });
+    if review_cfg.review_on_finish {
+        payload["review_on_finish"] = json!(true);
+        payload["reviewer_user_id"] = json!(review_cfg.reviewer_user_id);
+        payload["reviewer_label"] = json!(review_cfg.reviewer_label);
+    }
+    if let Some(o) = payload.as_object_mut() {
+        o.extend(harness_binding(h2.as_ref(), workdir.as_deref(), ag));
+    }
+    if let Some(from) = &rerouted_from {
+        payload["rerouted_from"] = from.clone();
+    }
+    if let Some((row, backend, cwd, cwd_realpath)) = &route {
+        payload["node"] = json!(row.node);
+        payload["backend"] = json!(backend);
+        payload["node_cwd"] = json!(cwd);
+        if let Some(rp) = cwd_realpath {
+            payload["cwd_realpath"] = json!(rp);
+        }
+        payload["node_timeout_s"] = json!(node_timeout);
+    }
+    match &a.prompt {
+        Some(p) => payload["prompt"] = json!(p),
+        // The approver sees the whole prompt the hub built from the
+        // task, as they see a prompt passed in the arguments.
+        None => {
+            if prompt.chars().count() > PROMPT_SHOW_MAX_CHARS {
+                return Err(UaError::invalid(format!(
+                    "the prompt built from task {} is longer than {PROMPT_SHOW_MAX_CHARS} characters, \
+                     too long to show the approver in full; pass `prompt` explicitly",
+                    a.task_id
+                )));
+            }
+            payload["prompt_bytes"] = json!(prompt.len());
+            payload["prompt_text"] = json!(prompt);
+        }
+    }
+    Ok(ResolvedStart {
+        run_id,
+        prompt,
+        prompt_sha,
+        workdir,
+        harness: h2,
+        rerouted_from,
+        route,
+        review_cfg,
+        payload,
+    })
+}
+
 async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let agent = check_slug("agent", &a.agent)?;
+    // Read here: a task-local does not reach the write transaction's thread.
+    let run_credential = crate::grant::current().is_some();
     {
         let (cfg, caller, agent_check) = (ctx.hub.cfg().clone(), ctx.caller.clone(), agent.clone());
+        let task_id = a.task_id;
         ctx.hub
             .db()
             .read_async(move |c| {
-                check_agent_or_operator(c, &cfg, &caller, "dispatch_task", &agent_check, None)
+                governance::plan_starts::authority(c, &cfg, &caller, &agent_check, task_id, run_credential)
             })
             .await?;
     }
@@ -774,11 +1200,14 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
     }
     let node = a.node.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    if node.is_none() && (a.backend.is_some() || a.node_timeout_s.is_some()) {
-        return Err(UaError::invalid("backend and node_timeout_s apply only with node"));
+    if node.is_none() && (a.backend.is_some() || a.node_timeout_s.is_some() || a.node_cwd.is_some()) {
+        return Err(UaError::invalid("backend, node_timeout_s and node_cwd apply only with node"));
     }
     if node.is_some() && harness.is_some() {
         return Err(UaError::invalid("a run goes to a local harness or to a node, not both"));
+    }
+    if let Some(raw_cwd) = a.node_cwd.as_deref() {
+        validate_safe_posix_path("node_cwd", raw_cwd)?;
     }
     let node_timeout = a.node_timeout_s.unwrap_or(node_queue::DEFAULT_TIMEOUT_S);
     if !(1..=node_queue::MAX_TIMEOUT_S).contains(&node_timeout) {
@@ -790,6 +1219,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let tid = a.task_id;
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();
+    let gate_ctx = crate::registry::registry_gate_context();
     let (hub, caller, ag) = (ctx.hub.clone(), ctx.caller.clone(), agent.clone());
     let h2 = harness.clone();
     let lease_at = after_seconds(lease);
@@ -798,7 +1228,19 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
-            check_agent_or_operator(tx, hub.cfg(), &caller, "dispatch_task", &ag, None)?;
+            // The agent itself or an operator, or the lead of an approved plan
+            // spending that plan's one start of this task.
+            let plan =
+                governance::plan_starts::authority(tx, hub.cfg(), &caller, &ag, tid, run_credential)?;
+            if let Some(p) = &plan {
+                governance::plan_starts::check_args(tx, p, &a)?;
+                if let Some((state, reason)) =
+                    governance::plan_starts::end_if_drifted(tx, hub.cfg(), p, &caller.label)?
+                {
+                    return Ok(Gated::PlanEnded { state, reason });
+                }
+                governance::plan_starts::check_busy(tx, p)?;
+            }
             halt::require_not_halted(tx, &caller.org_id)?;
             let task = require_task(tx, &caller.org_id, tid)?;
             let ag_id = agents::holder_id(tx, &caller.org_id, &ag)?;
@@ -844,83 +1286,62 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             } else {
                 Vec::new()
             };
-            // The harness's provider account must be able to take the run;
-            // with provider_fallback another harness of the provider may.
-            let (h2, rerouted_from) = match h2 {
-                None => (None, None),
-                Some((name, h)) => {
-                    let (name, h, from) = provider_accounts::select_harness(tx, hub.cfg(), name, h)?;
-                    provider_accounts::check_billing_env(tx, &name, &h)?;
-                    (Some((name, h)), from)
-                }
-            };
-            let workdir = match &h2 {
-                None => None,
-                Some((name, h)) => {
-                    let raw = str_field(&task, "worktree_path")
-                        .map(str::to_string)
-                        .or_else(|| h.workdir.as_ref().map(|p| p.display().to_string()))
-                        .ok_or_else(|| {
-                            UaError::invalid(format!(
-                                "task {tid} records no worktree and harness {name:?} sets no workdir"
-                            ))
-                        })?;
-                    Some(resolve_workdir(&raw, &hub.cfg().home)?)
-                }
-            };
-            let route = match &node {
-                None => None,
-                Some(n) => Some(node_route(tx, hub.cfg(), &caller.org_id, n, &ag, a.backend.as_deref(), &task)?),
-            };
-            let run_id = derive_run_id(tx, &caller.org_id, tid, &ag)?;
-            let (prompt, source) = match &a.prompt {
-                Some(p) => (p.clone(), "args"),
-                None => match &route {
-                    Some((row, _, _)) => (node_prompt(tid, &task, &notes, &run_id, &row.node), "task"),
-                    None => (default_prompt(tid, &task, &notes, &run_id), "task"),
+            let start = resolve_start(
+                tx,
+                hub.cfg(),
+                &caller,
+                StartInput {
+                    args: &a,
+                    agent: &ag,
+                    lease,
+                    node: node.as_deref(),
+                    node_timeout,
+                    harness: h2,
+                    task: &task,
+                    notes: &notes,
                 },
-            };
-            if prompt.len() > PROMPT_CAP {
-                return Err(UaError::invalid(format!("prompt is longer than {PROMPT_CAP} bytes")));
+            )?;
+            if let Some(p) = &plan
+                && let Some((state, reason)) = governance::plan_starts::end_if_payload_changed(
+                    tx,
+                    p,
+                    &start.payload,
+                    &caller.label,
+                )?
+            {
+                return Ok(Gated::PlanEnded { state, reason });
             }
-            let prompt_sha = sha256_hex(&prompt);
-            let mut payload = json!({
-                "task_id": tid,
-                "agent": ag,
-                "lease_seconds": lease,
-                "run_id": run_id,
-                "prompt_source": source,
-                "prompt_sha256": prompt_sha,
-            });
-            if let Some(o) = payload.as_object_mut() {
-                o.extend(harness_binding(h2.as_ref(), workdir.as_deref(), &ag));
+            let ResolvedStart {
+                run_id,
+                prompt,
+                prompt_sha,
+                workdir,
+                harness: h2,
+                rerouted_from,
+                route,
+                review_cfg,
+                payload,
+            } = start;
+            let (gate_outcome, policy_changed) = approvals::gate_via_with_policy_detail(
+                tx,
+                hub.cfg(),
+                &caller,
+                "dispatch_task",
+                &payload,
+                None,
+                false,
+                None,
+                gate_ctx.policy_rule.as_deref(),
+                gate_ctx.admission_policy_digest.as_deref(),
+            )?;
+            // A plan start spends its own approval or nothing: any other answer
+            // rolls back, so nothing is parked. And nothing but the plan path
+            // spends a plan start's approval.
+            governance::plan_starts::check_gate(tx, &caller.org_id, plan.as_ref(), &gate_outcome)?;
+            if let Some(pc) = policy_changed {
+                return Ok(Gated::PolicyChanged(pc));
             }
-            if let Some(from) = &rerouted_from {
-                payload["rerouted_from"] = from.clone();
-            }
-            if let Some((row, backend, cwd)) = &route {
-                payload["node"] = json!(row.node);
-                payload["backend"] = json!(backend);
-                payload["node_cwd"] = json!(cwd);
-                payload["node_timeout_s"] = json!(node_timeout);
-            }
-            match &a.prompt {
-                Some(p) => payload["prompt"] = json!(p),
-                // The approver sees the whole prompt the hub built from the
-                // task, as they see a prompt passed in the arguments.
-                None => {
-                    if prompt.chars().count() > PROMPT_SHOW_MAX_CHARS {
-                        return Err(UaError::invalid(format!(
-                            "the prompt built from task {} is longer than {PROMPT_SHOW_MAX_CHARS} characters, \
-                             too long to show the approver in full; pass `prompt` explicitly",
-                            a.task_id
-                        )));
-                    }
-                    payload["prompt_bytes"] = json!(prompt.len());
-                    payload["prompt_text"] = json!(prompt);
-                }
-            }
-            let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_task", &payload)? {
+            let approval_id = match gate_outcome {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => {
                     let (kind, id) = approvals::requester_pair(tx, &caller)?;
@@ -970,7 +1391,12 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                     caller.org_id,
                 ],
             )?;
-            bind_task(tx, &caller.org_id, tid, &run_id, &ag, &lease_at)?;
+            ua_store::task_review::set_run_review_config(tx, &caller.org_id, &run_id, &review_cfg)?;
+            governance::plan_starts::run_created(tx, &caller, plan.as_ref(), tid, &run_id)?;
+            let approved_node_cwd =
+                if a.node_cwd.is_some() { route.as_ref().map(|(_, _, cwd, _)| cwd.as_str()) } else { None };
+            bind_task(tx, &caller.org_id, tid, &run_id, &ag, &lease_at, approved_node_cwd)?;
+            ua_store::task_review::clear_waiting_review_on_dispatch(tx, &caller.org_id, tid)?;
             link_approval_id(tx, &caller.org_id, approval_id, &run_id)?;
             record_transition(
                 tx,
@@ -980,8 +1406,20 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 &caller.label,
                 json!({ "approval_id": approval_id }),
             )?;
-            if let Some((row, backend, cwd)) = route {
-                let out = route_to_node(tx, &hub, &caller, &run_id, tid, &row, &backend, &cwd, &prompt, node_timeout)?;
+            if let Some((row, backend, cwd, cwd_realpath)) = route {
+                let out = route_to_node(
+                    tx,
+                    &hub,
+                    &caller,
+                    &run_id,
+                    tid,
+                    &row,
+                    &backend,
+                    &cwd,
+                    cwd_realpath,
+                    &prompt,
+                    node_timeout,
+                )?;
                 return Ok(Gated::Routed(out, budget_warnings));
             }
             let program = payload["program"].as_str().map(PathBuf::from);
@@ -1009,8 +1447,16 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             return Ok(out);
         }
         Gated::Blocked(err) => return Err(err),
+        Gated::PlanEnded { state, reason } => {
+            return Err(governance::plan_starts::ended_error(tid, state, Some(&reason)));
+        }
         Gated::Pending { approval_id, stale: None } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_task".into(), approval_id });
+        }
+        Gated::PolicyChanged(pc) => {
+            approvals::notify_pending(&ctx.hub, ctx.caller.org_id.as_str(), "dispatch_task", pc.approval_id)
+                .await;
+            return Err(pc.into_error());
         }
         Gated::Pending { approval_id, stale: Some((old, changed)) } => {
             return Err(UaError::denied(
@@ -1763,6 +2209,7 @@ fn check_resume_binding(
 enum ResumeGate {
     Run { fence: i64, program: Option<PathBuf>, budget_warnings: Vec<Value> },
     Pending { approval_id: i64 },
+    PolicyChanged(approvals::PolicyChangedRefusal),
     Denied { approval_id: i64, reason: Option<String> },
     Blocked(UaError),
 }
@@ -1803,6 +2250,7 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     let lease_at = after_seconds(cfg.dispatch_lease_seconds.max(1));
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();
+    let gate_ctx = crate::registry::registry_gate_context();
     let actor = ctx.caller.label.clone();
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let (rid2, actor2) = (rid.clone(), actor.clone());
@@ -1879,7 +2327,22 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
             if let Some(o) = payload.as_object_mut() {
                 o.extend(binding);
             }
-            let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_resume", &payload)? {
+            let (gate_outcome, policy_changed) = approvals::gate_via_with_policy_detail(
+                tx,
+                hub.cfg(),
+                &caller,
+                "dispatch_resume",
+                &payload,
+                None,
+                false,
+                None,
+                gate_ctx.policy_rule.as_deref(),
+                gate_ctx.admission_policy_digest.as_deref(),
+            )?;
+            if let Some(pc) = policy_changed {
+                return Ok(ResumeGate::PolicyChanged(pc));
+            }
+            let approval_id = match gate_outcome {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => return Ok(ResumeGate::Pending { approval_id }),
                 GateOutcome::Denied { approval_id, reason } => {
@@ -1914,7 +2377,8 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
             if let Err(why) = transition(tx, &run, edge)? {
                 return Err(UaError::conflict(format!("dispatch resume failed: {why}")));
             }
-            bind_task(tx, &caller.org_id, run.task_id, &rid2, &run.agent_label, &lease_at)?;
+            // Resume MUST NOT rewrite tasks.worktree_path (`#3482` ruling 1686).
+            bind_task(tx, &caller.org_id, run.task_id, &rid2, &run.agent_label, &lease_at, None)?;
             link_approval_id(tx, &caller.org_id, approval_id, &rid2)?;
             record_transition(
                 tx,
@@ -1933,6 +2397,16 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         ResumeGate::Blocked(err) => return Err(err),
         ResumeGate::Pending { approval_id } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_resume".into(), approval_id });
+        }
+        ResumeGate::PolicyChanged(pc) => {
+            approvals::notify_pending(
+                &ctx.hub,
+                ctx.caller.org_id.as_str(),
+                "dispatch_resume",
+                pc.approval_id,
+            )
+            .await;
+            return Err(pc.into_error());
         }
         ResumeGate::Denied { approval_id, reason } => {
             return Err(UaError::denied(

@@ -196,7 +196,14 @@ it("refreshes the queue from one stream, and less often for tasks", () => {
   const stop = connectNeedsYouLive(client, () => {});
   expect(sources).toHaveLength(1);
   const source = sources[0]!;
-  for (const c of ["agent.approval.requested", "agent.question.asked", "agent.task.updated"]) {
+  for (const c of [
+    "agent.approval.requested",
+    "agent.question.asked",
+    "agent.work_proposal.filed",
+    "agent.work_proposal.start_approved",
+    "agent.work_proposal.starts_stopped",
+    "agent.task.updated",
+  ]) {
     expect(source.url).toContain(c);
   }
 
@@ -212,4 +219,326 @@ it("refreshes the queue from one stream, and less often for tasks", () => {
   stop();
   vi.advanceTimersByTime(20_000);
   expect(invalidate).toHaveBeenCalledTimes(2);
+});
+
+it("renders Accept and Send back bound to waiting_review_run_id and review_generation (#3468)", async () => {
+  const calls: Array<{ action: string; params: Record<string, unknown>; csrf: string | undefined }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/session") {
+        return Response.json({ identity: "owner-1", csrf_token: "csrf-review-1" });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        action: string;
+        params: Record<string, unknown>;
+      };
+      const headers = new Headers(init?.headers);
+      calls.push({ ...body, csrf: headers.get("x-csrf-token") ?? undefined });
+      if (body.action === "needs_you") {
+        return new Response(
+          JSON.stringify({
+            rows: [
+              {
+                kind: "task",
+                id: 77,
+                title: "Ship parser cleanup",
+                from: "builder-1",
+                why: "review of finished run run-77-r2",
+                created_at: "2026-12-30T10:00:00Z",
+                link: "/ui/app/work?task=77",
+                status: "waiting_review",
+                evidence_ref: "pr#902@deadbeef",
+                waiting_review_run_id: "run-77-r2",
+                review_generation: 3,
+                reviewer_label: "owner-1",
+                task_run_index: 2,
+                task_run_count: 2,
+              },
+            ],
+            total: 1,
+            complete: true,
+            sources: { tasks: { total: 1, shown: 1 } },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.action === "task_review_send_back") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            task_id: 77,
+            run_id: "run-77-r2",
+            status: "open",
+            review_generation: 4,
+            next_owner: "builder-1",
+            comment_id: 12,
+            message_id: "msg-12",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.action === "task_review_accept") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            task_id: 77,
+            run_id: "run-77-r2",
+            status: "done",
+            review_generation: 4,
+            completed_at: "2026-12-30T10:05:00Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }),
+  );
+
+  show();
+  expect(await screen.findByText(/run 2 of 2/)).toBeTruthy();
+  expect(screen.getByText("pr#902@deadbeef")).toBeTruthy();
+
+  // Send back requires a non-empty note.
+  fireEvent.click(screen.getByRole("button", { name: "Send back" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm send back" }));
+  expect(await screen.findByText(/Add a note explaining what needs to change/)).toBeTruthy();
+  expect(calls.filter((c) => c.action === "task_review_send_back")).toHaveLength(0);
+
+  fireEvent.change(screen.getByLabelText(/Note for the agent/i), {
+    target: { value: "Please add an edge-case test." },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Confirm send back" }));
+  expect(await screen.findByText(/Sent task #77 back to builder-1/)).toBeTruthy();
+  expect(calls.find((c) => c.action === "task_review_send_back")?.params).toEqual({
+    task_id: 77,
+    run_id: "run-77-r2",
+    review_generation: 3,
+    note: "Please add an edge-case test.",
+  });
+
+  expect(calls.find((c) => c.action === "task_review_send_back")?.csrf).toBe("csrf-review-1");
+  expect(screen.queryByLabelText(/Note for the agent/i)).toBeNull();
+
+  // Accept binds exact run_id and review_generation.
+  fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+  expect(await screen.findByText(/Accepted task #77/)).toBeTruthy();
+  expect(calls.find((c) => c.action === "task_review_accept")?.params).toEqual({
+    task_id: 77,
+    run_id: "run-77-r2",
+    review_generation: 3,
+  });
+  expect(calls.find((c) => c.action === "task_review_accept")?.csrf).toBe("csrf-review-1");
+});
+
+it("shows non-empty, empty, and refused node receipt answers directly in NeedsYou review rows (#3486)", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/session") {
+        return Response.json({ identity: "owner-1", csrf_token: "csrf-review-2" });
+      }
+      const tool = url.replace("/api/tools/", "");
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (tool === "coordination_manage" && body.action === "needs_you") {
+        return Response.json({
+          rows: [
+            {
+              kind: "task",
+              id: 81,
+              title: "With answer",
+              from: "builder-1",
+              why: "review of finished run run-81-r1",
+              created_at: "2026-12-30T16:25:00Z",
+              link: "/ui/app/work?task=81",
+              status: "waiting_review",
+              evidence_ref: "node:Desktop:nd-1111111111111111",
+              waiting_review_run_id: "run-81-r1",
+              review_generation: 1,
+              reviewer_label: "owner-1",
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+            {
+              kind: "task",
+              id: 82,
+              title: "Without answer",
+              from: "builder-1",
+              why: "review of finished run run-82-r1",
+              created_at: "2026-12-30T16:26:00Z",
+              link: "/ui/app/work?task=82",
+              status: "waiting_review",
+              evidence_ref: "node:Desktop:nd-2222222222222222",
+              waiting_review_run_id: "run-82-r1",
+              review_generation: 1,
+              reviewer_label: "owner-1",
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+            {
+              kind: "task",
+              id: 83,
+              title: "Refused receipt",
+              from: "builder-1",
+              why: "review of finished run run-83-r1",
+              created_at: "2026-12-30T16:27:00Z",
+              link: "/ui/app/work?task=83",
+              status: "waiting_review",
+              evidence_ref: "node:Desktop:nd-3333333333333333",
+              waiting_review_run_id: "run-83-r1",
+              review_generation: 1,
+              reviewer_label: "owner-1",
+              task_run_index: 1,
+              task_run_count: 1,
+            },
+          ],
+          total: 3,
+          complete: true,
+          sources: { tasks: { total: 3, shown: 3 } },
+        });
+      }
+      if (tool === "node_items" && body.item_id === "nd-1111111111111111") {
+        return Response.json({
+          item: {
+            item_id: "nd-1111111111111111",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: "<b>Escaped summary</b>\nUpdated parser tests.",
+              exit_code: 0,
+              files_modified: ["web/src/NeedsYouQueue.tsx"],
+              truncated: false,
+            },
+          },
+        });
+      }
+      if (tool === "node_items" && body.item_id === "nd-2222222222222222") {
+        return Response.json({
+          item: {
+            item_id: "nd-2222222222222222",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: "",
+              exit_code: 0,
+              backend_status: "success",
+              files_modified: [],
+              truncated: false,
+            },
+          },
+        });
+      }
+      if (tool === "node_items" && body.item_id === "nd-3333333333333333") {
+        return Response.json({ message: "node_items is not in this profile" }, { status: 403 });
+      }
+      if (tool === "coordination_manage" && body.action === "task_review_accept") {
+        const params = body.params as Record<string, unknown>;
+        return Response.json({
+          ok: true,
+          task_id: params.task_id,
+          run_id: params.run_id,
+          status: "done",
+          review_generation: 2,
+          completed_at: "2026-12-30T16:30:00Z",
+        });
+      }
+      return Response.json({}, { status: 200 });
+    }),
+  );
+
+  show();
+  const cards = await screen.findAllByRole("article");
+  expect(cards).toHaveLength(3);
+
+  // 1. Non-empty answer rendered as plain text with exit code and files changed.
+  const cardWithAnswer = cards[0]!;
+  expect(await within(cardWithAnswer).findByText("1 file changed")).toBeTruthy();
+  expect(within(cardWithAnswer).getByText("exit code 0")).toBeTruthy();
+  expect(cardWithAnswer.querySelector("pre")!.textContent).toBe("<b>Escaped summary</b>\nUpdated parser tests.");
+  expect(cardWithAnswer.querySelector("b")).toBeNull();
+
+  // 2. Empty answer renders exact message next to enabled Accept / Send back buttons.
+  const cardEmpty = cards[1]!;
+  expect(await within(cardEmpty).findByText("This run finished without an answer.")).toBeTruthy();
+  expect(within(cardEmpty).getByText("0 files changed")).toBeTruthy();
+  expect((within(cardEmpty).getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(false);
+  expect((within(cardEmpty).getByRole("button", { name: "Send back" }) as HTMLButtonElement).disabled).toBe(false);
+
+  // 3. Refused node_items shows plain notice and keeps Accept working below.
+  const cardRefused = cards[2]!;
+  const alert = await within(cardRefused).findByRole("alert");
+  expect(alert.textContent).toContain("node_items is not in this profile");
+  expect(alert.textContent).toContain("You can still accept or send back below.");
+  fireEvent.click(within(cardRefused).getByRole("button", { name: "Accept" }));
+  expect(await screen.findByText(/Accepted task #83/)).toBeTruthy();
+});
+
+it("disables Accept and Send back with a pre-click profile hint when the session profile lacks review capabilities (#3483)", async () => {
+  const actions: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/session") {
+        return Response.json({
+          identity: "operator",
+          kind: "human",
+          verified: true,
+          auth: "cookie",
+          org_id: "default",
+          hub_owner: true,
+          csrf_token: "csrf-op-1",
+          profile: "operator",
+          enforce_profile: true,
+          ui_capabilities: {
+            dispatch_task: false,
+            dispatch_cancel: true,
+            task_add: false,
+            task_update: false,
+            message_send: false,
+            task_review_accept: false,
+            task_review_send_back: false,
+          },
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { action: string };
+      actions.push(body.action);
+      return Response.json({
+        rows: [
+          {
+            kind: "task",
+            id: 88,
+            title: "Review awaiting coordinator profile",
+            from: "builder-1",
+            why: "review of finished run run-88-r1",
+            created_at: "2026-12-30T10:00:00Z",
+            link: "/ui/app/work?task=88",
+            status: "waiting_review",
+            waiting_review_run_id: "run-88-r1",
+            review_generation: 1,
+            reviewer_label: "operator",
+          },
+        ],
+        total: 1,
+        complete: true,
+        sources: { tasks: { total: 1, shown: 1 } },
+      });
+    }),
+  );
+
+  show();
+  const acceptBtn = (await screen.findByRole("button", { name: "Accept" })) as HTMLButtonElement;
+  const sendBackBtn = screen.getByRole("button", { name: "Send back" }) as HTMLButtonElement;
+  await waitFor(() => {
+    expect(acceptBtn.disabled).toBe(true);
+    expect(sendBackBtn.disabled).toBe(true);
+  });
+  const note = document.querySelector('[data-slot="review-profile-note"]');
+  expect(note?.textContent).toContain("operator");
+  expect(note?.textContent).toContain("task_update");
+  expect(note?.textContent).toContain('[profiles] operator = "coordinator"');
+
+  fireEvent.click(acceptBtn);
+  fireEvent.click(sendBackBtn);
+  expect(actions.includes("task_review_accept")).toBe(false);
+  expect(actions.includes("task_review_send_back")).toBe(false);
 });

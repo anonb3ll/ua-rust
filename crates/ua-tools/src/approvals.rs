@@ -784,9 +784,18 @@ pub(crate) fn gate_via_with_policy_detail(
 
     // Consume the oldest live pass whose policy binding and OAuth grant digest
     // match the caller.
-    let passes: Vec<(i64, Option<String>, Option<String>)> = {
+    struct ApprovedPassRow {
+        id: i64,
+        resolved_at: Option<String>,
+        policy_digest: Option<String>,
+        resolved_by: Option<String>,
+        resolved_by_kind: Option<String>,
+        resolved_by_id: Option<String>,
+    }
+    let passes: Vec<ApprovedPassRow> = {
         let mut stmt = tx.prepare(
-            "SELECT id, resolved_at, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+            "SELECT id, resolved_at, policy_digest, resolved_by, resolved_by_kind, resolved_by_id \
+             FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
              AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
              AND requested_by_oauth_grant_digest IS ?7 \
@@ -794,7 +803,16 @@ pub(crate) fn gate_via_with_policy_detail(
         )?;
         stmt.query_map(
             params![tool, canon, caller.label, org, requester_id, requester_kind, oauth_grant_digest],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok(ApprovedPassRow {
+                    id: r.get(0)?,
+                    resolved_at: r.get(1)?,
+                    policy_digest: r.get(2)?,
+                    resolved_by: r.get(3)?,
+                    resolved_by_kind: r.get(4)?,
+                    resolved_by_id: r.get(5)?,
+                })
+            },
         )?
         .collect::<Result<_, _>>()?
     };
@@ -802,7 +820,16 @@ pub(crate) fn gate_via_with_policy_detail(
     // matching pass covers the call.
     let mut lapsed: Option<(i64, Option<String>)> = None;
     let mut policy_mismatch: Option<(i64, String, bool)> = None;
-    for (id, resolved_at, req_policy_digest) in passes {
+    let mut disabled_self_pass = false;
+    for ApprovedPassRow {
+        id,
+        resolved_at,
+        policy_digest: req_policy_digest,
+        resolved_by,
+        resolved_by_kind,
+        resolved_by_id,
+    } in passes
+    {
         if ua_store::approvals::has_reusable_pass_for_approval(tx, org, id)? {
             continue;
         }
@@ -821,6 +848,40 @@ pub(crate) fn gate_via_with_policy_detail(
             policy_mismatch = Some((id, req_digest.clone(), false));
             continue;
         }
+        // If this default-org `dispatch_task` pass was self-approved by its
+        // requester, re-check the kill switch, live policy SoD rules, and
+        // current hub-owner status before consuming it. Skip (rather than
+        // aborting immediately) so a subsequent independently-approved pass
+        // for the same payload is not wedged behind a disabled self-approved one.
+        if org == ua_core::DEFAULT_ORG && tool == OWNER_DISPATCH_SELF_APPROVE_TOOL {
+            let pass_self_approved = match (
+                resolved_by_kind.as_deref(),
+                resolved_by_id.as_deref(),
+                requester_kind,
+                requester_id.as_deref(),
+            ) {
+                (Some(rk), Some(rid), Some(qk), Some(qid)) => rk == qk && rid == qid,
+                _ => {
+                    resolved_by.as_deref().is_some_and(|r| r.trim().eq_ignore_ascii_case(caller.label.trim()))
+                }
+            };
+            if pass_self_approved {
+                let owner_revoked = match (resolved_by_kind.as_deref(), resolved_by_id.as_deref()) {
+                    (Some("user"), Some(rid)) => !crate::people::is_hub_owner(tx, cfg, rid)?,
+                    _ => false,
+                };
+                if !cfg.approval_owner_dispatch_self_approve_enabled
+                    || owner_revoked
+                    || ua_store::evidence_bundle::sod_tools_cover(
+                        &crate::policy_binding::live_policy_sod_tools(cfg)?,
+                        OWNER_DISPATCH_SELF_APPROVE_TOOL,
+                    )
+                {
+                    disabled_self_pass = true;
+                    continue;
+                }
+            }
+        }
         tx.execute(
             "UPDATE approvals SET status = 'consumed', consumed_at = ?2, updated_at = ?2 WHERE org_id = ?3 AND id = ?1",
             params![id, now, org],
@@ -837,6 +898,9 @@ pub(crate) fn gate_via_with_policy_detail(
         ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
         ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
         return Ok((GateOutcome::Pass { approval_id: id }, None));
+    }
+    if disabled_self_pass && policy_mismatch.is_none() {
+        return Err(UaError::denied("self_approval", "owner self-approval for dispatch_task is disabled"));
     }
     if let Some((id, resolved_at)) = lapsed {
         // The call parks a new request below; the expiry that refused it is
@@ -1555,6 +1619,7 @@ pub(crate) fn resolvable_by(
     c: &rusqlite::Connection,
     cfg: &Config,
     caller: &Caller,
+    ui_fence: Option<&crate::people::UiSessionFence>,
 ) -> UaResult<Vec<ApprovalRow>> {
     let org = &caller.org_id;
     if approver_refusal_for_org(c, org, caller)?.is_some() {
@@ -1563,7 +1628,7 @@ pub(crate) fn resolvable_by(
     let mut out = Vec::new();
     for id in ua_store::approvals::pending_ids(c, org)? {
         let row = stored(c, org, id)?;
-        if row_refusal(c, cfg, &row, caller)?.is_none() {
+        if row_refusal(c, cfg, &row, caller, ui_fence)?.is_none() {
             out.push(row);
         }
     }
@@ -1578,10 +1643,11 @@ pub fn approve_refusal(
     cfg: &Config,
     row: &ApprovalRow,
     caller: &Caller,
+    ui_fence: Option<&crate::people::UiSessionFence>,
 ) -> UaResult<Option<UaError>> {
     match approver_refusal(c, row, caller)? {
         Some(e) => Ok(Some(e)),
-        None => row_refusal(c, cfg, row, caller),
+        None => row_refusal(c, cfg, row, caller, ui_fence),
     }
 }
 
@@ -1593,12 +1659,14 @@ fn row_refusal(
     cfg: &Config,
     row: &ApprovalRow,
     caller: &Caller,
+    ui_fence: Option<&crate::people::UiSessionFence>,
 ) -> UaResult<Option<UaError>> {
     let requester =
         is_requester(c, row, caller)? || row.requested_by.as_deref() == Some(caller.label.as_str());
     if requester
         && (crate::families::profiles::is_profile_definition_write_tool(&row.tool)
-            || !is_org_owner_of(c, caller, &row.org_id)?)
+            || (!is_org_owner_of(c, caller, &row.org_id)?
+                && !owner_dispatch_self_approve_allowed(c, cfg, row, caller, ui_fence)?))
     {
         return Ok(Some(UaError::denied("self_approval", "the approver must differ from the requester")));
     }
@@ -1912,12 +1980,91 @@ fn approver_refusal(
     approver_refusal_for_org(c, &row.org_id, caller)
 }
 
+/// The one tool covered by the `#3467` default-organization hub-owner
+/// browser-session self-approval exception.
+const OWNER_DISPATCH_SELF_APPROVE_TOOL: &str = "dispatch_task";
+
+/// Whether `caller` qualifies for the narrow `#3467` default-organization
+/// hub-owner browser-session self-approval exception for one-shot
+/// `dispatch_task` approvals.
+///
+/// Decision-side browser proof: requires all of
+/// 1. `cfg.approval_owner_dispatch_self_approve_enabled == true`,
+/// 2. `row.org_id == DEFAULT_ORG` and `caller.org_id == DEFAULT_ORG`,
+/// 3. `row.tool == "dispatch_task"` (exact match),
+/// 4. verified person caller with a `PrincipalKind::User` id matching the
+///    pending row's `(requested_by_kind = "user", requested_by_id = user_id)`,
+/// 5. live `UiSessionFence` bound to the direct browser request with
+///    `fence.direct_owner_dispatch_self_approve == true`,
+///    `fence.org_id == DEFAULT_ORG`, and `fence.user_id == user_id`,
+/// 6. `is_hub_owner(c, cfg, user_id)` and `require_live_hub_owner_session(c, cfg, fence)`
+///    passing inside the committing transaction,
+/// 7. live policy document names no separation-of-duties rule covering
+///    `dispatch_task` and matches the non-null park-time `row.policy_digest`.
+fn owner_dispatch_self_approve_allowed(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    row: &ApprovalRow,
+    caller: &Caller,
+    ui_fence: Option<&crate::people::UiSessionFence>,
+) -> UaResult<bool> {
+    if !cfg.approval_owner_dispatch_self_approve_enabled {
+        return Ok(false);
+    }
+    if row.org_id != ua_core::DEFAULT_ORG || caller.org_id != ua_core::DEFAULT_ORG {
+        return Ok(false);
+    }
+    if row.tool != OWNER_DISPATCH_SELF_APPROVE_TOOL {
+        return Ok(false);
+    }
+    if !ua_org::authz::person(caller) {
+        return Ok(false);
+    }
+    let Some(caller_uid) = ua_org::authz::person_user_id(caller) else {
+        return Ok(false);
+    };
+    if row.requested_by_kind.as_deref() != Some("user") || row.requested_by_id.as_deref() != Some(caller_uid)
+    {
+        return Ok(false);
+    }
+    let Some(fence) = ui_fence else {
+        return Ok(false);
+    };
+    if !fence.direct_owner_dispatch_self_approve
+        || fence.org_id != ua_core::DEFAULT_ORG
+        || fence.user_id != caller_uid
+    {
+        return Ok(false);
+    }
+    if !crate::people::is_hub_owner(c, cfg, caller_uid)? {
+        return Ok(false);
+    }
+    if crate::people::require_live_hub_owner_session(c, cfg, fence).is_err() {
+        return Ok(false);
+    }
+    let (live_digest, sod_tools) = crate::policy_binding::live_policy_digest_and_sod_tools(cfg)?;
+    if ua_store::evidence_bundle::sod_tools_cover(&sod_tools, OWNER_DISPATCH_SELF_APPROVE_TOOL) {
+        return Ok(false);
+    }
+    // Refuse self-approval when the park-time policy digest is missing or
+    // disagrees with live policy: the resolved event stamps the park-time
+    // `row.policy_revision`/`row.policy_digest`, so approving without a
+    // matching digest would fail open or bind `self_approved: true` to a stale
+    // (potentially SoD) policy revision.
+    let Some(parked_digest) = row.policy_digest.as_deref() else {
+        return Ok(false);
+    };
+    Ok(parked_digest.eq_ignore_ascii_case(&live_digest))
+}
+
 /// Whether `caller` is the verified `org_owner` of the non-default
 /// organization `org`: a person session with a user principal whose active
 /// membership there holds `org_owner`. The owner decision of 2026-12-16 makes
 /// an `org_owner` the one role that may resolve its own request in its own
 /// organization (recorded as `self_approved: true` on the event); `default`
-/// keeps the verified-human rule and its self-approval refusal.
+/// keeps the verified-human rule and its self-approval refusal (apart from
+/// the narrow opt-in `#3467` `dispatch_task` exception in
+/// [`owner_dispatch_self_approve_allowed`]).
 fn is_org_owner_of(c: &rusqlite::Connection, caller: &Caller, org: &str) -> UaResult<bool> {
     if org == ua_core::DEFAULT_ORG || caller.org_id != org {
         return Ok(false);
@@ -1931,7 +2078,11 @@ fn is_org_owner_of(c: &rusqlite::Connection, caller: &Caller, org: &str) -> UaRe
     Ok(m.org_active && m.role == ua_org::authz::OrgRole::OrgOwner)
 }
 
-fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
+fn resolve(
+    ctx: &ToolCtx,
+    args: ResolveArgs,
+    ui_fence: Option<&crate::people::UiSessionFence>,
+) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
     ctx.hub.db().write(|tx| {
@@ -2008,7 +2159,9 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                             "profile definition changes require an independent approver and cannot be self-approved",
                         ));
                     }
-                    if is_org_owner_of(tx, &caller, &row.org_id)? {
+                    if is_org_owner_of(tx, &caller, &row.org_id)?
+                        || owner_dispatch_self_approve_allowed(tx, &cfg, &row, &caller, ui_fence)?
+                    {
                         self_approved = true;
                     } else {
                         return Err(UaError::denied(
@@ -2188,6 +2341,9 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                 )?;
             }
         }
+        if new_status == "revoked" {
+            crate::families::governance::plan_starts::approval_revoked(tx, &row.org_id, row.id, &caller.label)?;
+        }
         if row.tool == crate::families::relay::TOOL {
             // The relay keeps a message's text in its approval only while
             // the approval is pending, and drops a withdrawn draft's text.
@@ -2215,8 +2371,11 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             event["expires_at"] = json!(pass_expires_at(&cfg, Some(&now)));
         }
         if self_approved {
-            // An org_owner approving its own request in its own organization;
-            // said explicitly, not inferred from labels (owner decision).
+            // An org_owner approving its own request in a non-default
+            // organization (2026-12-16), or a default-org hub owner approving
+            // its own one-shot `dispatch_task` from a live browser session
+            // when `approval_owner_dispatch_self_approve_enabled` is on
+            // (`#3467`); said explicitly, not inferred from labels.
             event["self_approved"] = json!(true);
         }
         put_pair(&mut event, "resolved_by", (kind, id));
@@ -2265,6 +2424,95 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     })
 }
 
+/// Write the one-shot `dispatch_task` approval behind a plan start
+/// (`docs/plan-starts.md`): requested by the plan's lead, resolved by the hub
+/// owner `caller`, both in this transaction. The rules of [`resolve`] hold:
+/// the resolver must be able to approve in the organization and must not be
+/// the requester. The requested event says `via: plan_start`: the lead filed
+/// the plan, not this call.
+pub(crate) fn insert_plan_start(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    n: &ua_store::plan_starts::NewPlanStart<'_>,
+) -> UaResult<i64> {
+    let org = n.org_id;
+    require_org(tx, org)?;
+    if let Some(e) = approver_refusal_for_org(tx, n.org_id, caller)? {
+        return Err(e);
+    }
+    if n.lead.0.eq_ignore_ascii_case(n.owner.0) {
+        return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
+    }
+    let policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
+    if !policy.digest.eq_ignore_ascii_case(n.policy_digest) {
+        return Err(UaError::denied("binding_changed", "the policy changed during this approval; try again"));
+    }
+    crate::policy_binding::observe_in_tx(tx, &policy)?;
+    let id = ua_store::plan_starts::insert_approval(tx, n)?;
+    crate::policy_binding::stamp_approval_request(tx, n.org_id, id, &policy, None)?;
+    let mut requested = json!({
+        "approval_id": id,
+        "tool": OWNER_DISPATCH_SELF_APPROVE_TOOL,
+        "requested_by": n.lead.0,
+        "payload_sha256": n.payload_sha256,
+        "via": "plan_start",
+    });
+    crate::policy_binding::put_event_fields(&mut requested, &policy);
+    put_pair(&mut requested, "requested_by", (Some("agent"), Some(n.lead.1)));
+    ledger::append(tx, EventInput::new(org, "agent.approval.requested", requested).by(&caller.label))?;
+    let mut resolved = json!({
+        "approval_id": id,
+        "tool": OWNER_DISPATCH_SELF_APPROVE_TOOL,
+        "decision": "approve",
+        "resolved_by": n.owner.0,
+        "resolver_is_requester": false,
+        "transport": n.transport,
+        "payload_sha256": n.payload_sha256,
+        "expires_at": n.expires_at,
+    });
+    put_pair(&mut resolved, "resolved_by", (Some("user"), Some(n.owner.1)));
+    crate::policy_binding::put_event_fields(&mut resolved, &policy);
+    ledger::append(tx, EventInput::new(org, "agent.approval.resolved", resolved).by(&caller.label))?;
+    Ok(id)
+}
+
+/// Revoke the unspent approval of plan start `s`, recorded as
+/// `approval_resolve` records a revoke.
+pub(crate) fn revoke_plan_start(
+    tx: &mut WriteTx<'_>,
+    caller: &Caller,
+    s: &ua_store::plan_starts::PlanStart,
+    reason: &str,
+) -> UaResult<()> {
+    if let Some(e) = approver_refusal_for_org(tx, &s.org_id, caller)? {
+        return Err(e);
+    }
+    let org = s.org_id.as_str();
+    let transport = transport_name(caller);
+    let (kind, id) = requester_pair(tx, caller)?;
+    let pair = if id.is_some() { (kind, id.as_deref()) } else { (None, None) };
+    let by = ua_store::plan_starts::Revoker { label: &caller.label, pair, transport: &transport };
+    if !ua_store::plan_starts::revoke_approval(tx, s, &by, reason, &ua_core::time::now())? {
+        return Ok(());
+    }
+    let (digest, revision, mode) =
+        crate::policy_binding::approval_policy_fields(tx, &s.org_id, s.approval_id)?;
+    let mut event = json!({
+        "approval_id": s.approval_id,
+        "tool": OWNER_DISPATCH_SELF_APPROVE_TOOL,
+        "decision": "revoke",
+        "resolved_by": caller.label,
+        "resolver_is_requester": false,
+        "transport": transport,
+        "payload_sha256": s.payload_sha256,
+    });
+    put_pair(&mut event, "resolved_by", pair);
+    crate::policy_binding::put_stored_event_fields(&mut event, digest.as_deref(), revision, mode.as_deref());
+    ledger::append(tx, EventInput::new(org, "agent.approval.resolved", event).by(&caller.label))?;
+    Ok(())
+}
+
 fn revoke_pass_tool(ctx: &ToolCtx, args: RevokePassArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     ctx.hub.db().write(|tx| {
@@ -2309,7 +2557,11 @@ pub fn register(r: &mut Registry) {
         tool(
             "approval_resolve",
             "Approve, deny or revoke one approval. In `default` approve needs a verified human \
-             approver different from the requester. In another organization approve needs a verified \
+             approver different from the requester, except when \
+             approval_owner_dispatch_self_approve_enabled is on and a verified hub owner approves \
+             its own one-shot dispatch_task request from a live Control Center browser session \
+             with no separation-of-duties policy rule for dispatch_task (recorded \
+             self_approved: true). In another organization approve needs a verified \
              person session whose active membership role is in the organization's configured \
              approver roles (default org_owner); an org_owner may resolve its own one-shot request \
              there (recorded self_approved: true). Optional pass_scope=\"session\" (with \
@@ -2318,7 +2570,10 @@ pub fn register(r: &mut Registry) {
              independent approver; unlike a one-shot approval, a reusable pass matches \
              (organization, tool, requester, session) and covers any arguments to that tool \
              (not bound to the original request's payload).",
-            |ctx: ToolCtx, a: ResolveArgs| blocking(move || resolve(&ctx, a)),
+            |ctx: ToolCtx, a: ResolveArgs| {
+                let ui_fence = crate::people::current_ui_session();
+                blocking(move || resolve(&ctx, a, ui_fence.as_ref()))
+            },
         )
         .family("approvals"),
     );
@@ -2401,6 +2656,7 @@ mod admission_race_tests {
                 pass_duration_secs: None,
                 pass_max_uses: None,
             },
+            None,
         )
         .unwrap();
 

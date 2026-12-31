@@ -8,13 +8,17 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio_util::either::Either;
 use tracing::Instrument;
 use ua_core::{Caller, PrincipalKind, UaError, UaResult};
+use ua_store::hold::Hold;
 use ua_store::tool_calls::ToolCallsWrite;
 use ua_store::{EventInput, ledger};
 
+use crate::admission::{self, Admission, Limits};
 use crate::approvals::{self, GateOutcome};
 use crate::hub::Hub;
+use crate::org_limits::{Permit, Work};
 use crate::policy::{self, Verdict};
 use crate::routes::Route;
 
@@ -79,12 +83,26 @@ impl ToolCtx {
     }
 }
 
-tokio::task_local! {
+/// Admission-time approval-gating metadata scoped around a tool handler
+/// execution (`#3488`).
+#[derive(Clone, Default)]
+pub(crate) struct RegistryGateContext {
     /// Whether the current registry call is approval-gated by `always_gated`,
-    /// `approval_tools`, or a policy `require_approval` rule. Read by
-    /// `gates_in_handler` tools (such as `managed_secret_set` and
-    /// `github_credential_set`) that conditionally gate inside the handler.
-    static REGISTRY_GATED: bool;
+    /// `approval_tools`, or a policy `require_approval` rule.
+    pub(crate) gated: bool,
+    /// Matched policy rule name (if any) for attribution on handler-gated
+    /// approvals and ledger events.
+    pub(crate) policy_rule: Option<String>,
+    /// Policy digest observed at admission, checked inside handler gates so
+    /// mid-admission policy drift fails closed.
+    pub(crate) admission_policy_digest: Option<String>,
+}
+
+tokio::task_local! {
+    /// Admission-time gating metadata read by `gates_in_handler` tools (such as
+    /// `dispatch_task`, `dispatch_resume`, `managed_secret_set`, and
+    /// `github_credential_set`) and `run_cmd`'s `force_gate`.
+    static REGISTRY_GATE_CTX: RegistryGateContext;
 }
 
 /// Active cooperative cancellation context for an outer cancellable call.
@@ -162,7 +180,13 @@ fn is_cancelled_err(err: &UaError) -> bool {
 /// True while running a tool handler whose registry gate plan requires approval
 /// (via `always_gated`, `approval_tools`, or a policy `require_approval` rule).
 pub(crate) fn registry_gated() -> bool {
-    REGISTRY_GATED.try_with(|&b| b).unwrap_or(false)
+    REGISTRY_GATE_CTX.try_with(|c| c.gated).unwrap_or(false)
+}
+
+/// Admission-time approval-gating context (matched policy rule name and
+/// admission policy digest) for handlers that own their approval gate.
+pub(crate) fn registry_gate_context() -> RegistryGateContext {
+    REGISTRY_GATE_CTX.try_with(Clone::clone).unwrap_or_default()
 }
 
 type BoxFut = Pin<Box<dyn Future<Output = UaResult<Value>> + Send>>;
@@ -390,7 +414,7 @@ impl ToolDef {
         self
     }
 
-    fn has_side_effects(&self, args: &Value) -> bool {
+    pub(crate) fn has_side_effects(&self, args: &Value) -> bool {
         self.side_effects.is_some_and(|f| f(args))
     }
 
@@ -550,15 +574,13 @@ fn skip_eligible(def: &ToolDef, args: &Value, gated: bool, reservation: Option<i
 
 /// Run blocking work (SQLite, filesystem) off the async runtime.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send + 'static) -> UaResult<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
+    ua_store::hold::run(f).await
 }
 
 /// Extract and remove the generic `full_output` per-call opt-out flag from
 /// `args` (task #3072) unless the tool declares its own `full_output` argument.
 /// A non-boolean, non-null value is rejected as `invalid_argument`.
-fn extract_full_output(def: &ToolDef, args: &mut Value) -> UaResult<bool> {
+pub(crate) fn extract_full_output(def: &ToolDef, args: &mut Value) -> UaResult<bool> {
     let key = crate::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG;
     if def.input_schema.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key)) {
         return Ok(false);
@@ -592,10 +614,12 @@ pub struct DeferredCall {
     reservation: ReservationGuard,
     routed: Option<String>,
     routed_def: Option<ToolDef>,
-    gated: bool,
+    gate_ctx: RegistryGateContext,
     page: bool,
     full_output: bool,
     span: tracing::Span,
+    /// The organization's slot this call holds, when limits are on.
+    permit: Option<Arc<Permit>>,
 }
 
 /// Task-local context captured once before spawning a policy-reserved work task
@@ -610,18 +634,60 @@ struct SpawnedCallScope {
     oauth_context: Option<ua_store::ledger::OAuthCallContext>,
     wf_observer: Option<crate::families::workflows::RunIdObserver>,
     cancel_scope: Option<CancelScope>,
+    hold: Option<Hold>,
+}
+
+/// Run `fut` holding `hold`. Without one this is `fut` itself. A held future
+/// is boxed, so nested calls add no stack frame depth.
+fn held<F: Future>(hold: Option<Hold>, fut: F) -> impl Future<Output = F::Output> {
+    match hold {
+        Some(hold) => Either::Left(Box::pin(ua_store::hold::scope(hold, fut))),
+        None => Either::Right(fut),
+    }
+}
+
+/// [`held`] for a call's own permit.
+fn permitted<F: Future>(permit: Option<&Arc<Permit>>, fut: F) -> impl Future<Output = F::Output> {
+    held(permit.cloned().map(|p| p as Hold), fut)
+}
+
+/// What an adapter takes an organization's budget for ([`Registry::org_permit`]).
+#[derive(Clone, Copy)]
+pub enum Spend<'a> {
+    /// The call it is about to make, at that call's own price.
+    Call { name: &'a str, args: &'a Value },
+    /// A request of several calls, or of work that is no call: `work` is what
+    /// the strongest of them needs. `operation` names it in the permit.
+    Work { operation: &'a str, work: Work },
 }
 
 impl SpawnedCallScope {
-    fn capture() -> Self {
-        Self::capture_with_cancel(CANCEL_SCOPE.try_with(Clone::clone).ok().flatten())
+    /// The scope for the task that runs a policy-reserved call's own handler.
+    ///
+    /// Any configured policy file reserves every call, so this is how a hub
+    /// with a policy runs a direct browser request. Such a request (`depth ==
+    /// 0`) keeps the `#3467` self-approval capability: the task runs that same
+    /// call and nothing else. A nested call (`depth > 0`) loses it here, as it
+    /// does in [`scope_handler_call`].
+    fn capture_for_call(depth: usize) -> Self {
+        let mut scope = Self::capture_with_cancel(CANCEL_SCOPE.try_with(Clone::clone).ok().flatten());
+        if depth == 0
+            && let Some(fence) = scope.ui_session.as_mut()
+        {
+            fence.direct_owner_dispatch_self_approve =
+                crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve);
+        }
+        scope
     }
 
     fn capture_with_cancel(cancel_scope: Option<CancelScope>) -> Self {
-        // Spawned / deferred calls never inherit the ephemeral `#3457`
-        // narrow `approval_resolve` browser-session capability.
+        // Spawned / deferred calls never inherit ephemeral browser-session
+        // approval capabilities (`#3457` narrow `approval_resolve` or `#3467`
+        // direct owner `dispatch_task` self-approval). The one exception is a
+        // direct call's own handler ([`Self::capture_for_call`]).
         let ui_session = crate::people::current_ui_session().map(|mut fence| {
             fence.narrow_approval_resolve = false;
+            fence.direct_owner_dispatch_self_approve = false;
             fence
         });
         Self {
@@ -633,6 +699,7 @@ impl SpawnedCallScope {
             oauth_context: ua_store::ledger::current_oauth_context(),
             wf_observer: crate::families::workflows::current_run_id_observer(),
             cancel_scope,
+            hold: ua_store::hold::current(),
         }
     }
 
@@ -649,7 +716,9 @@ impl SpawnedCallScope {
             oauth_context,
             wf_observer,
             cancel_scope,
+            hold,
         } = self;
+        let fut = held(hold, fut);
         let work = Box::pin(async move {
             match crew {
                 Some(session_id) => crate::families::messaging::as_crew_delivery(session_id, fut).await,
@@ -680,6 +749,37 @@ impl SpawnedCallScope {
     }
 }
 
+tokio::task_local! {
+    /// Nesting depth of active `Registry` tool handler invocations on this
+    /// task (`0` for a direct top-level call, `>= 1` inside any tool handler).
+    static CALL_DEPTH: usize;
+}
+
+fn current_call_depth() -> usize {
+    CALL_DEPTH.try_with(|d| *d).unwrap_or(0)
+}
+
+/// True when executing inside a nested tool call (`depth > 1`, since a direct
+/// top-level handler runs with `CALL_DEPTH == 1`).
+pub(crate) fn is_nested_call() -> bool {
+    current_call_depth() > 1
+}
+
+/// Scope `CALL_DEPTH` (`depth + 1`) around a tool handler, preserving the
+/// ephemeral `#3467` direct-browser self-approval capability at `depth == 0`
+/// (so both direct `approval_resolve` and `coordination_manage(action="needs_you")`
+/// see it) and stripping it for every nested call (`depth > 0`). A call that
+/// runs in a spawned task follows the same rule in
+/// [`SpawnedCallScope::capture_for_call`]; a cancellable one always loses it.
+async fn scope_handler_call<F: Future>(depth: usize, fut: F) -> F::Output {
+    let boxed = Box::pin(fut);
+    if depth == 0 {
+        CALL_DEPTH.scope(depth + 1, boxed).await
+    } else {
+        CALL_DEPTH.scope(depth + 1, crate::people::without_direct_owner_dispatch_self_approve(boxed)).await
+    }
+}
+
 /// Scope `actor` and `oauth_ctx` on the heap so ledger attribution adds no
 /// inline stack frame depth to recursive `Registry::start_deferred` /
 /// `DeferredCall::finish*` / workflow calls. A caller without OAuth scopes an
@@ -704,7 +804,8 @@ where
 impl DeferredCall {
     /// Release any held policy reservation without executing the tool handler.
     pub async fn abort(mut self) {
-        release_reservation(&mut self.reservation).await;
+        let permit = self.permit.take();
+        permitted(permit.as_ref(), release_reservation(&mut self.reservation)).await;
     }
 
     /// Execute the prepared tool handler, record its `tool_calls` row and
@@ -735,10 +836,11 @@ impl DeferredCall {
             mut reservation,
             routed,
             routed_def,
-            gated,
+            gate_ctx,
             page,
             full_output,
             span,
+            permit,
         } = self;
 
         let actor_for_work = actor.clone();
@@ -758,16 +860,17 @@ impl DeferredCall {
                 // JoinHandle detaches the task without releasing the reservation,
                 // so already-started work that can still commit continues to count
                 // against cooldowns and rate limits until it finishes.
-                let scope = SpawnedCallScope::capture();
+                let depth = current_call_depth();
+                let scope = SpawnedCallScope::capture_for_call(depth);
                 let hub_owned = hub.clone();
                 let caller_owned = caller.clone();
                 let tool_name = name.clone();
                 let action_tool = routed.clone();
                 let actor_owned = actor_for_work;
                 reservation.transfer_to_work();
-                let handler_fut = (def.handler)(ctx, args);
+                let handler_fut = CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args));
                 let work = async move {
-                    let result = REGISTRY_GATED.scope(gated, handler_fut).await;
+                    let result = REGISTRY_GATE_CTX.scope(gate_ctx, handler_fut).await;
                     if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                         crate::approvals::notify_pending(
                             &hub_owned,
@@ -797,7 +900,10 @@ impl DeferredCall {
                     .await
                     .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
             } else {
-                let result = REGISTRY_GATED.scope(gated, (def.handler)(ctx, args)).await;
+                let depth = current_call_depth();
+                let result = REGISTRY_GATE_CTX
+                    .scope(gate_ctx, scope_handler_call(depth, (def.handler)(ctx, args)))
+                    .await;
                 if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                     crate::approvals::notify_pending(&hub, caller.org_id.as_str(), tool, *approval_id).await;
                     return result;
@@ -855,7 +961,8 @@ impl DeferredCall {
         };
 
         let oauth_ctx = approvals::oauth_context_for_caller(&caller)?;
-        let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
+        let work = permitted(permit.as_ref(), work.instrument(span.clone()));
+        let result = scope_caller_ledger(actor, oauth_ctx, work).await;
         record_span_outcome(&span, &result);
         result
     }
@@ -882,10 +989,11 @@ impl DeferredCall {
             mut reservation,
             routed,
             routed_def,
-            gated,
+            gate_ctx,
             page,
             full_output,
             span,
+            permit,
         } = self;
 
         let actor_for_work = actor.clone();
@@ -918,10 +1026,12 @@ impl DeferredCall {
             let my_scope = CancelScope { token: cancel.clone(), cooperative_depth: my_depth.clone() };
 
             let maybe_result = if reservation.id().is_some() {
+                let depth = current_call_depth();
                 let scope = SpawnedCallScope::capture_with_cancel(Some(my_scope));
                 let actor_owned = actor_for_work;
                 reservation.transfer_to_work();
-                let handler_fut = REGISTRY_GATED.scope(gated, (def.handler)(ctx, args));
+                let handler_fut =
+                    REGISTRY_GATE_CTX.scope(gate_ctx, CALL_DEPTH.scope(depth + 1, (def.handler)(ctx, args)));
                 let mut handle =
                     tokio::spawn(scope.run(actor_owned, handler_fut).instrument(tracing::Span::current()));
                 let outcome = tokio::select! {
@@ -1005,9 +1115,11 @@ impl DeferredCall {
                     }
                 }
             } else {
-                let mut handler_fut = Box::pin(
-                    CANCEL_SCOPE.scope(Some(my_scope), REGISTRY_GATED.scope(gated, (def.handler)(ctx, args))),
-                );
+                let depth = current_call_depth();
+                let mut handler_fut = Box::pin(CANCEL_SCOPE.scope(
+                    Some(my_scope),
+                    REGISTRY_GATE_CTX.scope(gate_ctx, scope_handler_call(depth, (def.handler)(ctx, args))),
+                ));
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -1112,7 +1224,8 @@ impl DeferredCall {
             Ok(ctx) => ctx,
             Err(e) => return Some(Err(e)),
         };
-        let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
+        let work = permitted(permit.as_ref(), work.instrument(span.clone()));
+        let result = scope_caller_ledger(actor, oauth_ctx, work).await;
         match &result {
             Some(res) => record_span_outcome(&span, res),
             None => record_span_cancelled(&span),
@@ -1192,7 +1305,7 @@ pub fn resolve_effective_with_catalog(
                 if let Some(overlay_resolved) = catalog.resolve_for_org(&caller.org_id, &overlay_id) {
                     let universe = catalog.universe();
                     if overlay_resolved.is_subset_of(&eff_resolved, universe) {
-                        eff_caller = Caller { profile: overlay_id, ..eff_caller };
+                        eff_caller = eff_caller.with_profile(overlay_id);
                         eff_resolved = overlay_resolved.clone();
                     } else if !eff_resolved.is_subset_of(overlay_resolved, universe) {
                         // Incomparable subsets of `code_default`: intersect so
@@ -1368,6 +1481,27 @@ impl Registry {
         // matches the same one-time approval). Defer an invalid-type error
         // until after `admit` so org/profile/grant/policy refusals run first.
         let full_output_res = extract_full_output(&def, &mut args);
+        let admitted = self.admit(hub, caller, name, args, true, Some(&span)).await?;
+        let permit = admitted.permit.clone();
+        permitted(
+            permit.as_ref(),
+            self.prepare_admitted(hub, actor, def, name, admitted, full_output_res, span),
+        )
+        .await
+    }
+
+    /// The rest of [`Registry::prepare_call`], run holding the call's permit.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_admitted(
+        &self,
+        hub: &Hub,
+        actor: Option<ua_store::ledger::LedgerActor>,
+        def: ToolDef,
+        name: &str,
+        admitted: Admitted,
+        full_output_res: UaResult<bool>,
+        span: tracing::Span,
+    ) -> UaResult<DeferredCall> {
         let Admitted {
             caller,
             resolved_profile,
@@ -1377,7 +1511,8 @@ impl Registry {
             mut reservation,
             route,
             route_policy_gated,
-        } = self.admit(hub, caller, name, args, true, Some(&span)).await?;
+            permit,
+        } = admitted;
         let routed = route.as_ref().and_then(Route::recorded);
         if let Some(act) = routed.as_deref() {
             span.record("ua.tool.action", act);
@@ -1552,7 +1687,11 @@ impl Registry {
 
         span.record("ua.tool.page_skip", page);
         let routed_def = route.as_ref().and_then(|r| r.standalone()).and_then(|s| self.tools.get(s)).cloned();
-        let gated = plan.gated;
+        let gate_ctx = RegistryGateContext {
+            gated: plan.gated,
+            policy_rule,
+            admission_policy_digest: reservation.policy_snapshot().map(|s| s.digest.clone()),
+        };
         Ok(DeferredCall {
             hub: hub.clone(),
             caller,
@@ -1564,10 +1703,11 @@ impl Registry {
             reservation,
             routed,
             routed_def,
-            gated,
+            gate_ctx,
             page,
             full_output,
             span,
+            permit,
         })
     }
 
@@ -1650,6 +1790,19 @@ impl Registry {
         name: &str,
         args: Value,
     ) -> UaResult<ApprovalRequest> {
+        self.approval_request_held(hub, caller, name, args).await.map(|(found, _)| found)
+    }
+
+    /// [`Registry::approval_request`], with the organization's slot it took
+    /// (`None` when limits are off). Filing the approval is the caller's own
+    /// write: run it inside [`ua_store::hold::scope`] with this permit.
+    pub async fn approval_request_held(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        name: &str,
+        args: Value,
+    ) -> UaResult<(ApprovalRequest, Option<Arc<Permit>>)> {
         let _ = approvals::require_oauth_grant_digest(caller)?;
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
@@ -1660,13 +1813,16 @@ impl Registry {
         // for a read-only tool, rather than by a rule that depends on the
         // requested tool's own classification (slice M2c).
         require_caller_org(hub, caller, false).await?;
-        let Admitted { args, policy_gated, route, route_policy_gated, .. } =
+        let Admitted { args, policy_gated, route, route_policy_gated, permit, .. } =
             self.admit(hub, caller, name, args, false, None).await?;
         pre_gate_check(self, hub.cfg(), def, route.as_ref(), caller, &args)?;
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         if !plan.gated {
-            return Ok(ApprovalRequest::NotGated);
+            if def.gates_in_handler {
+                return Ok((ApprovalRequest::GatesInHandler, permit));
+            }
+            return Ok((ApprovalRequest::NotGated, permit));
         }
         let standalone =
             route.as_ref().and_then(|r| r.standalone().and_then(|s| self.tools.get(s)).zip(Some(r)));
@@ -1679,7 +1835,7 @@ impl Registry {
         if !own_bind
             && (def.handler_decides(&args) || standalone.is_some_and(|(d, r)| d.handler_decides(&r.args)))
         {
-            return Ok(ApprovalRequest::GatesInHandler);
+            return Ok((ApprovalRequest::GatesInHandler, permit));
         }
         // The arguments must be a call the tool would accept: what a human
         // approves is exactly what can run.
@@ -1687,12 +1843,13 @@ impl Registry {
         if let Some((d, r)) = standalone {
             d.check_args(&r.args)?;
         }
-        let Some(bind) = plan.bind else { return Ok(ApprovalRequest::GatesInHandler) };
-        Ok(ApprovalRequest::Payload {
+        let Some(bind) = plan.bind else { return Ok((ApprovalRequest::GatesInHandler, permit)) };
+        let payload = ApprovalRequest::Payload {
             tool: bind.name.clone(),
             payload: bind.payload(hub.cfg())?,
             reusable_eligible: bind.reusable_eligible(),
-        })
+        };
+        Ok((payload, permit))
     }
 
     /// Run a read-only repository query `run` under `name`'s full registry
@@ -1728,9 +1885,19 @@ impl Registry {
         }
         let span = tool_call_span(def, caller);
         let span_inner = span.clone();
-        let result = async move {
+        let admitted = self.admit(hub, caller, name, args, true, Some(&span)).instrument(span.clone()).await;
+        let admitted = match admitted {
+            Ok(a) => a,
+            Err(e) => {
+                let result = Err(e);
+                record_span_outcome(&span, &result);
+                return result;
+            }
+        };
+        let permit = admitted.permit.clone();
+        let read = async move {
             let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated, .. } =
-                self.admit(hub, caller, name, args, true, Some(&span_inner)).await?;
+                admitted;
             let routed = route.as_ref().and_then(Route::recorded);
             if let Some(act) = routed.as_deref() {
                 span_inner.record("ua.tool.action", act);
@@ -1821,11 +1988,78 @@ impl Registry {
                 }
             }
             result
-        }
-        .instrument(span.clone())
-        .await;
+        };
+        let result = permitted(permit.as_ref(), read.instrument(span.clone())).await;
         record_span_outcome(&span, &result);
         result
+    }
+
+    /// Take the budget of one request of `caller`'s organization, for an
+    /// adapter that does work of its own before a call or makes several
+    /// (after authentication, before anything expensive). Keep the permit
+    /// until the work ends: inside [`ua_store::hold::scope`] with it, every
+    /// call it covers rides on it and is not charged again. An adapter that
+    /// makes one plain [`Registry::call`] needs nothing: the call takes the
+    /// same permit itself.
+    ///
+    /// The organization is checked first, exactly as a call checks it, so one
+    /// that is unknown or suspended never gets a budget. Refuses with
+    /// [`crate::org_limits::ORGANIZATION_LIMITED`] or
+    /// [`crate::org_limits::ORGANIZATION_LIMITS_UNAVAILABLE`], with nothing
+    /// written.
+    ///
+    /// `Ok(None)` when limits are off, for the hub itself, and for a call
+    /// that is an exempt control or names no tool (the call itself then
+    /// answers, uncharged).
+    pub async fn org_permit(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        spend: Spend<'_>,
+    ) -> UaResult<Option<Arc<Permit>>> {
+        let limits = hub.org_limits();
+        if matches!(limits, Limits::Off) || admission::hub_internal(caller) {
+            return Ok(None);
+        }
+        let (operation, work, read_only) = match spend {
+            // Whether an auditor may write is each call's to refuse.
+            Spend::Work { operation, work } => (operation.to_string(), work, true),
+            Spend::Call { name, args } => {
+                let Some(def) = self.tools.get(name) else { return Ok(None) };
+                match admission::classify(self, name, args) {
+                    (_, Admission::Control) => return Ok(None),
+                    (operation, Admission::Charged(work)) => (operation, work, def.read_only),
+                }
+            }
+        };
+        require_caller_org(hub, caller, read_only).await?;
+        admission::acquire(&limits, caller, &operation, work)
+    }
+
+    /// The permit of a call about to be admitted. With `filing`, the call is
+    /// not made but an approval for it is filed, which is a write even for a
+    /// call that only reads. An exempt control takes no permit either way:
+    /// asking for one must work with every budget spent, and the caps on open
+    /// and hourly requests bound what is filed.
+    fn call_permit(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        name: &str,
+        args: &Value,
+        filing: bool,
+    ) -> UaResult<Option<Arc<Permit>>> {
+        let limits = hub.org_limits();
+        if matches!(limits, Limits::Off) {
+            return Ok(None);
+        }
+        match admission::classify(self, name, args) {
+            (_, Admission::Control) => Ok(None),
+            (operation, Admission::Charged(work)) => {
+                let work = if filing { Work::Write } else { work };
+                admission::acquire(&limits, caller, &operation, work)
+            }
+        }
     }
 
     /// Every check before the approval gate: the session grant, the profile
@@ -1859,7 +2093,30 @@ impl Registry {
         if let Some(span) = span {
             span.record("ua.org.id", caller.org_id.as_str());
         }
+        // The organization's budget, before anything is read, evaluated or
+        // written for this call. A refusal leaves no row and no event. A call
+        // the profile or policy refuses further down has spent its request:
+        // refusing it is work, and only its slot comes back.
+        let permit = self.call_permit(hub, caller, name, &args, !reserve)?;
+        permitted(permit.as_ref(), self.admit_held(hub, caller, name, args, reserve, span, permit.clone()))
+            .await
+    }
 
+    /// The rest of [`Registry::admit`], run holding the call's permit.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_held(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        name: &str,
+        args: Value,
+        reserve: bool,
+        span: Option<&tracing::Span>,
+        permit: Option<Arc<Permit>>,
+    ) -> UaResult<Admitted> {
+        let Some(def) = self.tools.get(name) else {
+            return Err(UaError::not_found(format!("unknown tool {name:?}")));
+        };
         // A hub-internal identity with a narrow grant may make only the calls
         // the grant names, whatever its profile or enforce_profile say.
         if let Some(why) = crate::families::github::grant_refusal(caller, name, &args)
@@ -2034,7 +2291,8 @@ impl Registry {
                 let (c, n) = (caller.clone(), name.to_string());
                 let hub_owned = hub.clone();
                 let org_owned = caller.org_id.clone();
-                tokio::task::spawn_blocking(move || {
+                let hold = ua_store::hold::current();
+                ua_store::hold::spawn_blocking(move || {
                     #[cfg(test)]
                     notify_reserving_write_entered(&n);
                     let res = hub_owned.db().write(move |tx| {
@@ -2060,6 +2318,7 @@ impl Registry {
                         inner.map(|(v, snap, id)| {
                             let mut guard = ReservationGuard::new(hub_owned, org_owned, Some(id));
                             guard.set_policy(Some(snap), v.2.clone());
+                            guard.hold = hold;
                             (v, guard)
                         })
                     })
@@ -2175,6 +2434,7 @@ impl Registry {
             reservation,
             route,
             route_policy_gated,
+            permit,
         })
     }
 }
@@ -2336,6 +2596,8 @@ struct Admitted {
     route: Option<Route>,
     /// A policy `require_approval` rule matched the action's own name.
     route_policy_gated: bool,
+    /// The organization's slot this call holds, when limits are on.
+    permit: Option<Arc<Permit>>,
 }
 
 /// What [`Registry::approval_request`] found.
@@ -2792,11 +3054,13 @@ struct ReservationGuard {
     work_started: bool,
     policy_snapshot: Option<crate::policy_binding::PolicySnapshot>,
     policy_rule: Option<String>,
+    /// The call's hold, kept until a dropped guard has cleaned up.
+    hold: Option<Hold>,
 }
 
 impl ReservationGuard {
     fn new(hub: Hub, org_id: String, id: Option<i64>) -> Self {
-        Self { hub, org_id, id, work_started: false, policy_snapshot: None, policy_rule: None }
+        Self { hub, org_id, id, work_started: false, policy_snapshot: None, policy_rule: None, hold: None }
     }
 
     fn set_policy(&mut self, snapshot: Option<crate::policy_binding::PolicySnapshot>, rule: Option<String>) {
@@ -2839,8 +3103,10 @@ impl Drop for ReservationGuard {
             }
             Ok(())
         };
+        let hold = self.hold.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let _hold = hold;
                 if let Err(e) = hub.db().write_async(finish).await {
                     tracing::warn!(error = %e, "could not finalize a dropped tool_calls reservation");
                 }
@@ -3144,9 +3410,20 @@ mod tests {
         .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
+        let limits = dir.path().join("limits.yaml");
+        std::fs::write(
+            &limits,
+            "enabled: true\nceiling: {requests_per_second: 1000, request_burst: 1000, \
+             writes_per_second: 1000, write_burst: 1000, in_flight: 1, writes_in_flight: 1}\n",
+        )
+        .unwrap();
+        cfg.organization_limits_file = Some(limits);
         // Use a file-backed store so `require_caller_org` runs on a reader
         // connection and `admit` reaches the reserving write mutex before we abort it.
-        let hub = crate::Hub::open(cfg).unwrap();
+        let hub = crate::Hub::open(cfg).unwrap().with_limits(None);
+        assert_eq!(hub.org_limits_fault(), None);
+        // A token accrues each millisecond from here.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         hub.db()
             .write(|tx| {
                 tx.execute_batch(
@@ -3210,6 +3487,8 @@ mod tests {
             .expect("reserving write hook dropped before signalling");
         admit_task.abort();
         let _ = admit_task.await;
+        let in_flight = || hub.org_limits_usage(&caller).unwrap().in_flight;
+        assert_eq!(in_flight(), 1, "the write still waiting keeps the organization's slot");
 
         // Release the writer lock so the in-flight reserving write commits onto
         // the now-detached blocking task; its `ReservationGuard` must drop and
@@ -3234,11 +3513,14 @@ mod tests {
                 .unwrap()
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (count_inserts() == 0 || count_running() > 0) && tokio::time::Instant::now() < deadline {
+        while (count_inserts() == 0 || count_running() > 0 || in_flight() > 0)
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(count_inserts(), 1, "reserving write must have committed after admit was aborted");
         assert_eq!(count_running(), 0, "cancelled in-flight admit must not leak a running row");
+        assert_eq!(in_flight(), 0, "the slot is back once the reservation is cleaned up");
 
         // The single rate-limit slot is free again.
         let out = reg.call(&hub, &caller, "cancel_admit_tool", json!({})).await.unwrap();
@@ -3625,6 +3907,7 @@ mod family_org_guards {
             user_id: "u-member".into(),
             org_id: "org-b".into(),
             narrow_approval_resolve: true,
+            direct_owner_dispatch_self_approve: false,
         };
         let caller = Caller {
             label: "b-member".into(),
@@ -3661,8 +3944,9 @@ mod family_org_guards {
                 assert!(!hub.allows_tool(&caller, denied), "must not widen to {denied}");
             }
 
-            // 2. Spawned / deferred call scope strips `narrow_approval_resolve`.
-            let scope = super::SpawnedCallScope::capture();
+            // 2. Spawned / deferred call scope strips `narrow_approval_resolve`,
+            //    also for a direct call's own handler.
+            let scope = super::SpawnedCallScope::capture_for_call(0);
             let spawned_allows =
                 scope.run(None, async { hub.allows_tool(&caller, "approval_resolve") }).await;
             assert!(!spawned_allows, "spawned call must not inherit narrow_approval_resolve");
@@ -3695,6 +3979,55 @@ mod family_org_guards {
                 !hub.allows_tool(&oauth_caller, "approval_resolve"),
                 "OAuth caller must never receive narrow_approval_resolve"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn spawned_and_nested_calls_strip_direct_owner_dispatch_self_approve() {
+        let fence = crate::people::UiSessionFence {
+            id_hash: "sess-owner".into(),
+            generation: 1,
+            user_id: "u-owner".into(),
+            org_id: ua_core::DEFAULT_ORG.into(),
+            narrow_approval_resolve: false,
+            direct_owner_dispatch_self_approve: true,
+        };
+        crate::people::scope_ui_session(Some(fence), async {
+            assert!(
+                crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve),
+                "top-level cookie scope carries direct_owner_dispatch_self_approve"
+            );
+
+            // The task that runs a direct call's own handler keeps the capability;
+            // a nested call's task and a cancellable call's task lose it.
+            for (scope, kept, case) in [
+                (super::SpawnedCallScope::capture_for_call(0), true, "direct call"),
+                (super::SpawnedCallScope::capture_for_call(1), false, "nested call"),
+                (super::SpawnedCallScope::capture_with_cancel(None), false, "cancellable call"),
+            ] {
+                let cap = scope
+                    .run(None, async {
+                        crate::people::current_ui_session()
+                            .is_some_and(|f| f.direct_owner_dispatch_self_approve)
+                    })
+                    .await;
+                assert_eq!(cap, kept, "{case}");
+            }
+
+            // Direct depth-0 calls preserve it, while any nested call (`depth > 0`) loses it.
+            let (direct_cap, nested_cap) = super::scope_handler_call(0, async {
+                let d =
+                    crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve);
+                let n = super::scope_handler_call(super::current_call_depth(), async {
+                    crate::people::current_ui_session().is_some_and(|f| f.direct_owner_dispatch_self_approve)
+                })
+                .await;
+                (d, n)
+            })
+            .await;
+            assert!(direct_cap, "direct depth-0 call preserves capability");
+            assert!(!nested_cap, "nested call (depth > 0) must strip capability");
         })
         .await;
     }

@@ -1214,3 +1214,138 @@ async fn session_register_compact_prefers_request_and_session_task_over_other_do
         "must report real status=done and priority=high:\n{blk_c}"
     );
 }
+
+/// `/api/inbox/summary` and `/ui/messages` surface verified `sender_kind`
+/// (`"agent"`, `"person"`, `"hub"`, or `null` for legacy rows) so person-sent
+/// mail and hub service mail stay distinct (task #3443).
+#[tokio::test]
+async fn inbox_summary_and_ui_messages_expose_sender_kind() {
+    let hub = TestHub::new(config());
+
+    // 1. Verified agent message -> "agent".
+    let (st, m_agent) = tool(
+        &hub,
+        PEER,
+        "message_send",
+        json!({ "to_agent": "builder-1", "act": "inform", "body": "agent ping" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m_agent}");
+    assert_eq!(m_agent["sender_kind"], "agent");
+
+    // 2. Verified person message -> "person".
+    let (st, m_person) = tool(
+        &hub,
+        OPERATOR,
+        "message_send",
+        json!({ "to_agent": "builder-1", "act": "inform", "body": "person ping" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m_person}");
+    assert_eq!(m_person["sender_kind"], "person");
+
+    // 3. Hub service message via `question_ask` + `question_answer` -> "hub" (`hub-questions`).
+    let (st, asked) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "question_ask",
+            "params": {
+                "question": "Ship it?",
+                "why": "sender_kind check",
+                "blocks": "nothing",
+                "minutes": 1,
+                "options": [{ "key": "yes", "label": "Yes", "effect": "ship" }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{asked}");
+    let qid = asked["question_id"].as_str().unwrap();
+    let (st, ans) = tool(
+        &hub,
+        OPERATOR,
+        "coordination_manage",
+        json!({ "action": "question_answer", "params": { "question_id": qid, "option": "yes" } }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans}");
+
+    // 4. Legacy row without `sender_kind` in payload -> null (no chip in HTML).
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            let ev = ua_store::ledger::append(
+                tx,
+                ua_store::EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "agent.message.inform",
+                    json!({
+                        "message_id": "legacy-ui-1",
+                        "act": "inform",
+                        "conversation_id": "conv-legacy-ui",
+                        "from_agent": "legacy-sender",
+                        "to_agent": "builder-1",
+                        "body": "legacy ping",
+                        "sender_verified": true
+                    }),
+                )
+                .by("legacy-sender"),
+            )?
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message_index (org_id, message_id, recipient, sender, act, \
+                 conversation_id, expects_reply, event_ulid, event_seq, created_at) \
+                 VALUES (?1, 'legacy-ui-1', 'builder-1', 'legacy-sender', 'inform', \
+                 'conv-legacy-ui', 0, ?2, ?3, ?4)",
+                rusqlite::params![ua_core::DEFAULT_ORG, ev.ulid, ev.seq, ev.created_at],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Check `/api/inbox/summary`.
+    let (st, summary) = get_inbox(&hub, "/api/inbox/summary", Some(BUILDER)).await;
+    assert_eq!(st, StatusCode::OK, "{summary}");
+    let msgs = summary["messages"].as_array().unwrap();
+    let find = |from: &str| {
+        msgs.iter()
+            .find(|m| m["from_agent"] == from)
+            .unwrap_or_else(|| panic!("missing {from} in /api/inbox/summary: {msgs:?}"))
+    };
+    assert_eq!(find("builder-2")["sender_kind"], "agent");
+    assert_eq!(find("operator")["sender_kind"], "person");
+    assert_eq!(find("hub-questions")["sender_kind"], "hub");
+    assert_eq!(find("legacy-sender")["sender_kind"], Value::Null);
+
+    // Legacy `/ui/messages` redirects 302 to React `/ui/app/messages` preserving query strings,
+    // and the React page's `message_list` tool endpoint surfaces the exact verified `sender_kind` values.
+    let cookie = hub.sign_in("operator").await;
+    let resp = hub.send(get("/ui/messages?agent=builder-1", Some(&cookie), None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/messages?agent=builder-1");
+
+    let csrf = hub.csrf(&cookie).await;
+    let list_resp = hub
+        .send(common::post_json(
+            "/api/tools/message_list",
+            &json!({ "to_agent": "builder-1", "limit": 200 }),
+            &[("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())],
+        ))
+        .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed = common::json_body(list_resp).await;
+    let listed_msgs = listed["messages"].as_array().unwrap();
+    let find_listed = |from: &str| {
+        listed_msgs
+            .iter()
+            .find(|m| m["from_agent"] == from)
+            .unwrap_or_else(|| panic!("missing {from} in message_list: {listed_msgs:?}"))
+    };
+    assert_eq!(find_listed("builder-2")["sender_kind"], "agent");
+    assert_eq!(find_listed("operator")["sender_kind"], "person");
+    assert_eq!(find_listed("hub-questions")["sender_kind"], "hub");
+    assert_eq!(find_listed("legacy-sender")["sender_kind"], Value::Null);
+}

@@ -305,6 +305,8 @@ pub const COORDINATION_ACTIONS: &[&str] = &[
     "task_hold",
     "task_hold_get",
     "task_holds",
+    "task_review_accept",
+    "task_review_send_back",
     "task_workflow_get",
     "task_workflow_set",
     "team_list",
@@ -320,6 +322,8 @@ pub const COORDINATION_ACTIONS: &[&str] = &[
     "work_proposal_get",
     "work_proposal_list",
     "work_proposal_recover",
+    "work_proposal_start_preview",
+    "work_proposal_starts_stop",
     "work_proposal_withdraw",
 ];
 
@@ -494,7 +498,7 @@ pub(super) fn require_mailbox(caller: &ua_core::Caller) -> UaResult<()> {
 
 /// The caller as the mailbox sees it.
 #[derive(Debug, Clone)]
-struct Viewer {
+pub(crate) struct Viewer {
     /// Verified label; `None` for an unverified or in-process caller.
     identity: Option<String>,
     /// May read every mailbox: unverified local callers, humans and the
@@ -521,35 +525,74 @@ struct Viewer {
     /// matches the reader's verified label), used to verify `message_index.recipient_id`
     /// when showing a bound handoff id.
     agent_principal_id: Option<String>,
+    /// Verified provenance written into the `agent.message.<act>` event payload
+    /// (`"hub"`, `"agent"`, or `"person"`; `None` for unverified callers). Kept
+    /// in the event payload rather than `message_index.sender_kind` because
+    /// `message_index`'s `CHECK` and pair triggers admit only principal pairs
+    /// (`'agent' | 'node' | 'user'` with a matching id; task #3443).
+    sender_kind: Option<&'static str>,
 }
 
 impl Viewer {
-    fn of(ctx: &ToolCtx) -> UaResult<Self> {
-        require_mailbox(&ctx.caller)?;
-        let identity = agents::verified(&ctx.caller).map(str::to_string);
+    fn build(
+        ctx: &ToolCtx,
+        identity: Option<String>,
+        own_local: Option<String>,
+        sender_kind: Option<&'static str>,
+        include_agent_principal: bool,
+    ) -> Self {
         let cfg = ctx.hub.cfg();
         // Every mailbox: an operator (a verified human), or a caller without
         // a verified label (auth enforcement off: a message board, read
         // only). A profile grants nothing.
         let unrestricted = may_read_all_mail(cfg, &ctx.caller);
-        let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
-            .then(|| ctx.caller.label.clone());
         let sender_pair = match identity.as_deref().map(|i| ctx.caller.actor_pair(i)) {
             Some((kind, id)) => (kind, id.map(str::to_string)),
             None => (None, None),
         };
-        let agent_principal_id =
-            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string);
-        Ok(Self {
+        let agent_principal_id = if include_agent_principal {
+            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string)
+        } else {
+            None
+        };
+        Self {
             sender_pair,
             agent_principal_id,
+            sender_kind,
             identity,
             unrestricted,
             own_local,
             local_label: ctx.caller.label.clone(),
             humans: cfg.human_identities.clone(),
             org: ctx.caller.org_id.clone(),
-        })
+        }
+    }
+
+    fn of(ctx: &ToolCtx) -> UaResult<Self> {
+        require_mailbox(&ctx.caller)?;
+        let identity = agents::verified(&ctx.caller).map(str::to_string);
+        let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
+            .then(|| ctx.caller.label.clone());
+        let sender_kind = if identity.is_some() {
+            if ua_org::authz::person(&ctx.caller) { Some("person") } else { Some("agent") }
+        } else {
+            None
+        };
+        Ok(Self::build(ctx, identity, own_local, sender_kind, true))
+    }
+
+    /// Construct a [`Viewer`] for a verified person caller (`ActorKind::Human`
+    /// or `ActorKind::Person`) used strictly by atomic review decisions
+    /// (`#3468` `task_review_send_back`) after active-membership verification.
+    /// Does not weaken `require_mailbox` for ordinary mailbox tools.
+    fn for_verified_person(ctx: &ToolCtx) -> UaResult<Self> {
+        if !ua_org::authz::person(&ctx.caller) {
+            return Err(UaError::denied(
+                "human_required",
+                "only a verified person may send a task-review message",
+            ));
+        }
+        Ok(Self::build(ctx, Some(ctx.caller.label.clone()), None, Some("person"), false))
     }
 }
 
@@ -1231,6 +1274,9 @@ fn send(
         // unverified caller said it was.
         "sender_verified": v.identity.is_some(),
     });
+    if let Some(kind) = v.sender_kind {
+        payload["sender_kind"] = json!(kind);
+    }
     if let Some(h) = &typed {
         payload["handoff"] = h.clone();
     }
@@ -1299,6 +1345,7 @@ fn send(
         "availability": availability,
         "delivery": delivery_json("admitted", &event.created_at, None, &Value::Null, &Value::Null),
         "sender_verified": v.identity.is_some(),
+        "sender_kind": v.sender_kind,
     });
     if let Some(live) = target_live {
         result["target_live"] = json!(live);
@@ -1498,6 +1545,10 @@ fn public_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "admitted"
     };
     let channel: Option<String> = r.get("channel")?;
+    let sender_kind = match payload.get("sender_kind").and_then(Value::as_str) {
+        Some(k @ ("hub" | "agent" | "person")) => json!(k),
+        _ => Value::Null,
+    };
     let mut row = json!({
         "seq": r.get::<_, i64>("event_seq")?,
         "ulid": r.get::<_, String>("event_ulid")?,
@@ -1513,6 +1564,9 @@ fn public_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         // `false`: the sender was not authenticated, so `from_agent` is only
         // a claim. `null`: sent before the hub recorded this.
         "sender_verified": payload.get("sender_verified").cloned().unwrap_or(Value::Null),
+        // Verified provenance recorded in the message payload (`"hub"`,
+        // `"agent"`, `"person"`), or `null` for unverified / pre-change rows.
+        "sender_kind": sender_kind,
         "to_agent": r.get::<_, String>("recipient")?,
         "hop": payload.get("hop").cloned().unwrap_or(Value::Null),
         "body": payload.get("body").cloned().unwrap_or(Value::Null),
@@ -1933,6 +1987,24 @@ fn mailbox_event(
 
 // --- tools ----------------------------------------------------------------------
 
+/// Resolve [`Viewer`] for a verified person caller (`ActorKind::Human` or
+/// `ActorKind::Person`) so `#3468` atomic Send back can deliver person-sent
+/// `request` messages inside an existing write transaction.
+pub(crate) fn viewer_for_verified_person(ctx: &ToolCtx) -> UaResult<Viewer> {
+    Viewer::for_verified_person(ctx)
+}
+
+/// Deliver a message using a pre-resolved [`Viewer`] inside an existing
+/// [`WriteTx`].
+pub(crate) fn send_with_viewer_in_tx(
+    tx: &mut WriteTx<'_>,
+    viewer: &Viewer,
+    args: SendArgs,
+    minimize_body: bool,
+) -> UaResult<Value> {
+    send(tx, viewer, args, None, minimize_body)
+}
+
 /// Send mail as a hub service (`from`, for example `hub-node`), in the
 /// caller's transaction: to one session of `to_agent` when `to_session` is
 /// given, else label mail. `message_id` is the service's client id: a retry
@@ -1962,6 +2034,7 @@ pub(crate) fn send_system(
         org: org.into(),
         sender_pair: (None, None),
         agent_principal_id: None,
+        sender_kind: Some("hub"),
     };
     send(
         tx,
@@ -2175,6 +2248,12 @@ async fn coordination_manage(ctx: ToolCtx, a: CoordinationArgs) -> UaResult<Valu
         "task_holds" => governance::task_holds(ctx, action_params(action, params)?).await,
         "task_hold_get" => governance::task_hold_get(ctx, action_params(action, params)?).await,
         "task_claim_release" => governance::task_claim_release(ctx, action_params(action, params)?).await,
+        "task_review_accept" => {
+            super::tasks::review::task_review_accept(ctx, action_params(action, params)?).await
+        }
+        "task_review_send_back" => {
+            super::tasks::review::task_review_send_back(ctx, action_params(action, params)?).await
+        }
         "project_repo_bind" => governance::project_repo_bind(ctx, action_params(action, params)?).await,
         "project_repo_unbind" => governance::project_repo_unbind(ctx, action_params(action, params)?).await,
         "project_repo_get" => governance::project_repo_get(ctx, action_params(action, params)?).await,
@@ -2183,6 +2262,12 @@ async fn coordination_manage(ctx: ToolCtx, a: CoordinationArgs) -> UaResult<Valu
         "work_proposal_decide" => governance::work_proposal_decide(ctx, action_params(action, params)?).await,
         "work_proposal_withdraw" => {
             governance::work_proposal_withdraw(ctx, action_params(action, params)?).await
+        }
+        "work_proposal_start_preview" => {
+            governance::plan_starts::work_proposal_start_preview(ctx, action_params(action, params)?).await
+        }
+        "work_proposal_starts_stop" => {
+            governance::plan_starts::work_proposal_starts_stop(ctx, action_params(action, params)?).await
         }
         "work_proposal_get" => governance::work_proposal_get(ctx, action_params(action, params)?).await,
         "work_proposal_list" => governance::work_proposal_list(ctx, action_params(action, params)?).await,
@@ -2270,10 +2355,192 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "coordination_manage",
-            "Consolidated coordination actions. action is one of: message_inbox (list your unread mail and mark it read; params like message_list plus unread_only default true), message_ack (params message_id or through=<seq|message_id>, session_id), agent_list (params include_configured), agent_context (no params), node_retire / node_unretire (params node, reason: retire takes a node out of the listing and refuses its registration and heartbeats until node_unretire), node_reassign (params node, to_agent, reason: move a node name to another agent label), node_forget (params node, reason: delete a retired node's row so the name can be registered again). Those four are for lifecycle operators only, ledgered, and refused while the node has queued or claimed work; a node stays in its organization. node_retire and node_forget take any_org=true for hub recovery by a hub owner, with params org_id and node_id instead of node (a name is refused ambiguous_target: another organization may hold it too); another organization's node answers with only {node_id, org_id, changed, retired or forgotten, event_ulid, hub_recovery}. node_item_cancel (params item_id, reason: cancel a queued node work item, or ask the node to stop a claimed one) and node_item_restart (params item_id: queue a finished item again, behind a new approval) and node_item_reconcile (params item_id, status, note: record the real outcome of an item whose lease lapsed) are for the item's requester, the node's agent or an operator. node_command_start (params node, argv, cwd, timeout_s, task_id, session_id: run an argv, never a shell string, on a node that allowlists argv[0], behind a one-time human approval showing the argv; its owner gets one message from hub-node when it ends), node_command_status (params item_id) and node_command_adopt (params item_id, session_id: rebind which of the owner's sessions is notified). Agent lifecycle: agent_state (params agent) and agent_states read; agent_pause / agent_terminate (params agent, reason) and agent_resume (params agent, reason) change state: an operator may change any agent, an agent only itself (and resume only from a stop it imposed itself: an operator's stop stays the operator's to lift, even after the agent terminates itself). A paused, terminated or retired agent takes no work (claims, renewals, dispatch, node work: reason codes agent_paused, agent_terminated, agent_retired); pause stops in-flight runs, terminate also returns its doing claims to open. agent_retire (params agent, reason, owner, any_org) and agent_unretire (params agent, reason) are for lifecycle operators only: retire is refused while the agent holds doing claims and revokes its managed tokens and OAuth sign-ins; resume cannot undo it. agent_forget (params agent, reason, any_org, lifecycle operators only) deletes a retired agent's row so its label can be registered again. agent_rename (params agent, new_label, reason; organization admin or owner only) renames an agent in the caller's organization without changing its immutable agent_id, grants, ownership or ledger attribution, closing and opening principal_names intervals in the same transaction. Agent labels are local to one organization. agent_retire and agent_forget take any_org=true for hub recovery by a hub owner, with params org_id and agent_id instead of agent (a label is refused ambiguous_target); another organization's agent answers only {agent_id, org_id, changed, retired or forgotten, hub_recovery}. task_hold (params root_task_id, mode pause|cancel|resume|restore, reason, release_policy manual|after_active_runs_finish, hold_id): hold a task and its subtree; held tasks refuse new claims, dispatch and node work (task_held) while a live renewal passes; cancel also cancels the members' live runs and node items; restore releases once those runs have closed. task_holds (params root_task_id, status active|released|all, limit) and task_hold_get (params hold_id) read. task_claim_release (params task_id, expected_claimant, reason, expected_run_id, expected_claimed_at): an operator releases another agent's live claim, fenced on the claimant, run and claim generation; doing returns to open, done/cancelled is refused. project_repo_bind (params project, repo, default_branch) and project_repo_unbind (params project) are for a verified lifecycle operator or human; project_repo_get (params project) and project_repo_list read. Work proposals: work_proposal_file (params title, items: 1-50 {title, notes, scope {repo, files}, priority}, reporting_mode), work_proposal_decide (params proposal_id, decisions [{index, approve, edits}]: verified human callers only; each approved item becomes one task whose notes start with a frozen contract block ending in [end contract], re-checked by task_claim, dispatch and node enqueues; text appended after the block is not part of the work order), work_proposal_withdraw (params proposal_id, reason: the proposer, before any decision), work_proposal_get (params proposal_id), work_proposal_list (params status, proposer, limit), work_proposal_recover (params older_than_s). Task workflow: task_workflow_get (params task_id, head_sha) returns the stage, resume capsule (goal, done, focus) and every check graded at a head: verified (the hub looked its CI run up), attested (an agent's word, or a reference that contradicted it) or unknown (nothing recorded at that head); task_workflow_set (params task_id, stage plan|implement|verify|review|merge|deploy|prove|done, goal, done, focus, head_sha, expected_checks: names or {name, job} binding a check to one CI job, expected_revision) and task_check_record (params task_id, name, outcome pass|fail, head_sha, ref {kind: ci_run, ref, repo, job}, detail, verify) are for the claimant, next owner, a lifecycle operator or a human; a ref needs the full 40-hex head_sha, its repo must be the task project's bound repo (repo_mismatch; without a binding it cannot be verified) and its job the check's bound job (job_mismatch); task_check_verify (params task_id, name, head_sha) looks a stored check up again. Report mode: nothing gates on it. Session handoff: session_handoff_propose (params session_id, done, next_steps, open_questions, task_id, supersede) writes a draft note for a session you own (done and next_steps need one item each; one pending note per session, a 5-minute cooldown and 5 proposals per hour); session_handoff_update (params note_id, done, next_steps, open_questions) edits the draft; session_handoff_seal (params note_id, optional message_id and revision_id together) is the commit point; with both ids it also binds the seal to the typed handoff message you sent and the commit deliverable revision it hands over, and returns handoff_binding, which the message's recipient passes to task_check_record (handoff_binding, on a passing review at that full head) so the merge can freeze the link; handoff_receipt_grant (params task_id, merge_commit, auditor, manifest_digest, key_id, valid_days) / handoff_receipt_sign (params grant_id, signature) / handoff_receipt_revoke (params grant_id) let an organization owner or admin issue one auditor the detached receipt of one release; session_handoff_discard (params note_id) drops a draft; session_handoff_recover (params session_id) returns the latest sealed note, never a draft, to the session's owner, the note's receiver, a lifecycle operator or a human (anyone else reads not_found); session_handoff_ack (params note_id) is the receiver acknowledging a note handed to it. conversation_handoff (params conversation_id, task_id or title, project, priority) links an existing task or creates one for a conversation you can see, recording only the audited ledger event: no message is copied and no conversation id reaches the task; conversation_handoffs (params conversation_id, same caller rule) lists the handoffs a ledger event records, and notes-only links as unaudited. Queue closure: queue_health (params stale_days) counts open, parked, stale and review-ready milestones; queue_stale (params stale_days, limit) lists stale tasks; queue_sweep (params stale_days) proposes parks and folds and writes nothing; queue_park (params task_id, reason, approved_by, fold_children, dry_run; a protected row needs a verified human or lifecycle operator, and approved_by is only that caller's note) parks a task (it keeps its status, leaves task_list unless parked=true, and refuses claims with task_parked) and folds its open descendants into it; queue_fold (params task_id, into, reason) folds a later child into its parked root; queue_unpark (params task_id, reason) restores a parked root and everything folded into it. Park, fold and unpark need a verified caller; a task someone holds (claimant or next owner) needs that holder, a lifecycle operator or a human. queue_close_merged (params dry_run default true, repo) looks up on GitHub every pull request an unfinished task in a bound project links (evidence_ref or notes) and closes the tasks whose PR merged through task_update with the merge commit as evidence_ref; ambiguous (two PRs), live, human-gated, tracking-lane or parent-of-open-work tasks are reported, never closed; a real run needs the same callers as queue_park. Code links (what fs_symbol_history reads), for the callers of a real queue_close_merged: code_links_withdraw (params task_id, commit: the full merge commit, reason) closes the links of a merge matched to the wrong task and keeps it from being recorded again; code_links_retry (params task_id, optional) records merges that were skipped, at most 50 a call. Code index, same callers: code_index_forget (params workspace, dry_run default true) lists indexed workspaces the hub is no longer configured to read, and drops the index of the one named. session_owed_check (params session_id: one of your own sessions) is the report-only turn-end debt check behind POST /api/inbox/session/owed: mail owed a reply, next moves and claims with no action path since the session started; it records one deduplicated agent.session.owed.turn event when something is owed. session_status_set (params session_id: one of your own open sessions, and task_id, doing or both) says what the session works on now: doing is one line of at most 160 characters, an empty one clears it; session_list and agent_context show it. Questions for a person, asked while you keep working: question_ask (params question, why, options 0-4 of {key, label, effect}, recommended, blocks nothing, part or all, minutes, needs_go, default_option with default_after, task_id, session_id: agents only), question_list (params question_id, state, session_id, task_id, limit; open ones by default, those that block most first), question_take_default (params question_id: the asker, once default_after has passed), question_withdraw (params question_id: the asker or a person), question_answer (params question_id, option, text: verified people only). The answer arrives as an inform message from hub-questions; it approves nothing. needs_you (params limit: verified people only) lists what waits on the caller: approvals they may resolve, open questions and tasks, with a total per source. session_rotate (params session_id, optional note_id or done/next_steps/open_questions, summary, board_id, item_id, run_id: verified session owner or org operator, refused for research by the profile action gate and for session credentials in v1) atomically posts a board RETIRE gist when a board applies, seals a handoff note anchored to the workflow head and latest deliverable revision, closes generation N and creates generation N+1 lineage, cancels a queued or claimed node item or records dispatch cancellation intent and halt while revoking generation-N session credentials, records agent.session.rotated, and finalizes any live dispatch stop post-commit. Idle-session wakes: session_wake_opt_in (params session_id, wake, node: your own session asks for, or withdraws from, wakes delivered by one of your own nodes: the node named, else your one node on its host), session_wake_grant (params session_id, grant: verified humans only), session_wake_decline (params session_id, reason: any verified human, a lifecycle operator or the session's own agent; kept until a later grant), session_wake_status (params session_id); each reads and writes only the caller's organization's sessions and nodes. Handoff grounding: handoff_ground (params message_id, session_id, to_agent) checks each claim of a typed handoff you sent or received (the reviewed_head_sha and each evidence item) against what this hub can read: a message between the parties and who sent it, a task's status, a vault or memory note your profile may read, and a commit, PR or CI run on GitHub for a repository bound to a project when the organization has a GitHub token (else insufficient). Each claim gets a tier (T0 a human's message or a commit, T1 PR or CI state, T2 anything agent-written) and verified, mismatch or insufficient; a high-risk next_action needs a verified T0 or T1 claim, and a handoff that says an approval was given is never verified (authorization not_checked). Read-only report mode: it grants, gates and records nothing. The Python hub's spellings dependency_list, dependency_add, dependency_remove, handoff_list and lineage run those tools on params (their gates apply), and handoff runs the handoff tool as a full governed call. Its team_*, panel_*, friction_* and approval_ledger_* actions are not ported and answer action_not_ported with what to use instead. Action arguments go in params.",
+            "Consolidated coordination actions. action is one of: message_inbox (list your unread mail and mark it read; params like message_list plus unread_only default true), message_ack (params message_id or through=<seq|message_id>, session_id), agent_list (params include_configured), agent_context (no params), node_retire / node_unretire (params node, reason: retire takes a node out of the listing and refuses its registration and heartbeats until node_unretire), node_reassign (params node, to_agent, reason: move a node name to another agent label), node_forget (params node, reason: delete a retired node's row so the name can be registered again). Those four are for lifecycle operators only, ledgered, and refused while the node has queued or claimed work; a node stays in its organization. node_retire and node_forget take any_org=true for hub recovery by a hub owner, with params org_id and node_id instead of node (a name is refused ambiguous_target: another organization may hold it too); another organization's node answers with only {node_id, org_id, changed, retired or forgotten, event_ulid, hub_recovery}. node_item_cancel (params item_id, reason: cancel a queued node work item, or ask the node to stop a claimed one) and node_item_restart (params item_id: queue a finished item again, behind a new approval) and node_item_reconcile (params item_id, status, note: record the real outcome of an item whose lease lapsed) are for the item's requester, the node's agent or an operator. node_command_start (params node, argv, cwd, timeout_s, task_id, session_id: run an argv, never a shell string, on a node that allowlists argv[0], behind a one-time human approval showing the argv; its owner gets one message from hub-node when it ends), node_command_status (params item_id) and node_command_adopt (params item_id, session_id: rebind which of the owner's sessions is notified). Agent lifecycle: agent_state (params agent) and agent_states read; agent_pause / agent_terminate (params agent, reason) and agent_resume (params agent, reason) change state: an operator may change any agent, an agent only itself (and resume only from a stop it imposed itself: an operator's stop stays the operator's to lift, even after the agent terminates itself). A paused, terminated or retired agent takes no work (claims, renewals, dispatch, node work: reason codes agent_paused, agent_terminated, agent_retired); pause stops in-flight runs, terminate also returns its doing claims to open. agent_retire (params agent, reason, owner, any_org) and agent_unretire (params agent, reason) are for lifecycle operators only: retire is refused while the agent holds doing claims and revokes its managed tokens and OAuth sign-ins; resume cannot undo it. agent_forget (params agent, reason, any_org, lifecycle operators only) deletes a retired agent's row so its label can be registered again. agent_rename (params agent, new_label, reason; organization admin or owner only) renames an agent in the caller's organization without changing its immutable agent_id, grants, ownership or ledger attribution, closing and opening principal_names intervals in the same transaction. Agent labels are local to one organization. agent_retire and agent_forget take any_org=true for hub recovery by a hub owner, with params org_id and agent_id instead of agent (a label is refused ambiguous_target); another organization's agent answers only {agent_id, org_id, changed, retired or forgotten, hub_recovery}. task_hold (params root_task_id, mode pause|cancel|resume|restore, reason, release_policy manual|after_active_runs_finish, hold_id): hold a task and its subtree; held tasks refuse new claims, dispatch and node work (task_held) while a live renewal passes; cancel also cancels the members' live runs and node items; restore releases once those runs have closed. task_holds (params root_task_id, status active|released|all, limit) and task_hold_get (params hold_id) read. task_claim_release (params task_id, expected_claimant, reason, expected_run_id, expected_claimed_at): an operator releases another agent's live claim, fenced on the claimant, run and claim generation; doing returns to open, done/cancelled is refused. project_repo_bind (params project, repo, default_branch) and project_repo_unbind (params project) are for a verified lifecycle operator or human; project_repo_get (params project) and project_repo_list read. Work proposals: work_proposal_file (params title, goal, items: 1-50 {title, notes, scope {repo, files}, priority, planned_run {agent, node, backend, cwd, timeout_s}}, reporting_mode), work_proposal_decide (params proposal_id, decisions [{index, approve, edits}]: verified human callers only; each approved item becomes one task whose notes start with a frozen contract block ending in [end contract], re-checked by task_claim, dispatch and node enqueues; approving an item with a planned_run sets next_owner and worktree_path on the task in the same transaction without claiming or dispatching; text appended after the block is not part of the work order; optional starts {expected_preview_sha256, valid_hours}: a hub owner signed in to the Control Center also approves one start of each approved item, spent by the agent that filed the plan with dispatch_task and exactly the start_args work_proposal_get shows), work_proposal_start_preview (params proposal_id, decisions, valid_hours: the hub owner reads exactly what those starts would run; writes nothing), work_proposal_starts_stop (params proposal_id, reason: a verified human ends every start that has not begun), work_proposal_withdraw (params proposal_id, reason: the proposer, before any decision), work_proposal_get (params proposal_id), work_proposal_list (params status, proposer, limit), work_proposal_recover (params older_than_s). Task workflow: task_workflow_get (params task_id, head_sha) returns the stage, resume capsule (goal, done, focus) and every check graded at a head: verified (the hub looked its CI run up), attested (an agent's word, or a reference that contradicted it) or unknown (nothing recorded at that head); task_workflow_set (params task_id, stage plan|implement|verify|review|merge|deploy|prove|done, goal, done, focus, head_sha, expected_checks: names or {name, job} binding a check to one CI job, expected_revision) and task_check_record (params task_id, name, outcome pass|fail, head_sha, ref {kind: ci_run, ref, repo, job}, detail, verify) are for the claimant, next owner, a lifecycle operator or a human; a ref needs the full 40-hex head_sha, its repo must be the task project's bound repo (repo_mismatch; without a binding it cannot be verified) and its job the check's bound job (job_mismatch); task_check_verify (params task_id, name, head_sha) looks a stored check up again. Report mode: nothing gates on it. Session handoff: session_handoff_propose (params session_id, done, next_steps, open_questions, task_id, supersede) writes a draft note for a session you own (done and next_steps need one item each; one pending note per session, a 5-minute cooldown and 5 proposals per hour); session_handoff_update (params note_id, done, next_steps, open_questions) edits the draft; session_handoff_seal (params note_id, optional message_id and revision_id together) is the commit point; with both ids it also binds the seal to the typed handoff message you sent and the commit deliverable revision it hands over, and returns handoff_binding, which the message's recipient passes to task_check_record (handoff_binding, on a passing review at that full head) so the merge can freeze the link; handoff_receipt_grant (params task_id, merge_commit, auditor, manifest_digest, key_id, valid_days) / handoff_receipt_sign (params grant_id, signature) / handoff_receipt_revoke (params grant_id) let an organization owner or admin issue one auditor the detached receipt of one release; session_handoff_discard (params note_id) drops a draft; session_handoff_recover (params session_id) returns the latest sealed note, never a draft, to the session's owner, the note's receiver, a lifecycle operator or a human (anyone else reads not_found); session_handoff_ack (params note_id) is the receiver acknowledging a note handed to it. conversation_handoff (params conversation_id, task_id or title, project, priority) links an existing task or creates one for a conversation you can see, recording only the audited ledger event: no message is copied and no conversation id reaches the task; conversation_handoffs (params conversation_id, same caller rule) lists the handoffs a ledger event records, and notes-only links as unaudited. Queue closure: queue_health (params stale_days) counts open, parked, stale and review-ready milestones; queue_stale (params stale_days, limit) lists stale tasks; queue_sweep (params stale_days) proposes parks and folds and writes nothing; queue_park (params task_id, reason, approved_by, fold_children, dry_run; a protected row needs a verified human or lifecycle operator, and approved_by is only that caller's note) parks a task (it keeps its status, leaves task_list unless parked=true, and refuses claims with task_parked) and folds its open descendants into it; queue_fold (params task_id, into, reason) folds a later child into its parked root; queue_unpark (params task_id, reason) restores a parked root and everything folded into it. Park, fold and unpark need a verified caller; a task someone holds (claimant or next owner) needs that holder, a lifecycle operator or a human. queue_close_merged (params dry_run default true, repo) looks up on GitHub every pull request an unfinished task in a bound project links (evidence_ref or notes) and closes the tasks whose PR merged through task_update with the merge commit as evidence_ref; ambiguous (two PRs), live, human-gated, tracking-lane or parent-of-open-work tasks are reported, never closed; a real run needs the same callers as queue_park. Code links (what fs_symbol_history reads), for the callers of a real queue_close_merged: code_links_withdraw (params task_id, commit: the full merge commit, reason) closes the links of a merge matched to the wrong task and keeps it from being recorded again; code_links_retry (params task_id, optional) records merges that were skipped, at most 50 a call. Code index, same callers: code_index_forget (params workspace, dry_run default true) lists indexed workspaces the hub is no longer configured to read, and drops the index of the one named. session_owed_check (params session_id: one of your own sessions) is the report-only turn-end debt check behind POST /api/inbox/session/owed: mail owed a reply, next moves and claims with no action path since the session started; it records one deduplicated agent.session.owed.turn event when something is owed. session_status_set (params session_id: one of your own open sessions, and task_id, doing or both) says what the session works on now: doing is one line of at most 160 characters, an empty one clears it; session_list and agent_context show it. Questions for a person, asked while you keep working: question_ask (params question, why, options 0-4 of {key, label, effect}, recommended, blocks nothing, part or all, minutes, needs_go, default_option with default_after, task_id, session_id: agents only), question_list (params question_id, state, session_id, task_id, limit; open ones by default, those that block most first), question_take_default (params question_id: the asker, once default_after has passed), question_withdraw (params question_id: the asker or a person), question_answer (params question_id, option, text: verified people only). The answer arrives as an inform message from hub-questions; it approves nothing. needs_you (params limit: verified people only) lists what waits on the caller: approvals they may resolve, open questions, tasks and pending work proposals (plans) they may decide, with a total per source. session_rotate (params session_id, optional note_id or done/next_steps/open_questions, summary, board_id, item_id, run_id: verified session owner or org operator, refused for research by the profile action gate and for session credentials in v1) atomically posts a board RETIRE gist when a board applies, seals a handoff note anchored to the workflow head and latest deliverable revision, closes generation N and creates generation N+1 lineage, cancels a queued or claimed node item or records dispatch cancellation intent and halt while revoking generation-N session credentials, records agent.session.rotated, and finalizes any live dispatch stop post-commit. Idle-session wakes: session_wake_opt_in (params session_id, wake, node: your own session asks for, or withdraws from, wakes delivered by one of your own nodes: the node named, else your one node on its host), session_wake_grant (params session_id, grant: verified humans only), session_wake_decline (params session_id, reason: any verified human, a lifecycle operator or the session's own agent; kept until a later grant), session_wake_status (params session_id); each reads and writes only the caller's organization's sessions and nodes. Handoff grounding: handoff_ground (params message_id, session_id, to_agent) checks each claim of a typed handoff you sent or received (the reviewed_head_sha and each evidence item) against what this hub can read: a message between the parties and who sent it, a task's status, a vault or memory note your profile may read, and a commit, PR or CI run on GitHub for a repository bound to a project when the organization has a GitHub token (else insufficient). Each claim gets a tier (T0 a human's message or a commit, T1 PR or CI state, T2 anything agent-written) and verified, mismatch or insufficient; a high-risk next_action needs a verified T0 or T1 claim, and a handoff that says an approval was given is never verified (authorization not_checked). Read-only report mode: it grants, gates and records nothing. The Python hub's spellings dependency_list, dependency_add, dependency_remove, handoff_list and lineage run those tools on params (their gates apply), and handoff runs the handoff tool as a full governed call. Its team_*, panel_*, friction_* and approval_ledger_* actions are not ported and answer action_not_ported with what to use instead. Action arguments go in params.",
             coordination_manage,
         )
         .handler_may_gate(crate::HandlerGate::Actions(&["node_command_start", "node_item_restart"]))
         .family("messaging"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Hub, builtin_registry};
+    use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, identity::Transport};
+
+    fn verified_agent(label: &str) -> Caller {
+        Caller {
+            kind: ActorKind::Agent,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            org_id: DEFAULT_ORG.into(),
+            ..Caller::local(label, Transport::Mcp)
+        }
+    }
+
+    /// Full-schema store (all parts including `identity.v1.tools.messaging`,
+    /// `PEOPLE_PART`, and `messaging.v4.mailbox_address`): every hub service
+    /// sender works through `send_system` with `(NULL, NULL)` in
+    /// `message_index.sender_kind`/`sender_id` (passing the `CHECK` and
+    /// `mismatch` triggers), stays visible in `active_message_index`, keeps
+    /// `"sender_kind": "hub"` across retention minimization and `org_payload`
+    /// pruning, and never infers `"hub"` for legacy rows lacking the key.
+    ///
+    /// Note: `"system"` has no current production `send_system` caller (it is
+    /// an audit originator only), and is included here to pin compatibility if
+    /// an internal sender ever uses it.
+    #[tokio::test]
+    async fn send_system_records_hub_sender_kind_across_full_schema_and_retention_pruning() {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.enforce_auth = true;
+        let hub = Hub::in_memory(cfg).unwrap();
+        let reg = builtin_registry();
+        let recipient = verified_agent("builder-1");
+
+        // All five production `send_system` service names plus `"system"`.
+        let senders = ["hub-delegations", "hub-questions", "hub-node", "hub-plans", "pr-watch", "system"];
+        for (i, from) in senders.iter().enumerate() {
+            let sent = hub
+                .db()
+                .write(|tx| {
+                    send_system(
+                        tx,
+                        DEFAULT_ORG,
+                        from,
+                        "builder-1",
+                        None,
+                        &format!("sys-full-{i}"),
+                        &format!("notice from {from}"),
+                        None,
+                        false,
+                    )
+                })
+                .unwrap();
+            assert_eq!(sent["sender_kind"], "hub", "{from}: {sent}");
+            assert_eq!(sent["sender_verified"], true, "{from}: {sent}");
+            let mid = sent["message_id"].as_str().unwrap().to_string();
+
+            // `message_index` principal pair stays (NULL, NULL) and row stays active.
+            let (sk, sid, legacy): (Option<String>, Option<String>, i64) = hub
+                .db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT sender_kind, sender_id, legacy_person_address \
+                         FROM message_index WHERE org_id = ?1 AND message_id = ?2",
+                        params![DEFAULT_ORG, mid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!((sk, sid, legacy), (None, None, 0), "{from}");
+        }
+
+        // Retention minimization + `org_payload = NULL` pruning keeps `sender_kind = "hub"`.
+        let min_sent = hub
+            .db()
+            .write(|tx| {
+                send_system(
+                    tx,
+                    DEFAULT_ORG,
+                    "hub-node",
+                    "builder-1",
+                    None,
+                    "sys-min-1",
+                    "minimized body",
+                    None,
+                    true,
+                )
+            })
+            .unwrap();
+        let min_id = min_sent["message_id"].as_str().unwrap().to_string();
+        assert_eq!(min_sent["sender_kind"], "hub");
+
+        let before_prune =
+            reg.call(&hub, &recipient, "message_list", json!({ "message_id": min_id })).await.unwrap();
+        assert_eq!(before_prune["messages"][0]["sender_kind"], "hub", "{before_prune}");
+        assert_eq!(before_prune["messages"][0]["body"], "minimized body");
+
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE message_index SET org_payload = NULL WHERE org_id = ?1 AND message_id = ?2",
+                    params![DEFAULT_ORG, min_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let after_prune =
+            reg.call(&hub, &recipient, "message_list", json!({ "message_id": min_id })).await.unwrap();
+        assert_eq!(
+            after_prune["messages"][0]["sender_kind"], "hub",
+            "sender_kind must survive org_payload pruning via event_log.payload: {after_prune}"
+        );
+        assert_eq!(after_prune["messages"][0]["body"], Value::Null);
+
+        // Pre-change legacy row without `sender_kind` in payload reads as `null`,
+        // even when `from_agent` is `"hub-node"` and `sender_verified` is true.
+        hub.db()
+            .write(|tx| {
+                let ev = ledger::append(
+                    tx,
+                    EventInput::new(
+                        DEFAULT_ORG,
+                        "agent.message.inform",
+                        json!({
+                            "message_id": "legacy-hub-1",
+                            "act": "inform",
+                            "conversation_id": "conv-legacy-1",
+                            "from_agent": "hub-node",
+                            "to_agent": "builder-1",
+                            "body": "legacy body",
+                            "sender_verified": true
+                        }),
+                    )
+                    .by("hub-node"),
+                )?
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO message_index (org_id, message_id, recipient, sender, act, \
+                     conversation_id, expects_reply, event_ulid, event_seq, created_at) \
+                     VALUES (?1, 'legacy-hub-1', 'builder-1', 'hub-node', 'inform', \
+                     'conv-legacy-1', 0, ?2, ?3, ?4)",
+                    params![DEFAULT_ORG, ev.ulid, ev.seq, ev.created_at],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let listed = reg.call(&hub, &recipient, "message_list", json!({ "limit": 50 })).await.unwrap();
+        let rows = listed["messages"].as_array().unwrap();
+        for from in senders {
+            let row = rows
+                .iter()
+                .find(|m| m["from_agent"] == from && m["body"] == format!("notice from {from}"))
+                .unwrap_or_else(|| panic!("missing row for {from}: {rows:?}"));
+            assert_eq!(row["sender_kind"], "hub", "{from}: {row}");
+            assert_eq!(row["sender_verified"], true, "{from}: {row}");
+            assert_eq!(row["trust"]["level"], "untrusted", "{from}: {row}");
+        }
+        let legacy = rows.iter().find(|m| m["message_id"] == "legacy-hub-1").unwrap();
+        assert_eq!(
+            legacy["sender_kind"],
+            Value::Null,
+            "legacy rows without sender_kind must read null, never inferred: {legacy}"
+        );
+
+        let inbox = reg
+            .call(&hub, &recipient, "coordination_manage", json!({ "action": "message_inbox" }))
+            .await
+            .unwrap();
+        let inbox_rows = inbox["messages"].as_array().unwrap();
+        for from in senders {
+            let row = inbox_rows
+                .iter()
+                .find(|m| m["from_agent"] == from && m["body"] == format!("notice from {from}"))
+                .unwrap();
+            assert_eq!(row["sender_kind"], "hub", "inbox {from}: {row}");
+            assert_eq!(row["trust"]["level"], "untrusted", "inbox {from}: {row}");
+        }
+    }
 }

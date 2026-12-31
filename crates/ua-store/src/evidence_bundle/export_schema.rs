@@ -695,6 +695,18 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int), ("actor", Actor)],
     ),
     export("agent.task.completed", &[("task_id", Int), ("actor", Actor)]),
+    export(
+        "agent.task.review_sent_back",
+        &[
+            ("task_id", Int),
+            ("run_id", Id),
+            ("review_generation", Int),
+            ("recipient", Label),
+            ("comment_id", Int),
+            ("message_id", Id),
+            ("actor", Actor),
+        ],
+    ),
     // Who was assigned a task and who took it (`ua-tools/src/families/delegation.rs`,
     // `ua-tools/src/families/tasks/write.rs`): ids, agent labels, a lease and a claim counter.
     // No row holds the assignment text (`task_spec`), and the other delegation events
@@ -1579,6 +1591,8 @@ mod tests {
         assert_eq!(schema_stub_class("agent.token.revoked", &revoked_cli, HUB), None);
         let revoked_cli_unbound = json!({"agent":"builder-1","agent_id":null,"count":0});
         assert_eq!(schema_stub_class("agent.token.revoked", &revoked_cli_unbound, HUB), None);
+        let revoked_by_id = json!({"agent":"builder-1","agent_id":null,"token_ids":[1],"count":1,"revoked_at":"2026-11-20T00:00:00+00:00"});
+        assert_eq!(schema_stub_class("agent.token.revoked", &revoked_by_id, HUB), None);
         let other = json!({"agent":"builder-1","token_ids":[1],"reason":"because","revoked_at":"2026-11-20T00:00:00+00:00"});
         assert_eq!(schema_stub_class("agent.token.revoked", &other, HUB), Some(CLASS_UNLISTED_PAYLOAD));
         let oauth = json!({"identity":"op","revoked_sessions":1,"revoked_tokens":2,"reason":"agent_retired"});

@@ -36,7 +36,10 @@ use ua_org::authz::{Authority, Authz};
 use ua_store::{SchemaPart, WriteTx};
 
 pub use reaper::{reap_expired_leases, spawn_reaper, startup_sweep};
-pub(crate) use tools::{cancel_run, request_cancellation_in_tx, stop_runs_of_suspended_org};
+pub(crate) use tools::{
+    NODE_PROMPT_MAX_NOTES_CHARS, StartInput, TaskArgs, cancel_run, node_prompt_text, node_route,
+    request_cancellation_in_tx, resolve_start, stop_runs_of_suspended_org, validate_safe_posix_path,
+};
 
 use crate::registry::Registry;
 
@@ -615,6 +618,32 @@ fn settle_task(tx: &WriteTx<'_>, run: &Run, state: &str, evidence: Option<&str>)
         params![run.task_id, run.run_id, org],
     )?;
     if state == "finished" {
+        let review_cfg = ua_store::task_review::get_run_review_config(tx, org, &run.run_id)?;
+        if review_cfg.review_on_finish {
+            let reviewer_label = review_cfg.reviewer_label.as_deref().ok_or_else(|| {
+                UaError::internal(format!(
+                    "review_on_finish run {} is missing reviewer_label; refusing to mark task {} done",
+                    run.run_id, run.task_id
+                ))
+            })?;
+            let note = format!(
+                "[dispatch] run {} finished (fence {}, awaiting review): {}",
+                run.run_id,
+                run.fence,
+                evidence.unwrap_or("no evidence")
+            );
+            ua_store::task_review::enter_waiting_review(
+                tx,
+                org,
+                run.task_id,
+                &run.run_id,
+                reviewer_label,
+                evidence,
+                &note,
+                &revision,
+            )?;
+            return Ok(());
+        }
         let note = format!(
             "[dispatch] run {} finished (fence {}): {}",
             run.run_id,

@@ -31,19 +31,32 @@ pub struct WaitingTask {
     /// Whether its lane is `operator-only`.
     pub operator_only: bool,
     pub created_at: String,
+    pub evidence_ref: Option<String>,
+    pub waiting_review_run_id: Option<String>,
+    pub review_generation: i64,
+    pub reviewer_user_id: Option<String>,
+    pub reviewer_label: Option<String>,
+    pub pending_run_evidence_ref: Option<String>,
+    pub pending_run_agent: Option<String>,
 }
 
-/// The tasks of `org_id` that name a next owner or are in the `operator-only`
-/// lane, and are not finished, parked or archived, oldest first. The caller
-/// picks the owner's.
+/// The tasks of `org_id` that name a next owner, are waiting on an explicit
+/// review run, or are in the `operator-only` lane, and are not finished,
+/// parked or archived, oldest first. The caller picks the owner's.
 pub fn unfinished_with_owner_or_operator_lane(conn: &Connection, org_id: &str) -> UaResult<Vec<WaitingTask>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, status, next_owner, waiting_on, \
-                LOWER(TRIM(COALESCE(lane, ''))) = 'operator-only' AS operator_only, created_at \
-         FROM tasks WHERE org_id = ?1 AND status NOT IN ('done', 'cancelled') \
-           AND archived_at IS NULL AND parked_at IS NULL \
-           AND (next_owner IS NOT NULL OR LOWER(TRIM(COALESCE(lane, ''))) = 'operator-only') \
-         ORDER BY created_at, id",
+        "SELECT t.id, t.title, t.status, t.next_owner, t.waiting_on, \
+                LOWER(TRIM(COALESCE(t.lane, ''))) = 'operator-only' AS operator_only, t.created_at, \
+                t.evidence_ref, t.waiting_review_run_id, COALESCE(t.review_generation, 0), \
+                r.reviewer_user_id, r.reviewer_label, r.evidence_ref, r.agent_label \
+         FROM tasks t \
+         LEFT JOIN dispatch_runs r \
+           ON r.run_id = t.waiting_review_run_id AND r.org_id = t.org_id \
+         WHERE t.org_id = ?1 AND t.status NOT IN ('done', 'cancelled') \
+           AND t.archived_at IS NULL AND t.parked_at IS NULL \
+           AND (t.next_owner IS NOT NULL OR t.waiting_review_run_id IS NOT NULL \
+                OR LOWER(TRIM(COALESCE(t.lane, ''))) = 'operator-only') \
+         ORDER BY t.created_at, t.id",
     )?;
     let rows = stmt
         .query_map([org_id], |r| {
@@ -55,10 +68,68 @@ pub fn unfinished_with_owner_or_operator_lane(conn: &Connection, org_id: &str) -
                 waiting_on: r.get(4)?,
                 operator_only: r.get(5)?,
                 created_at: r.get(6)?,
+                evidence_ref: r.get(7)?,
+                waiting_review_run_id: r.get(8)?,
+                review_generation: r.get(9)?,
+                reviewer_user_id: r.get(10)?,
+                reviewer_label: r.get(11)?,
+                pending_run_evidence_ref: r.get(12)?,
+                pending_run_agent: r.get(13)?,
             })
         })?
         .collect::<Result<_, _>>()?;
     Ok(rows)
+}
+
+/// A pending work proposal ("plan") waiting for a human decision in `needs_you`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWorkProposal {
+    pub id: String,
+    pub title: String,
+    pub goal: Option<String>,
+    pub proposer: String,
+    pub created_at: String,
+    pub pending_items: i64,
+    pub total_items: i64,
+}
+
+/// Pending work proposals of `org_id`, oldest first, limited to `limit`, with
+/// the total count of pending proposals in `org_id`.
+pub fn pending_work_proposals(
+    conn: &Connection,
+    org_id: &str,
+    limit: i64,
+) -> UaResult<(Vec<PendingWorkProposal>, i64)> {
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM work_proposals WHERE org_id = ?1 AND status = 'pending'",
+        [org_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.title, p.goal, p.proposer, p.created_at, \
+                (SELECT COUNT(*) FROM work_proposal_items i \
+                 WHERE i.org_id = p.org_id AND i.proposal_id = p.id AND i.status = 'pending') AS pending_items, \
+                (SELECT COUNT(*) FROM work_proposal_items i \
+                 WHERE i.org_id = p.org_id AND i.proposal_id = p.id) AS total_items \
+         FROM work_proposals p \
+         WHERE p.org_id = ?1 AND p.status = 'pending' \
+         ORDER BY p.created_at ASC, p.rowid ASC \
+         LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![org_id, limit], |r| {
+            Ok(PendingWorkProposal {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                goal: r.get(2)?,
+                proposer: r.get(3)?,
+                created_at: r.get(4)?,
+                pending_items: r.get(5)?,
+                total_items: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((rows, total))
 }
 
 /// [`task_parent_links`]'s query. `?1` is the organization, `?2` a JSON array

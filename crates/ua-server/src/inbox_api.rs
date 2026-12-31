@@ -22,10 +22,13 @@ use axum::{Extension, Json, Router};
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
 use ua_core::{Caller, UaError};
+use ua_tools::Spend;
+use ua_tools::org_limits::Work;
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, session_key};
 use crate::compat_api::{object_body, pending, tool_err};
+use crate::limits;
 
 /// Maximum length (in Unicode characters) of string fields accepted by inbox
 /// hook routes.
@@ -216,78 +219,106 @@ async fn session_register(
     if let Some(c) = cwd {
         start_args["meta"] = json!({ "cwd": c });
     }
-    let started = match state.registry.call(&state.hub, &caller, "session_start", start_args.clone()).await {
-        Ok(v) => v,
-        Err(UaError::ApprovalRequired { approval_id, .. }) => {
-            return pending(approval_id, "session_start", start_args);
-        }
+    // Several calls, one write of the organization's budget: taken before the
+    // first, so a refusal never leaves a session half registered.
+    let spend = Spend::Work { operation: "session_start", work: Work::Write };
+    let permit = match limits::request(&state, &caller, spend).await {
+        Ok(permit) => permit,
         Err(e) => return tool_err(&e),
     };
-    let Some(session_id) = started.get("session_id").and_then(Value::as_str).map(str::to_string) else {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "could not register session");
-    };
+    let register = Register { start_args, wake, source, include_context_pack, task_id, budget };
+    limits::holding(permit, register.run(&state, &caller)).await
+}
 
-    // Every registration restates wake opt-in (omitting `wake` withdraws any
-    // prior request) without granting authority. Profiles that allow
-    // `session_start` but not `coordination_manage:session_wake_opt_in`
-    // (such as `reviewer` / `research`) succeed when `wake` is false.
-    let can_wake = state.hub.allows_action(&caller, "coordination_manage", "session_wake_opt_in");
-    let wake_granted = if can_wake || wake {
-        let wake_args = json!({
-            "action": "session_wake_opt_in",
-            "params": {
-                "session_id": session_id,
-                "wake": wake,
-            }
-        });
-        match state.registry.call(&state.hub, &caller, "coordination_manage", wake_args.clone()).await {
-            Ok(v) => v.get("state").and_then(|s| s.get("granted")).and_then(Value::as_bool).unwrap_or(false),
+/// A checked `POST /api/inbox/session`.
+struct Register {
+    start_args: Value,
+    wake: bool,
+    source: Option<String>,
+    include_context_pack: bool,
+    task_id: Option<i64>,
+    budget: Option<i64>,
+}
+
+impl Register {
+    async fn run(self, state: &AppState, caller: &Caller) -> Response {
+        let Self { start_args, wake, source, include_context_pack, task_id, budget } = self;
+        let started = match state.registry.call(&state.hub, caller, "session_start", start_args.clone()).await
+        {
+            Ok(v) => v,
             Err(UaError::ApprovalRequired { approval_id, .. }) => {
-                return pending(approval_id, "coordination_manage", wake_args);
+                return pending(approval_id, "session_start", start_args);
             }
             Err(e) => return tool_err(&e),
-        }
-    } else {
-        false
-    };
+        };
+        let Some(session_id) = started.get("session_id").and_then(Value::as_str).map(str::to_string) else {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "could not register session");
+        };
 
-    let mut out = json!({
-        "session_id": session_id,
-        "agent": caller.label,
-        "wake": wake,
-        "wake_granted": wake_granted,
-    });
-    let is_compact_or_resume = matches!(source.as_deref(), Some("compact" | "resume"));
-    if is_compact_or_resume || include_context_pack {
-        let effective_source = source.as_deref().unwrap_or("startup");
-        let default_budget = if is_compact_or_resume { 4_000 } else { 2_000 };
-        let effective_task_id = task_id.or_else(|| started.get("task_id").and_then(Value::as_i64));
-        match ua_tools::families::sessions_lifecycle::build_hook_resume_block(
-            &state.hub,
-            &caller,
-            &session_id,
-            effective_source,
-            effective_task_id,
-            budget.unwrap_or(default_budget),
-        )
-        .await
-        {
-            Ok(rendered) => {
-                out["context_pack_mode"] =
-                    json!(if is_compact_or_resume { "compaction_resume" } else { "startup" });
-                out["context_pack_block"] = json!(rendered.text);
-                out["context_pack_marker"] = json!(rendered.marker);
-                out["injected_note_ids"] = json!(rendered.injected_ids);
-                out["pointer_note_ids"] = json!(rendered.pointer_ids);
-                out["context_pack_truncated"] = json!(rendered.truncated);
+        // Every registration restates wake opt-in (omitting `wake` withdraws any
+        // prior request) without granting authority. Profiles that allow
+        // `session_start` but not `coordination_manage:session_wake_opt_in`
+        // (such as `reviewer` / `research`) succeed when `wake` is false.
+        let can_wake = state.hub.allows_action(caller, "coordination_manage", "session_wake_opt_in");
+        let wake_granted = if can_wake || wake {
+            let wake_args = json!({
+                "action": "session_wake_opt_in",
+                "params": {
+                    "session_id": session_id,
+                    "wake": wake,
+                }
+            });
+            match state.registry.call(&state.hub, caller, "coordination_manage", wake_args.clone()).await {
+                Ok(v) => {
+                    v.get("state").and_then(|s| s.get("granted")).and_then(Value::as_bool).unwrap_or(false)
+                }
+                Err(UaError::ApprovalRequired { approval_id, .. }) => {
+                    return pending(approval_id, "coordination_manage", wake_args);
+                }
+                Err(e) => return tool_err(&e),
             }
-            Err(e) => {
-                out["context_pack_unavailable"] = json!(e.to_string());
+        } else {
+            false
+        };
+
+        let mut out = json!({
+            "session_id": session_id,
+            "agent": caller.label,
+            "wake": wake,
+            "wake_granted": wake_granted,
+        });
+        let is_compact_or_resume = matches!(source.as_deref(), Some("compact" | "resume"));
+        if is_compact_or_resume || include_context_pack {
+            let effective_source = source.as_deref().unwrap_or("startup");
+            let default_budget = if is_compact_or_resume { 4_000 } else { 2_000 };
+            let effective_task_id = task_id.or_else(|| started.get("task_id").and_then(Value::as_i64));
+            match ua_tools::families::sessions_lifecycle::build_hook_resume_block(
+                &state.hub,
+                caller,
+                &session_id,
+                effective_source,
+                effective_task_id,
+                budget.unwrap_or(default_budget),
+            )
+            .await
+            {
+                Ok(rendered) => {
+                    out["context_pack_mode"] =
+                        json!(if is_compact_or_resume { "compaction_resume" } else { "startup" });
+                    out["context_pack_block"] = json!(rendered.text);
+                    out["context_pack_marker"] = json!(rendered.marker);
+                    out["injected_note_ids"] = json!(rendered.injected_ids);
+                    out["pointer_note_ids"] = json!(rendered.pointer_ids);
+                    out["context_pack_truncated"] = json!(rendered.truncated);
+                }
+                Err(e) => {
+                    out["context_pack_unavailable"] = json!(e.to_string());
+                }
             }
         }
+
+        Json(out).into_response()
     }
-
-    Json(out).into_response()
 }
 
 /// `GET /api/inbox/summary`: read-only digest of the caller's unread mail,
@@ -358,6 +389,7 @@ async fn summary(
                         "message_id": r.get("message_id").cloned().unwrap_or(Value::Null),
                         "seq": r.get("seq").cloned().unwrap_or(json!(0)),
                         "from_agent": r.get("from_agent").cloned().unwrap_or(Value::Null),
+                        "sender_kind": r.get("sender_kind").cloned().unwrap_or(Value::Null),
                         "act": r.get("act").cloned().unwrap_or(Value::Null),
                         "conversation_id": r.get("conversation_id").cloned().unwrap_or(Value::Null),
                         "task_id": r.get("task_id").cloned().unwrap_or(Value::Null),

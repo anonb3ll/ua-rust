@@ -10,7 +10,9 @@
 //!   `project_repo_unbind`, `project_repo_get`, `project_repo_list`.
 //! - Batch work proposals ([`proposals`]): `work_proposal_file`,
 //!   `work_proposal_decide`, `work_proposal_withdraw`, `work_proposal_get`,
-//!   `work_proposal_list`, `work_proposal_recover`.
+//!   `work_proposal_list`, `work_proposal_recover`; and the starts a plan's
+//!   approval may carry ([`plan_starts`]): `work_proposal_start_preview`,
+//!   `work_proposal_starts_stop`.
 //!
 //! These are `coordination_manage` actions. The one top-level tool here is
 //! `cleanup_stale_worktrees` ([`worktrees`]).
@@ -27,6 +29,7 @@ mod block;
 mod claim_release;
 mod holds;
 mod lifecycle;
+pub(crate) mod plan_starts;
 mod procscan;
 mod proposals;
 mod tenant_keys;
@@ -42,17 +45,17 @@ pub use bindings::{check_default_branch, normalize_repo};
 pub(crate) use block::{Blocked, check_claim, claim_block};
 pub(crate) use claim_release::task_claim_release;
 pub use holds::{HOLDS_ORG_SCOPE, HOLDS_TENANT_PART};
-pub(crate) use holds::{task_hold, task_hold_get, task_holds};
+pub(crate) use holds::{hold_stops_work, task_hold, task_hold_get, task_holds};
 pub use lifecycle::is_retired;
 pub(crate) use lifecycle::{
     agent_forget, agent_pause, agent_rename, agent_resume, agent_retire, agent_state, agent_states,
     agent_terminate, agent_unretire, state_in, stopped,
 };
 pub(crate) use lifecycle::{recovery_refusal, recovery_target};
-pub use proposals::{PROPOSALS_ORG_SCOPE, PROPOSALS_TENANT_PART};
+pub use proposals::{PROPOSAL_PLANNED_RUN_PART, PROPOSALS_ORG_SCOPE, PROPOSALS_TENANT_PART};
 pub(crate) use proposals::{
-    check_contract, task_contract, work_proposal_decide, work_proposal_file, work_proposal_get,
-    work_proposal_list, work_proposal_recover, work_proposal_withdraw,
+    can_decide_work_proposals, check_contract, task_contract, work_proposal_decide, work_proposal_file,
+    work_proposal_get, work_proposal_list, work_proposal_recover, work_proposal_withdraw,
 };
 pub use tenant_keys::{PROJECT_BINDINGS_TENANT_KEYS, PROJECT_BINDINGS_TENANT_PART};
 

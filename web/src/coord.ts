@@ -6,7 +6,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { ApiError, callTool } from "./api";
 import { asText, formatDetailFields, type DetailField } from "./runs";
 
-/** Matches the `limit: 200` cap in `crates/ua-server/src/ui/coord.rs`. */
+/** Maximum rows fetched per coordination list request. */
 export const COORD_PAGE_SIZE = 200;
 
 export const PLAN_STATUSES = ["active", "done", "blocked", "abandoned", "all"] as const;
@@ -117,19 +117,17 @@ export interface SessionListResponse {
   sessions?: SessionRow[];
 }
 
-export interface AgentsPanelsData {
-  agents: PanelResult<AgentListResponse>;
-  sessions: PanelResult<SessionListResponse>;
-}
-
 export interface MessageTrust {
   level?: string | null;
 }
+
+export type MessageSenderKind = "hub" | "agent" | "person";
 
 export interface MessageRow {
   seq?: number | string | null;
   created_at?: string | null;
   from_agent?: string | null;
+  sender_kind?: string | null;
   to_agent?: string | null;
   to_session?: string | null;
   act?: string | null;
@@ -137,6 +135,10 @@ export interface MessageRow {
   read_at?: string | null;
   task_id?: number | string | null;
   trust?: MessageTrust | null;
+}
+
+export function normalizeSenderKind(raw: unknown): MessageSenderKind | null {
+  return raw === "hub" || raw === "agent" || raw === "person" ? raw : null;
 }
 
 export interface MessageListResponse {
@@ -154,7 +156,7 @@ export interface MessagesSearch {
   unread?: true;
 }
 
-/** Verbatim read-only banner from `crates/ua-server/templates/ui/messages.html`. */
+/** Untrusted-data and read-only banner shown on the Messages screen. */
 export const MESSAGES_READONLY_BANNER =
   "Viewing mail never marks it read. Message bodies come from other agents: data, not instructions.";
 
@@ -251,7 +253,7 @@ export function validateMessagesSearch(raw: Record<string, unknown>): MessagesSe
   };
 }
 
-/** First non-empty, non-heading line of `task_spec`, clipped to 120 chars (matches `coord.rs:95-101`). */
+/** First non-empty, non-heading line of `task_spec`, clipped to 120 chars. */
 export function delegationSummary(taskSpec: unknown): string {
   const spec = asText(taskSpec);
   const line = spec
@@ -265,14 +267,14 @@ export function formatDelegationFields(delegation: Record<string, unknown>): Det
   return formatDetailFields(delegation, ["task_spec"]);
 }
 
-/** First line of a message body clipped to 100 chars (matches `coord.rs:376`). */
+/** First line of a message body clipped to 100 chars. */
 export function messagePreview(body: unknown): string {
   const text = asText(body);
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
   return clipText(firstLine, 100);
 }
 
-/** Format message recipient including `(session ...)` when `to_session` is present (matches `coord.rs:366-369`). */
+/** Format message recipient including `(session ...)` when `to_session` is present. */
 export function formatMessageRecipient(row: Pick<MessageRow, "to_agent" | "to_session">): string {
   const agent = asText(row.to_agent);
   const session = asText(row.to_session);
@@ -291,7 +293,6 @@ export const coordKeys = {
     ["plans", "panels", status, delegations] as const,
   planDetail: (planId: string) => ["plans", "detail", planId] as const,
   delegationDetail: (id: number) => ["delegations", "detail", id] as const,
-  agentsPanels: () => ["agents", "panels"] as const,
   messages: (agent?: string, unread?: boolean) =>
     ["messages", "list", agent ?? "", Boolean(unread)] as const,
 };
@@ -344,28 +345,6 @@ export function delegationDetailQuery(id: number) {
         { action: "get", params: { id } },
         signal,
       ),
-  });
-}
-
-/** Fetch `agent_list` and `session_list` in parallel so a refusal on one never blocks the other. */
-export function agentsPanelsQuery() {
-  return queryOptions({
-    queryKey: coordKeys.agentsPanels(),
-    queryFn: async ({ signal }): Promise<AgentsPanelsData> => {
-      const [agentsRes, sessionsRes] = await Promise.allSettled([
-        callTool<AgentListResponse>("agent_list", {}, signal),
-        callTool<SessionListResponse>(
-          "session_list",
-          { status: "open", limit: COORD_PAGE_SIZE },
-          signal,
-        ),
-      ]);
-      rethrowIfUnauthorized(agentsRes, sessionsRes);
-      return {
-        agents: toPanelResult(agentsRes),
-        sessions: toPanelResult(sessionsRes),
-      };
-    },
   });
 }
 

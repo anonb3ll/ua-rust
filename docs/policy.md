@@ -168,7 +168,12 @@ It answers `409` for a tool step 4 would not gate: only approval-gated tools
 can be requested. It also answers `409` for a tool whose handler asks the
 gate itself on values it resolves (marked `gates_in_handler`,
 `handler_gates_with` or `handler_may_gate`; a test walks every
-`approvals::gate` call site and fails for an unmarked tool). A tool with a
+`approvals::gate` call site and fails for an unmarked tool). When a policy
+`require_approval` rule matches a `gates_in_handler` tool such as
+`dispatch_task` or `dispatch_resume`, the registry skips its own raw-argument
+approval bind and passes the matched rule name and admission policy digest into
+the handler's gate so the single expanded-payload approval still carries full
+policy attribution and separation-of-duties enforcement. A tool with a
 secret argument is marked `secret_args` and must bind a `gate_payload`
 projection; without one, gating it is refused (`secret_args_unprojected`)
 rather than store the secret. The full status table is in
@@ -562,25 +567,41 @@ run, and returns a `doing` task to `open`.
 
 ### Work proposals and project bindings
 
-An agent files `work_proposal_file` (1-50 items `{title, notes, scope:
-{repo, files}, priority}`); a human decides each item with
-`work_proposal_decide` (approve, with optional edits, or reject). Each
-approved item becomes one task whose notes start with the contract block:
-the item notes, the markers carrying its frozen contract digest (SHA-256 over
-its canonical title, notes and scope), and a closing `[end contract]` line.
-`task_claim`, `task_update` into `doing`, `dispatch_task` (local and
-node-routed), `dispatch_resume` and every node enqueue bound to the task
-re-check the whole block and refuse a drifted task with `contract_mismatch`.
-The block is the work order: text appended after `[end contract]` (a claim
-line, a progress note) passes the check but is commentary, and a prompt the
-hub builds from the task carries the block only. Only a verified human caller
-decides (the `approval_resolve` rule); an `approver` argument grants nothing
-and must name the caller. `work_proposal_withdraw` (the proposer, before any
-decision), `work_proposal_get`, `work_proposal_list` and
-`work_proposal_recover` complete the set. Over HTTP, `GET
-/api/work-proposals` (query `status`, `proposer`, `limit`) and `GET
-/api/work-proposals/{id}` read through `coordination_manage` with the Python
-hub's shapes (`crates/ua-server/src/proposals_api.rs`).
+An agent files `work_proposal_file` (optional `goal` of at most 2000
+characters, plus 1-50 items `{title, notes, scope: {repo, files}, priority,
+planned_run?}`); a human decides each item with `work_proposal_decide`
+(approve, with optional edits, or reject). An item's optional `planned_run`
+carries `{agent, node, backend, cwd, timeout_s}` validated with the same
+argument rules as `dispatch_task` (slug, node name, non-internal backend,
+safe absolute POSIX path, timeout 1-21600 s, default 3600 s) and is included
+in the item's frozen `contract_digest` when present (items without a planned
+run keep the 3-field `{notes, scope, title}` digest byte for byte). Because
+`node_prompt` truncates task notes at 8000 characters, any planned-run item
+whose composed contract block would exceed 8000 characters is refused at
+filing and after edits so its trailing markers are never cut. Each approved
+item becomes one task whose notes start with the contract block: the item
+notes, the markers carrying its frozen contract digest (and `[planned_run:
+…]` when present), and a closing `[end contract]` line. Approving an item
+with a planned run also sets the spawned task's `next_owner` to
+`planned_run.agent` and `worktree_path` to `planned_run.cwd` in the same
+transaction, without claiming or dispatching it; a hub owner may also approve
+one start of it for the plan's lead ([plan-starts.md](plan-starts.md), off by
+default). Editing an item on approval
+(including changing or clearing `planned_run`) re-freezes `contract_digest`
+while keeping `filed_digest` unchanged. `task_claim`, `task_update` into
+`doing`, `dispatch_task` (local and node-routed), `dispatch_resume` and every
+node enqueue bound to the task re-check the whole block and refuse a drifted
+task with `contract_mismatch`. The block is the work order: text appended
+after `[end contract]` (a claim line, a progress note) passes the check but
+is commentary, and a prompt the hub builds from the task carries the block
+only. Only a verified human caller decides (the `approval_resolve` rule); an
+`approver` argument grants nothing and must name the caller.
+`work_proposal_withdraw` (the proposer, before any decision),
+`work_proposal_get`, `work_proposal_list` and `work_proposal_recover`
+complete the set. Over HTTP, `GET /api/work-proposals` (query `status`,
+`proposer`, `limit`) and `GET /api/work-proposals/{id}` read through
+`coordination_manage` with the Python hub's shapes
+(`crates/ua-server/src/proposals_api.rs`).
 
 `project_repo_bind`, `project_repo_unbind`, `project_repo_get` and
 `project_repo_list` bind a project stream to a normalized `owner/name`

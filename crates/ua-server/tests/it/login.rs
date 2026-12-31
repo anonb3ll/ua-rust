@@ -200,6 +200,8 @@ async fn session_helper_exposes_csrf_and_enforces_it() {
     assert_eq!(v["identity"], "operator");
     assert_eq!(v["kind"], "human");
     assert_eq!(v["auth"], "cookie");
+    assert_eq!(v["owner_dispatch_self_approve_enabled"], false);
+    assert_eq!(v["plan_start_approval_enabled"], false);
     assert_eq!(v["csrf_header"], "X-CSRF-Token");
     let csrf = v["csrf_token"].as_str().unwrap().to_string();
     assert!(csrf.len() >= 32);
@@ -219,6 +221,233 @@ async fn session_helper_exposes_csrf_and_enforces_it() {
     assert_eq!(hub.send(call(vec![("x-csrf-token", "wrong".into())])).await.status(), 403);
     let ok = hub.send(call(vec![("x-csrf-token", csrf.clone())])).await;
     assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn top_level_action_approval_allows_owner_dispatch_self_approve_over_cookie_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().join("wt-login-3467");
+    std::fs::create_dir_all(&wt).unwrap();
+
+    let mut cfg = config();
+    cfg.home = dir.path().join("home");
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.approval_owner_dispatch_self_approve_enabled = true;
+    cfg.harnesses.insert(
+        "echo".into(),
+        ua_core::config::HarnessConfig {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+            timeout_s: 20,
+            ..ua_core::config::HarnessConfig::default()
+        },
+    );
+    let hub = TestHub::new(cfg);
+    let cookie = hub.sign_in("operator").await;
+
+    let sess_resp = hub.send(get("/api/session", Some(&cookie), None)).await;
+    assert_eq!(sess_resp.status(), 200);
+    let sess = json_body(sess_resp).await;
+    assert_eq!(sess["owner_dispatch_self_approve_enabled"], true);
+    let csrf = sess["csrf_token"].as_str().unwrap().to_string();
+    let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+    let created = hub
+        .send(post_json("/api/tools/task_add", &json!({ "title": "HTTP self-approve dispatch" }), &headers))
+        .await;
+    assert_eq!(created.status(), 200);
+    let tid = json_body(created).await["id"].as_i64().unwrap();
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                rusqlite::params![wt.display().to_string(), tid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Park dispatch_task over cookie session.
+    let dispatch_args = json!({ "task_id": tid, "agent": "builder-1", "harness": "echo" });
+    let parked = hub.send(post_json("/api/tools/dispatch_task", &dispatch_args, &headers)).await;
+    assert_eq!(parked.status(), 202);
+    let aid = json_body(parked).await["approval_id"].as_i64().unwrap();
+
+    // 2. Preview endpoint sees live cookie boundary fence -> may_approve = "yes".
+    let detail_resp = hub.send(get(&format!("/api/approvals/{aid}"), Some(&cookie), None)).await;
+    assert_eq!(detail_resp.status(), 200);
+    let detail = json_body(detail_resp).await;
+    assert_eq!(detail["approver"]["may_approve"], "yes", "{detail}");
+
+    // 2b. `coordination_manage(action="needs_you")` (depth-0 tool call) lists
+    // the parked approval over the cookie session when the setting is on.
+    let needs_you_resp = hub
+        .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers))
+        .await;
+    assert_eq!(needs_you_resp.status(), 200);
+    let needs_you = json_body(needs_you_resp).await;
+    let listed = needs_you["rows"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid));
+    assert!(listed, "parked self-approvable dispatch must appear in needs_you: {needs_you}");
+
+    // 3. Top-level POST /api/action/approval succeeds with self_approved: true.
+    let approved = hub
+        .send(post_json(
+            "/api/action/approval",
+            &json!({ "id": aid, "decision": "approve", "reason": "owner start" }),
+            &headers,
+        ))
+        .await;
+    assert_eq!(approved.status(), 200);
+    let approved_body = json_body(approved).await;
+    assert_eq!(approved_body["status"], "approved", "{approved_body}");
+
+    // 4. With the setting off, a parked dispatch_task for the hub owner is
+    // absent from `needs_you` (self-approval is not offered).
+    let mut cfg_off = config();
+    cfg_off.home = dir.path().join("home-off");
+    cfg_off.profiles.insert("operator".into(), "coordinator".into());
+    cfg_off.approval_owner_dispatch_self_approve_enabled = false;
+    cfg_off.harnesses.insert(
+        "echo".into(),
+        ua_core::config::HarnessConfig {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+            timeout_s: 20,
+            ..ua_core::config::HarnessConfig::default()
+        },
+    );
+    let hub_off = TestHub::new(cfg_off);
+    let cookie_off = hub_off.sign_in("operator").await;
+    let csrf_off = hub_off.csrf(&cookie_off).await;
+    let headers_off = [("cookie", cookie_off.as_str()), ("x-csrf-token", csrf_off.as_str())];
+    let created_off = hub_off
+        .send(post_json("/api/tools/task_add", &json!({ "title": "HTTP self-approve off" }), &headers_off))
+        .await;
+    assert_eq!(created_off.status(), 200);
+    let tid_off = json_body(created_off).await["id"].as_i64().unwrap();
+    hub_off
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                rusqlite::params![wt.display().to_string(), tid_off],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let parked_off = hub_off
+        .send(post_json(
+            "/api/tools/dispatch_task",
+            &json!({ "task_id": tid_off, "agent": "builder-1", "harness": "echo" }),
+            &headers_off,
+        ))
+        .await;
+    assert_eq!(parked_off.status(), 202);
+    let aid_off = json_body(parked_off).await["approval_id"].as_i64().unwrap();
+    let needs_you_off_resp = hub_off
+        .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers_off))
+        .await;
+    assert_eq!(needs_you_off_resp.status(), 200);
+    let needs_you_off = json_body(needs_you_off_resp).await;
+    let listed_off = needs_you_off["rows"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid_off));
+    assert!(
+        !listed_off,
+        "parked dispatch must be absent from needs_you when setting is off: {needs_you_off}"
+    );
+}
+
+/// A policy file makes the registry run every call in its own task. The hub
+/// owner's direct browser approval must still count there (#3485), and a
+/// separation-of-duties rule must still refuse it.
+#[tokio::test]
+async fn owner_dispatch_self_approve_works_with_a_policy_file_and_respects_separation_of_duties() {
+    let limits = "version: 2\nrules:\n  - name: dispatch_rate\n    type: rate_limit\n    tool: dispatch_task\n    \
+                  max_calls: 20\n    window_seconds: 600\n";
+    let sod = "version: 1\nsod_tools:\n  - dispatch_task\nrules:\n  - name: allow_all\n    type: tool\n    \
+               tool: \"*\"\n    action: allow\n";
+    for (policy, allowed) in [(limits, true), (sod, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, policy).unwrap();
+
+        let mut cfg = config();
+        cfg.home = dir.path().join("home");
+        cfg.policy_file = Some(policy_path);
+        cfg.profiles.insert("operator".into(), "coordinator".into());
+        cfg.approval_owner_dispatch_self_approve_enabled = true;
+        cfg.harnesses.insert(
+            "echo".into(),
+            ua_core::config::HarnessConfig {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                timeout_s: 20,
+                ..ua_core::config::HarnessConfig::default()
+            },
+        );
+        let hub = TestHub::new(cfg);
+        let cookie = hub.sign_in("operator").await;
+        let csrf = hub.csrf(&cookie).await;
+        let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+        let created =
+            hub.send(post_json("/api/tools/task_add", &json!({ "title": "Owner start" }), &headers)).await;
+        assert_eq!(created.status(), 200);
+        let tid = json_body(created).await["id"].as_i64().unwrap();
+        hub.state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                    rusqlite::params![wt.display().to_string(), tid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let dispatch = json!({ "task_id": tid, "agent": "builder-1", "harness": "echo" });
+        let parked = hub.send(post_json("/api/tools/dispatch_task", &dispatch, &headers)).await;
+        assert_eq!(parked.status(), 202);
+        let aid = json_body(parked).await["approval_id"].as_i64().unwrap();
+
+        let needs_you = hub
+            .send(post_json("/api/tools/coordination_manage", &json!({ "action": "needs_you" }), &headers))
+            .await;
+        assert_eq!(needs_you.status(), 200);
+        let needs_you = json_body(needs_you).await;
+        let listed = needs_you["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "approval" && r["id"] == aid));
+        assert_eq!(listed, allowed, "{needs_you}");
+
+        let resolved = hub
+            .send(post_json(
+                "/api/action/approval",
+                &json!({ "id": aid, "decision": "approve", "reason": "owner start" }),
+                &headers,
+            ))
+            .await;
+        let status = resolved.status();
+        let body = json_body(resolved).await;
+        if !allowed {
+            assert!(status.is_client_error(), "{status} {body}");
+            assert!(body.to_string().contains("must differ from the requester"), "{body}");
+            continue;
+        }
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "approved", "{body}");
+
+        // The approved request starts the run.
+        let started = hub.send(post_json("/api/tools/dispatch_task", &dispatch, &headers)).await;
+        assert_eq!(started.status(), 200, "{}", text_body(started).await);
+    }
 }
 
 #[tokio::test]
@@ -324,7 +553,7 @@ async fn sign_out_works_from_every_page_over_plain_http() {
     cfg.public_url = Some("http://hub.example.com:8765".into());
     cfg.ui_cookie_secure = false;
     let hub = TestHub::new(cfg);
-    for path in ["/login/passkeys", "/ui/kg"] {
+    for path in ["/login/passkeys"] {
         let cookie = hub.sign_in("operator").await;
         let page = hub.send(get(path, Some(&cookie), None)).await;
         assert_eq!(page.status(), 200, "{path}");
@@ -957,8 +1186,10 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
     // Tenant access: reads of its own organization still work.
     let (status, v) = cookie_call(&hub, &removed, "task_list", json!({})).await;
     assert_eq!(status, 200, "{v}");
-    let page = hub.send(get("/ui/kg", Some(&removed), None)).await;
+    let page = hub.send(get("/ui/app", Some(&removed), None)).await;
     assert_eq!(page.status(), 200);
+    let board = hub.send(get("/api/board", Some(&removed), None)).await;
+    assert_eq!(board.status(), 200);
 
     // Control: the hub owner still listed keeps its hub authority.
     let v = session_json(&hub, &control).await.1.unwrap();
@@ -1030,19 +1261,27 @@ async fn an_auditor_session_writes_through_no_adapter() {
         assert!(text.contains("role_read_only") || text.contains("auditor reads only"), "{path}: {text}");
     }
 
-    // The Control Center form (must be a live form route with the `/ui`
-    // `_csrf` field so refusal proves the auditor's `role_read_only` gate,
-    // not a 404 or CSRF failure).
-    let resp = hub
+    // Classic KG form writes are retired (404 even with a valid `/ui` CSRF
+    // token), and the React replacement's tool endpoint refuses the auditor
+    // with `role_read_only`.
+    let retired = hub
         .send(form(
             "/ui/kg/review/ontology/publish",
             &[("kind", "class"), ("name", "AuditorClass"), ("_csrf", &csrf)],
             Some(&auditor),
         ))
         .await;
-    assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN, "{}", resp.status());
-    let body = text_body(resp).await;
-    assert!(body.contains("role_read_only") || body.contains("auditor reads only"), "{body}");
+    assert_eq!(retired.status(), axum::http::StatusCode::NOT_FOUND, "{}", retired.status());
+
+    let (status, v) = cookie_call(
+        &hub,
+        &auditor,
+        "kg_ontology_publish",
+        json!({ "kind": "class", "name": "AuditorClass" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["reason_code"], "role_read_only", "{v}");
 
     assert_eq!(counts(&hub), before, "nothing was written");
 }
@@ -1683,6 +1922,71 @@ async fn cookie_agent_token_issue_and_rotate_validated_before_a_revocation_are_r
     let resp = hub.send(req).await;
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     assert_eq!(count(&hub, "agent_tokens"), 2);
+}
+
+/// A cookie-authenticated `agent_token_revoke` re-checks its session inside
+/// the committing transaction, as issue and rotate do: one whose session was
+/// revoked first, or that carries no session at all, ends no token.
+#[tokio::test]
+async fn cookie_agent_token_revoke_needs_a_live_session_at_commit() {
+    let hub = TestHub::new(config());
+    let caller_of = |s: &UiSession| {
+        let id = ua_server::auth::AuthIdentity {
+            label: s.label.clone(),
+            kind: ua_core::ActorKind::Human,
+            verified: true,
+            grant: None,
+            org_id: s.org_id.clone(),
+            principal: Some((ua_core::PrincipalKind::User, s.user_id.clone())),
+            hub_bearer: false,
+            oauth_grant_id: None,
+            oauth_client_id: None,
+            transport: ua_server::uds::Transport::Tcp,
+        };
+        ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http)
+    };
+    exec(
+        &hub,
+        "INSERT INTO agent_tokens (agent_label, token_hash, issued_at) VALUES \
+         ('builder-1', 'hash-one', 't0'), ('builder-1', 'hash-two', 't0')",
+    );
+    let first: i64 = one(&hub, "SELECT id FROM agent_tokens WHERE token_hash = 'hash-one'");
+    let args = serde_json::json!({ "token_id": first });
+    let statuses = || {
+        one::<String>(&hub, "SELECT group_concat(status) FROM (SELECT status FROM agent_tokens ORDER BY id)")
+    };
+    let events = || one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.token.revoked'");
+
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let who = caller_of(&sess);
+    let no_fence =
+        hub.state.registry.call(&hub.state.hub, &who, "agent_token_revoke", args.clone()).await.unwrap_err();
+    assert_eq!(no_fence.code(), "unauthenticated", "{no_fence:?}");
+    revoke(&hub, false);
+    let stale = ua_tools::people::scope_ui_session(
+        Some(sess.fence()),
+        hub.state.registry.call(&hub.state.hub, &who, "agent_token_revoke", args.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code(), "unauthenticated", "{stale:?}");
+    assert_eq!((statuses(), events()), ("active,active".to_string(), 0));
+
+    // A live session revokes it over HTTP, and only it.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/tools/agent_token_revoke")
+        .header(header::HOST, "127.0.0.1:8765")
+        .header(header::COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(args.to_string()))
+        .unwrap();
+    assert_eq!(hub.send(req).await.status(), axum::http::StatusCode::OK);
+    assert_eq!((statuses(), events()), ("revoked,active".to_string(), 1));
 }
 
 /// Regression for #2909 (CTO c521, part 2): `record_consent` binds new OAuth
@@ -2667,5 +2971,319 @@ async fn localhost_and_https_origins_preserve_passkey_enrollment_flow() {
         assert_eq!(reg_resp.status(), 200, "{public_url}");
         let v = json_body(reg_resp).await;
         assert_eq!(v["options"]["publicKey"]["rp"]["id"], expected_rp_id, "{public_url}: {v}");
+    }
+}
+
+/// Starting from the exact `config.toml` that `ua init` generates (without
+/// hand-setting `[profiles]`), both with and without a configured starter
+/// `policy.yaml` file (the live setup), a real Control Center cookie session
+/// with `enforce_profile` on reaches Start, Assign, Message, Send back, and
+/// Accept; an existing install still configured with `operator` is refused on
+/// those actions and surfaces the missing capabilities in `/api/session`.
+#[tokio::test]
+async fn init_generated_config_owner_cookie_session_reaches_control_center_actions_and_operator_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("init-workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    async fn run_once(
+        hub: &TestHub,
+        headers: &[(&str, &str)],
+        tid: i64,
+        args: &serde_json::Value,
+        expected_gen: i64,
+    ) -> String {
+        let parked = hub.send(post_json("/api/tools/dispatch_task", args, headers)).await;
+        assert_eq!(parked.status(), 202);
+        let aid = json_body(parked).await["approval_id"].as_i64().unwrap();
+
+        let approved = hub
+            .send(post_json(
+                "/api/action/approval",
+                &json!({ "id": aid, "decision": "approve", "reason": "owner start" }),
+                headers,
+            ))
+            .await;
+        assert_eq!(approved.status(), 200);
+
+        let launched = hub.send(post_json("/api/tools/dispatch_task", args, headers)).await;
+        assert_eq!(launched.status(), 200);
+        let run_id = json_body(launched).await["run_id"].as_str().unwrap().to_string();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state: (String, Option<String>, i64) = hub
+                .state
+                .hub
+                .db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT status, waiting_review_run_id, review_generation FROM tasks WHERE id = ?1",
+                        rusqlite::params![tid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?)
+                })
+                .unwrap();
+            if state.0 == "waiting_review"
+                && state.1.as_deref() == Some(run_id.as_str())
+                && state.2 == expected_gen
+            {
+                return run_id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for review_on_finish run {run_id}: last state={state:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    let starter_policy = concat!(
+        "version: 1\n",
+        "enabled: true\n",
+        "default_action: allow\n",
+        "rules:\n",
+        "  - name: approve-task-delete\n",
+        "    type: tool\n",
+        "    tool: \"task_delete\"\n",
+        "    action: require_approval\n",
+    );
+
+    let mut last_init_toml = String::new();
+    let mut last_home = std::path::PathBuf::new();
+    for with_policy in [false, true] {
+        let home = dir.path().join(if with_policy { "init-home-policy" } else { "init-home" });
+        std::fs::create_dir_all(&home).unwrap();
+        let policy_path = with_policy.then(|| {
+            let p = home.join("policy.yaml");
+            std::fs::write(&p, starter_policy).unwrap();
+            p
+        });
+
+        let init_toml = ua_core::config::render_init_toml(
+            &home,
+            &workspace,
+            "operator",
+            Some("builder-1"),
+            policy_path.as_deref(),
+        );
+        let cfg_path = home.join("config.toml");
+        std::fs::write(&cfg_path, &init_toml).unwrap();
+        last_init_toml = init_toml;
+        last_home = home;
+
+        let mut cfg = ua_core::Config::load_from(&cfg_path).unwrap();
+        assert_eq!(
+            cfg.explicit_profile("operator"),
+            Some(ua_core::Profile::Coordinator),
+            "with_policy={with_policy}: ua init must assign coordinator to the hub owner"
+        );
+        assert_eq!(
+            cfg.explicit_profile("builder-1"),
+            Some(ua_core::Profile::Developer),
+            "with_policy={with_policy}: ua init must keep the starter agent on developer"
+        );
+        assert_eq!(cfg.policy_file.is_some(), with_policy);
+        cfg.public_url = Some("http://127.0.0.1:8765".into());
+        cfg.ui_cookie_secure = false;
+        cfg.approval_owner_dispatch_self_approve_enabled = true;
+        cfg.harnesses.insert(
+            "echo".into(),
+            ua_core::config::HarnessConfig {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                timeout_s: 20,
+                ..ua_core::config::HarnessConfig::default()
+            },
+        );
+
+        let hub = TestHub::new(cfg);
+        let cookie = hub.sign_in("operator").await;
+        let sess = json_body(hub.send(get("/api/session", Some(&cookie), None)).await).await;
+        assert_eq!(sess["auth"], "cookie", "with_policy={with_policy}: {sess}");
+        assert_eq!(sess["hub_owner"], true, "with_policy={with_policy}: {sess}");
+        assert_eq!(sess["profile"], "coordinator", "with_policy={with_policy}: {sess}");
+        assert_eq!(sess["enforce_profile"], true, "with_policy={with_policy}: {sess}");
+        for cap in [
+            "dispatch_task",
+            "dispatch_cancel",
+            "task_add",
+            "task_update",
+            "message_send",
+            "task_review_accept",
+            "task_review_send_back",
+        ] {
+            assert_eq!(
+                sess["ui_capabilities"][cap], true,
+                "with_policy={with_policy}: coordinator must advertise {cap}: {sess}"
+            );
+        }
+        let csrf = sess["csrf_token"].as_str().unwrap().to_string();
+        let headers = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+
+        // Assign (task_add + task_update)
+        let created = hub
+            .send(post_json(
+                "/api/tools/task_add",
+                &json!({ "title": "Init owner control center check" }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(created.status(), 200, "with_policy={with_policy}");
+        let tid = json_body(created).await["id"].as_i64().unwrap();
+
+        let assigned = hub
+            .send(post_json(
+                "/api/tools/task_update",
+                &json!({ "id": tid, "next_owner": "builder-1" }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(assigned.status(), 200, "with_policy={with_policy}");
+
+        // Message (message_send)
+        let messaged = hub
+            .send(post_json(
+                "/api/tools/message_send",
+                &json!({
+                    "act": "request",
+                    "to_agent": "builder-1",
+                    "body": "Checking Control Center message path.",
+                }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(messaged.status(), 200, "with_policy={with_policy}");
+
+        // Start (dispatch_task + self-approve + launch with review_on_finish)
+        hub.state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET worktree_path = ?1 WHERE id = ?2",
+                    rusqlite::params![workspace.display().to_string(), tid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let start_args = json!({
+            "task_id": tid,
+            "agent": "builder-1",
+            "harness": "echo",
+            "review_on_finish": true,
+        });
+
+        let run1 = run_once(&hub, &headers, tid, &start_args, 1).await;
+
+        // Send back (coordination_manage: task_review_send_back)
+        let sent_back = hub
+            .send(post_json(
+                "/api/tools/coordination_manage",
+                &json!({
+                    "action": "task_review_send_back",
+                    "params": {
+                        "task_id": tid,
+                        "run_id": run1,
+                        "review_generation": 1,
+                        "note": "Please verify one more detail.",
+                    },
+                }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(sent_back.status(), 200, "with_policy={with_policy}");
+        let sb_body = json_body(sent_back).await;
+        assert_eq!(sb_body["status"], "open", "{sb_body}");
+        assert_eq!(sb_body["review_generation"], 2, "{sb_body}");
+
+        // Second run + Accept (coordination_manage: task_review_accept)
+        let run2 = run_once(&hub, &headers, tid, &start_args, 3).await;
+        let accepted = hub
+            .send(post_json(
+                "/api/tools/coordination_manage",
+                &json!({
+                    "action": "task_review_accept",
+                    "params": {
+                        "task_id": tid,
+                        "run_id": run2,
+                        "review_generation": 3,
+                    },
+                }),
+                &headers,
+            ))
+            .await;
+        assert_eq!(accepted.status(), 200, "with_policy={with_policy}");
+        let acc_body = json_body(accepted).await;
+        assert_eq!(acc_body["status"], "done", "{acc_body}");
+        assert_eq!(acc_body["review_generation"], 4, "{acc_body}");
+    }
+
+    // Existing install still on `[profiles] operator = "operator"` (with policy_file
+    // configured): not rewritten, `/api/session` advertises the narrower capability
+    // map so the UI can warn before the click, and the backend refuses each
+    // restricted action with 403.
+    let op_home = dir.path().join("legacy-operator-home");
+    std::fs::create_dir_all(&op_home).unwrap();
+    std::fs::write(op_home.join("policy.yaml"), starter_policy).unwrap();
+    let op_toml = last_init_toml
+        .replace(&last_home.display().to_string(), &op_home.display().to_string())
+        .replace("\"operator\" = \"coordinator\"", "\"operator\" = \"operator\"");
+    let op_cfg_path = op_home.join("config.toml");
+    std::fs::write(&op_cfg_path, &op_toml).unwrap();
+
+    let mut op_cfg = ua_core::Config::load_from(&op_cfg_path).unwrap();
+    assert_eq!(op_cfg.explicit_profile("operator"), Some(ua_core::Profile::Operator));
+    op_cfg.public_url = Some("http://127.0.0.1:8765".into());
+    op_cfg.ui_cookie_secure = false;
+
+    let op_hub = TestHub::new(op_cfg);
+    let op_cookie = op_hub.sign_in("operator").await;
+    let op_sess = json_body(op_hub.send(get("/api/session", Some(&op_cookie), None)).await).await;
+    assert_eq!(op_sess["profile"], "operator", "{op_sess}");
+    assert_eq!(op_sess["enforce_profile"], true, "{op_sess}");
+    assert_eq!(op_sess["ui_capabilities"]["dispatch_cancel"], true, "{op_sess}");
+    for missing in [
+        "dispatch_task",
+        "task_add",
+        "task_update",
+        "message_send",
+        "task_review_accept",
+        "task_review_send_back",
+    ] {
+        assert_eq!(op_sess["ui_capabilities"][missing], false, "operator must lack {missing}: {op_sess}");
+    }
+    let op_csrf = op_sess["csrf_token"].as_str().unwrap().to_string();
+    let op_headers = [("cookie", op_cookie.as_str()), ("x-csrf-token", op_csrf.as_str())];
+
+    for (path, body) in [
+        ("/api/tools/dispatch_task", json!({ "task_id": 1, "agent": "builder-1", "harness": "echo" })),
+        ("/api/tools/task_add", json!({ "title": "Refused under operator" })),
+        ("/api/tools/task_update", json!({ "id": 1, "next_owner": "builder-1" })),
+        ("/api/tools/message_send", json!({ "act": "request", "to_agent": "builder-1", "body": "hi" })),
+        (
+            "/api/tools/coordination_manage",
+            json!({
+                "action": "task_review_accept",
+                "params": { "task_id": 1, "run_id": "run-1", "review_generation": 1 },
+            }),
+        ),
+        (
+            "/api/tools/coordination_manage",
+            json!({
+                "action": "task_review_send_back",
+                "params": {
+                    "task_id": 1,
+                    "run_id": "run-1",
+                    "review_generation": 1,
+                    "note": "feedback",
+                },
+            }),
+        ),
+    ] {
+        let resp = op_hub.send(post_json(path, &body, &op_headers)).await;
+        assert_eq!(resp.status(), 403, "{path} ({body}) must be refused 403 under operator");
+        let err = json_body(resp).await;
+        assert_eq!(err["error"], "denied", "{path}: {err}");
     }
 }

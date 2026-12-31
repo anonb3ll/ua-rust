@@ -385,7 +385,7 @@ pub fn hash_stdio_binary(command: &str) -> UaResult<String> {
 /// Async wrapper around [`hash_stdio_binary`] so multi-megabyte executables are
 /// never hashed on a Tokio worker thread or under a SQLite write lock.
 pub async fn hash_stdio_binary_async(command: String) -> UaResult<String> {
-    tokio::task::spawn_blocking(move || hash_stdio_binary(&command))
+    ua_store::hold::spawn_blocking(move || hash_stdio_binary(&command))
         .await
         .map_err(|_| UaError::internal("stdio binary hash task failed"))?
 }

@@ -847,6 +847,542 @@ async fn the_contract_block_is_the_work_order_on_every_dispatch_path() {
     assert_eq!(reason(&e), "contract_mismatch");
 }
 
+#[tokio::test]
+async fn work_proposal_goal_and_planned_run_lifecycle_and_validation() {
+    let h = H::new();
+    let base_pr = || {
+        json!({
+            "agent": "builder-1",
+            "node": NODE,
+            "backend": "AGY",
+            "cwd": "/srv/work//repo/",
+            "timeout_s": 180,
+        })
+    };
+
+    // Goal bounds: 2001 chars refused; 2000 chars accepted.
+    let too_long_goal = "g".repeat(2001);
+    let e = h
+        .act_err(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Goal too long", "goal": too_long_goal, "items": [{ "title": "One" }] }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+
+    // planned_run validation matches dispatch_task's own argument rules.
+    for (label, bad_pr) in [
+        ("blank agent", json!({ "agent": " ", "node": NODE, "backend": "agy", "cwd": "/srv/work" })),
+        (
+            "bad node",
+            json!({ "agent": "builder-1", "node": "bad node!", "backend": "agy", "cwd": "/srv/work" }),
+        ),
+        (
+            "unknown backend",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "bogus", "cwd": "/srv/work" }),
+        ),
+        (
+            "acceptance backend",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "acceptance", "cwd": "/srv/work" }),
+        ),
+        (
+            "command backend",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "command", "cwd": "/srv/work" }),
+        ),
+        ("relative cwd", json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "srv/work" })),
+        ("tilde cwd", json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "~/work" })),
+        ("dotdot cwd", json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/../etc" })),
+        ("dot cwd", json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/./work" })),
+        (
+            "control char cwd",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/work\x07" }),
+        ),
+        (
+            "timeout 0",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/work", "timeout_s": 0 }),
+        ),
+        (
+            "timeout > 21600",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/work", "timeout_s": 21601 }),
+        ),
+        (
+            "unknown field",
+            json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/work", "extra": 1 }),
+        ),
+    ] {
+        let e = h
+            .act_err(
+                &lead(),
+                "work_proposal_file",
+                json!({ "title": "Bad", "items": [{ "title": "One", "planned_run": bad_pr }] }),
+            )
+            .await;
+        assert_eq!(e.code(), "invalid_argument", "{label}: {e:?}");
+    }
+
+    // Valid proposal with 2000-char goal and 3 items:
+    // 0: explicit planned_run (normalized backend + cwd)
+    // 1: planned_run with default timeout_s (edited on approval)
+    // 2: planned_run cleared on approval
+    let max_goal = "g".repeat(2000);
+    let filed = h
+        .act_ok(
+            &lead(),
+            "work_proposal_file",
+            json!({
+                "title": "Planned batch",
+                "goal": max_goal,
+                "items": [
+                    { "title": "Audit web", "notes": "List files.", "planned_run": base_pr() },
+                    { "title": "Patch docs", "notes": "Update docs.", "planned_run": {
+                        "agent": "builder-1", "node": NODE, "backend": "codex", "cwd": "/srv/work/old"
+                    } },
+                    { "title": "Manual check", "notes": "Check by hand.", "planned_run": {
+                        "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/work/tmp", "timeout_s": 21600
+                    } },
+                ],
+            }),
+        )
+        .await;
+    let pid = filed["proposal"]["id"].as_str().unwrap().to_string();
+    assert_eq!(filed["proposal"]["goal"], max_goal);
+    assert_eq!(
+        filed["proposal"]["items"][0]["planned_run"],
+        json!({ "agent": "builder-1", "node": NODE, "backend": "agy", "cwd": "/srv/work/repo", "timeout_s": 180 })
+    );
+    assert_eq!(filed["proposal"]["items"][1]["planned_run"]["timeout_s"], json!(3600));
+    assert_eq!(filed["proposal"]["items"][2]["planned_run"]["timeout_s"], json!(21600));
+
+    // Goal is returned on list and get, and never leaked into the ledger.
+    let listed = h.act_ok(&lead(), "work_proposal_list", json!({ "status": "pending" })).await;
+    assert_eq!(listed["proposals"][0]["goal"], max_goal);
+    let fetched = h.act_ok(&lead(), "work_proposal_get", json!({ "proposal_id": pid })).await;
+    assert_eq!(fetched["proposal"]["goal"], max_goal);
+    let ledger_goal_hits = h.scalar("SELECT COUNT(*) FROM event_log WHERE payload LIKE '%gggggggggg%'");
+    assert_eq!(ledger_goal_hits, json!(0), "goal must not be written into ledger payloads");
+
+    // Digest includes planned_run: same item without planned_run has a different digest.
+    let no_pr = h
+        .act_ok(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Plain", "items": [{ "title": "Audit web", "notes": "List files." }] }),
+        )
+        .await;
+    assert_ne!(
+        filed["proposal"]["items"][0]["contract_digest"], no_pr["proposal"]["items"][0]["contract_digest"],
+        "planned_run must be included in contract_digest"
+    );
+
+    // Passing both planned_run and clear_planned_run=true on edit is refused.
+    let e = h
+        .act_err(
+            &human(),
+            "work_proposal_decide",
+            json!({
+                "proposal_id": pid,
+                "decisions": [{
+                    "index": 1,
+                    "approve": true,
+                    "edits": { "planned_run": base_pr(), "clear_planned_run": true }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+
+    let orig_d1 = filed["proposal"]["items"][1]["filed_digest"].as_str().unwrap().to_string();
+    let orig_d2 = filed["proposal"]["items"][2]["filed_digest"].as_str().unwrap().to_string();
+
+    // Approve all three: item 0 unchanged, item 1 edits planned_run, item 2 clears planned_run.
+    let decided = h
+        .act_ok(
+            &human(),
+            "work_proposal_decide",
+            json!({
+                "proposal_id": pid,
+                "decisions": [
+                    { "index": 0, "approve": true },
+                    { "index": 1, "approve": true, "edits": {
+                        "planned_run": {
+                            "agent": "lead-1",
+                            "node": "node-b",
+                            "backend": "claude",
+                            "cwd": "/srv/work/new",
+                            "timeout_s": 600
+                        }
+                    } },
+                    { "index": 2, "approve": true, "edits": { "clear_planned_run": true } },
+                ]
+            }),
+        )
+        .await;
+    let items = decided["proposal"]["items"].as_array().unwrap();
+    let t0 = items[0]["task_id"].as_i64().unwrap();
+    let t1 = items[1]["task_id"].as_i64().unwrap();
+    let t2 = items[2]["task_id"].as_i64().unwrap();
+
+    // Item 0: atomic next_owner + worktree_path, no claim, no dispatch.
+    assert_eq!(h.scalar(&format!("SELECT next_owner FROM tasks WHERE id = {t0}")), "builder-1");
+    assert_eq!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {t0}")), "/srv/work/repo");
+    assert_eq!(h.scalar(&format!("SELECT claimed_by FROM tasks WHERE id = {t0}")), Value::Null);
+    assert_eq!(h.scalar(&format!("SELECT status FROM tasks WHERE id = {t0}")), "open");
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM dispatch_runs"), json!(0));
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM node_dispatch"), json!(0));
+
+    // Item 1: edit re-froze digest, kept filed_digest, wrote edited next_owner + worktree_path.
+    assert_eq!(items[1]["edited"], true);
+    assert_eq!(items[1]["filed_digest"], orig_d1);
+    assert_ne!(items[1]["contract_digest"], orig_d1);
+    assert_eq!(items[1]["planned_run"]["agent"], "lead-1");
+    assert_eq!(items[1]["planned_run"]["cwd"], "/srv/work/new");
+    assert_eq!(h.scalar(&format!("SELECT next_owner FROM tasks WHERE id = {t1}")), "lead-1");
+    assert_eq!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {t1}")), "/srv/work/new");
+
+    // Item 2: cleared planned_run re-froze digest, kept filed_digest, left task fields null.
+    assert_eq!(items[2]["edited"], true);
+    assert_eq!(items[2]["filed_digest"], orig_d2);
+    assert_ne!(items[2]["contract_digest"], orig_d2);
+    assert_eq!(items[2]["planned_run"], Value::Null);
+    assert_eq!(h.scalar(&format!("SELECT next_owner FROM tasks WHERE id = {t2}")), Value::Null);
+    assert_eq!(h.scalar(&format!("SELECT worktree_path FROM tasks WHERE id = {t2}")), Value::Null);
+
+    // Contract check passes on untouched planned-run task and fails closed if planned_run_json is tampered.
+    let claimed = h.ok(&builder(), "task_claim", json!({ "id": t0 })).await;
+    assert_eq!(claimed["claimed"], true);
+    h.sql(&format!(
+        "UPDATE work_proposal_items SET planned_run_json = \
+         '{{\"agent\":\"builder-1\",\"backend\":\"agy\",\"cwd\":\"/srv/work/tampered\",\"node\":\"node-a\",\"timeout_s\":180}}' \
+         WHERE proposal_id = '{pid}' AND idx = 1"
+    ));
+    let e = h.err(&lead(), "task_claim", json!({ "id": t1 })).await;
+    assert_eq!(reason(&e), "contract_mismatch");
+}
+
+#[tokio::test]
+async fn stored_old_item_without_planned_run_keeps_exact_contract_digest() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let db_path = home.join("ua.db");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // 1. Open a real SQLite DB with every schema part BEFORE `governance.v6.proposal_planned_run`.
+    let pre_parts: Vec<_> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != ua_tools::families::governance::PROPOSAL_PLANNED_RUN_PART.name)
+        .collect();
+    let pre_db = ua_store::Db::open(&db_path, &pre_parts).unwrap();
+
+    let title = "Pin legacy actions";
+    let notes = "Pin every GitHub action to a full SHA.";
+    let scope_json = r#"{"files":[".github/ci.yml"],"repo":"owner/repo"}"#;
+    let legacy_canonical = format!(
+        r#"{{"notes":{},"scope":{scope_json},"title":{}}}"#,
+        serde_json::to_string(notes).unwrap(),
+        serde_json::to_string(title).unwrap()
+    );
+    let legacy_digest = hex::encode(Sha256::digest(legacy_canonical.as_bytes()));
+    let pid = "wp_0123456789ab";
+    let task_notes = format!(
+        "{notes}\n\n[proposal: {pid}#0]\n[contract: {legacy_digest}]\n[scope: {scope_json}]\n\
+         [reporting: final_only]\n[end contract]"
+    );
+
+    let legacy_task_id: i64 = pre_db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (title, notes, priority, status, project, domain, lane, org_id, \
+                 created_at, updated_at, untrusted) \
+                 VALUES (?1, ?2, 'high', 'open', 'default', 'general', 'default', 'default', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0)",
+                rusqlite::params![title, task_notes],
+            )?;
+            let tid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO work_proposals (org_id, id, title, proposer, status, reporting_mode, \
+                 created_at, updated_at) VALUES ('default', ?1, 'Legacy batch', 'lead-1', 'approved', \
+                 'final_only', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![pid],
+            )?;
+            tx.execute(
+                "INSERT INTO work_proposal_items (org_id, proposal_id, idx, title, notes, scope_json, \
+                 priority, status, filed_digest, contract_digest, edited, decided_by, decided_at, task_id) \
+                 VALUES ('default', ?1, 0, ?2, ?3, ?4, 'high', 'approved', ?5, ?5, 0, 'operator', \
+                 '2026-01-01T00:01:00Z', ?6)",
+                rusqlite::params![pid, title, notes, scope_json, legacy_digest, tid],
+            )?;
+            Ok(tid)
+        })
+        .unwrap();
+    drop(pre_db);
+
+    // 2. Reopen the exact same SQLite DB through Hub::open (applying `governance.v6.proposal_planned_run`).
+    let mut cfg = Config::for_home(&home);
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::open(cfg).unwrap();
+    let reg = builtin_registry();
+
+    // Stored old item keeps its exact digest byte-for-byte, null goal/planned_run, and passes check_contract.
+    let got = reg
+        .call(
+            &hub,
+            &lead(),
+            "coordination_manage",
+            json!({ "action": "work_proposal_get", "params": { "proposal_id": pid } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got["proposal"]["goal"], Value::Null);
+    assert_eq!(got["proposal"]["items"][0]["planned_run"], Value::Null);
+    assert_eq!(got["proposal"]["items"][0]["contract_digest"], legacy_digest);
+
+    let claimed = reg.call(&hub, &builder(), "task_claim", json!({ "id": legacy_task_id })).await.unwrap();
+    assert_eq!(claimed["claimed"], true);
+
+    // A newly filed item without planned_run hashes to the exact same byte-for-byte digest.
+    let fresh = reg
+        .call(
+            &hub,
+            &lead(),
+            "coordination_manage",
+            json!({
+                "action": "work_proposal_file",
+                "params": {
+                    "title": "Fresh batch",
+                    "items": [{
+                        "title": title,
+                        "notes": notes,
+                        "scope": { "repo": "owner/repo", "files": [".github/ci.yml"] },
+                        "priority": "high"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh["proposal"]["items"][0]["contract_digest"], legacy_digest);
+}
+
+#[tokio::test]
+async fn planned_run_refuses_contract_block_exceeding_node_prompt_limit() {
+    let h = H::new();
+    h.register_node().await;
+
+    let pr = json!({
+        "agent": "builder-1",
+        "node": NODE,
+        "backend": "codex",
+        "cwd": "/srv/work/repo",
+        "timeout_s": 180,
+    });
+    let pr_canonical =
+        r#"{"agent":"builder-1","backend":"codex","cwd":"/srv/work/repo","node":"node-a","timeout_s":180}"#;
+    let scope_canonical = r#"{"files":[],"repo":null}"#;
+    // Exact composed markers length for idx=0, 15-char proposal id, 64-char sha256 digest, final_only:
+    let sample_markers = format!(
+        "[proposal: wp_000000000000#0]\n[contract: {}]\n[scope: {scope_canonical}]\n\
+         [planned_run: {pr_canonical}]\n[reporting: final_only]\n[end contract]",
+        "0".repeat(64)
+    );
+    let max_fit_notes_chars = 8000 - 2 - sample_markers.chars().count();
+
+    // 8001 chars -> refused at filing (ASCII and multi-byte UTF-8).
+    let over_ascii = "a".repeat(max_fit_notes_chars + 1);
+    let e = h
+        .act_err(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Over ASCII", "items": [{ "title": "Fit", "notes": over_ascii, "planned_run": pr }] }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+    assert!(e.to_string().contains("8000"), "{e}");
+
+    let over_utf8 = "é".repeat(max_fit_notes_chars + 1);
+    let e = h
+        .act_err(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Over UTF-8", "items": [{ "title": "Fit", "notes": over_utf8, "planned_run": pr }] }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+
+    // Exactly 8000 chars (UTF-8) -> accepted at filing, approved, and node_prompt keeps [end contract] uncut!
+    let exact_utf8 = "é".repeat(max_fit_notes_chars);
+    let filed = h
+        .act_ok(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Exact 8000", "items": [{ "title": "Fit", "notes": exact_utf8, "planned_run": pr }] }),
+        )
+        .await;
+    let pid = filed["proposal"]["id"].as_str().unwrap().to_string();
+
+    // Editing notes to 8001 chars on approval is refused.
+    let e = h
+        .act_err(
+            &human(),
+            "work_proposal_decide",
+            json!({
+                "proposal_id": pid,
+                "decisions": [{
+                    "index": 0,
+                    "approve": true,
+                    "edits": { "notes": "é".repeat(max_fit_notes_chars + 1) }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+
+    // Approving the exact 8000-char item succeeds and node_prompt keeps [end contract] uncut.
+    let decided = h
+        .act_ok(
+            &human(),
+            "work_proposal_decide",
+            json!({ "proposal_id": pid, "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await;
+    let task_id = decided["proposal"]["items"][0]["task_id"].as_i64().unwrap();
+    let stored_notes = h.scalar(&format!("SELECT notes FROM tasks WHERE id = {task_id}"));
+    assert_eq!(stored_notes.as_str().unwrap().chars().count(), 8000);
+
+    let routed = h
+        .gated(
+            &builder(),
+            "dispatch_task",
+            json!({ "task_id": task_id, "agent": "builder-1", "node": NODE, "backend": "codex" }),
+        )
+        .await;
+    let item_id = routed["item_id"].as_str().unwrap();
+    let node_prompt = h.scalar(&format!("SELECT prompt FROM node_dispatch WHERE id = '{item_id}'"));
+    assert!(
+        node_prompt.as_str().unwrap().contains("[end contract]"),
+        "8000-char contract block must survive node_prompt without cutting [end contract]"
+    );
+
+    // An item filed WITHOUT a planned_run may carry 7950-char notes, but adding a planned_run on edit
+    // that pushes the composed contract block past 8000 chars is refused.
+    let plain = h
+        .act_ok(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Long plain", "items": [{ "title": "Long", "notes": "x".repeat(7950) }] }),
+        )
+        .await;
+    let plain_pid = plain["proposal"]["id"].as_str().unwrap().to_string();
+    let e = h
+        .act_err(
+            &human(),
+            "work_proposal_decide",
+            json!({
+                "proposal_id": plain_pid,
+                "decisions": [{
+                    "index": 0,
+                    "approve": true,
+                    "edits": { "planned_run": pr }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+}
+
+#[tokio::test]
+async fn work_proposal_decide_refuses_agent_spoofed_approver_and_other_org() {
+    let h = H::new();
+    h.sql(
+        "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at)
+         VALUES ('org-b', 'b', 'Org B', 'active', '[\"developer\",\"coordinator\"]', '2026-01-01T00:00:00Z');",
+    );
+    let pr = json!({
+        "agent": "builder-1",
+        "node": NODE,
+        "backend": "agy",
+        "cwd": "/srv/work/repo",
+        "timeout_s": 120,
+    });
+    let filed = h
+        .act_ok(
+            &lead(),
+            "work_proposal_file",
+            json!({ "title": "Guarded plan", "goal": "Verify authority", "items": [{ "title": "Task", "planned_run": pr }] }),
+        )
+        .await;
+    let pid = filed["proposal"]["id"].as_str().unwrap().to_string();
+
+    // 1. Agent caller (even spoofing approver="operator") is refused.
+    let e = h
+        .act_err(
+            &lead(),
+            "work_proposal_decide",
+            json!({ "proposal_id": pid, "approver": "operator", "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await;
+    assert_eq!(reason(&e), "human_required");
+
+    // 2. Human caller naming a different approver is refused.
+    let e = h
+        .act_err(
+            &human(),
+            "work_proposal_decide",
+            json!({ "proposal_id": pid, "approver": "other-human", "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await;
+    assert_eq!(e.code(), "invalid_argument");
+
+    // 3. Another organization's caller (both ActorKind::Person and ActorKind::Human in org-b) is refused.
+    let org_b_person = Caller {
+        kind: ActorKind::Person,
+        org_id: "org-b".into(),
+        profile: Profile::Coordinator,
+        enforce_profile: false,
+        ..caller("b-owner", ActorKind::Person)
+    };
+    let e = h
+        .act_err(
+            &org_b_person,
+            "work_proposal_decide",
+            json!({ "proposal_id": pid, "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await;
+    assert_eq!(reason(&e), "human_required");
+
+    let org_b_human = Caller { org_id: "org-b".into(), ..human() };
+    let e = h
+        .act_err(
+            &org_b_human,
+            "work_proposal_decide",
+            json!({ "proposal_id": pid, "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await;
+    assert_eq!(reason(&e), "org_mismatch");
+
+    // Default-org human cannot decide an org-b proposal either (tenant isolation -> not_found).
+    let org_b_agent = Caller { org_id: "org-b".into(), ..lead() };
+    let b_filed = h
+        .act_ok(
+            &org_b_agent,
+            "work_proposal_file",
+            json!({ "title": "Org B plan", "items": [{ "title": "B task", "planned_run": pr }] }),
+        )
+        .await;
+    let b_pid = b_filed["proposal"]["id"].as_str().unwrap().to_string();
+    let e = h
+        .act_err(
+            &human(),
+            "work_proposal_decide",
+            json!({ "proposal_id": b_pid, "decisions": [{ "index": 0, "approve": true }] }),
+        )
+        .await;
+    assert_eq!(e.code(), "not_found");
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM tasks"), json!(0));
+}
+
 // --- project repo bindings ------------------------------------------------------
 
 #[tokio::test]

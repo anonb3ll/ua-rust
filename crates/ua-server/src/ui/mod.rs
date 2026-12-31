@@ -1,43 +1,29 @@
-//! Server-rendered Control Center at `/ui`.
+//! Control Center web UI at `/ui`.
 //!
-//! Pages are askama templates (`templates/ui/`), interactivity is htmx, and
-//! the static files are embedded with memory-serve. Every read and write goes
-//! through [`ua_tools::Registry::call`] with the request's caller (transport
-//! `ui`), so profiles, policy, the approval gate and the ledger apply exactly
-//! as they do for MCP.
+//! All screens are served by the React Control Center at `/ui/app` ([`spa`]),
+//! whose static bundle under `static/app/` is embedded in release builds with
+//! `memory-serve`. Legacy classic `/ui/*` routes redirect to their `/ui/app/*`
+//! equivalents so existing bookmarks, notifications, and open tabs keep
+//! working.
 //!
-//! State-changing requests need the CSRF token ([`csrf`]). Actions answer
-//! with `303 See Other` back to the page plus a fixed flash code; a refused
-//! action re-renders the page with the error and the refusal's status.
+//! The `/ui` router stays behind [`csrf::protect`] so security headers (CSP,
+//! `nosniff`, `DENY`, `Referrer-Policy`) and CSRF checks remain active on `/ui`.
 
 pub mod csrf;
 
-mod computations;
-mod coord;
-mod costs;
-mod kg;
-mod runs;
 mod spa;
 
-use std::collections::HashMap;
-
-use askama::Template;
-use askama_web::WebTemplate;
 use axum::Router;
-use axum::extract::{FromRequestParts, Path, Query};
+use axum::extract::Path;
 use axum::http::header::{HeaderMap, HeaderName};
-use axum::http::request::Parts;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use serde_json::{Map, Value, json};
-use ua_core::identity::Transport;
-use ua_core::{ActorKind, Caller, UaError, UaResult};
 
 use crate::AppState;
-use crate::auth::{AuthIdentity, caller_for, session_key};
 
-/// Every `/ui` route, with the CSRF middleware and the embedded assets.
+/// Every `/ui` route, with the CSRF/security-headers middleware and embedded assets.
 pub fn routes(state: AppState) -> Router<AppState> {
     let assets = memory_serve::load!().index_file(None).into_router();
     Router::new()
@@ -53,24 +39,20 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/plans", get(redirect_plans))
         .route("/ui/plans/{id}", get(redirect_plan_detail))
         .route("/ui/delegations/{id}", get(redirect_delegation_detail))
-        .route("/ui/agents", get(coord::agents))
-        .route("/ui/messages", get(coord::messages))
-        .route("/ui/runs", get(runs::runs))
-        .route("/ui/runs/{id}", get(runs::run))
-        .route("/ui/routines", get(runs::routines))
-        .route("/ui/costs", get(costs::page))
+        .route("/ui/agents", get(redirect_agents))
+        .route("/ui/messages", get(redirect_messages))
+        .route("/ui/runs", get(redirect_runs))
+        .route("/ui/runs/{id}", get(redirect_run_detail))
+        .route("/ui/routines", get(redirect_routines))
+        .route("/ui/costs", get(redirect_costs))
         .route("/ui/memory", get(redirect_memory))
         .route("/ui/memory/{id}", get(redirect_memory_note))
-        .route("/ui/kg", get(kg::index))
-        .route("/ui/kg/entities/{id}", get(kg::entity))
-        .route("/ui/kg/review", get(kg::review))
-        .route("/ui/kg/review/facts/{id}", post(kg::review_fact))
-        .route("/ui/kg/review/merges", post(kg::review_merge))
-        .route("/ui/kg/review/ontology/publish", post(kg::publish_ontology))
-        .route("/ui/kg/graph", get(kg::graph))
-        .route("/ui/computations", get(computations::index))
-        .route("/ui/computations/{id}", get(computations::detail))
-        .route("/ui/computations/{id}/verify", post(computations::verify))
+        .route("/ui/kg", get(redirect_kg))
+        .route("/ui/kg/entities/{id}", get(redirect_kg_entity))
+        .route("/ui/kg/review", get(redirect_kg_review))
+        .route("/ui/kg/graph", get(redirect_kg_graph))
+        .route("/ui/computations", get(redirect_computations))
+        .route("/ui/computations/{id}", get(redirect_computation_detail))
         .route("/ui/activity", get(redirect_activity))
         .nest("/ui/static", assets)
         .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
@@ -78,12 +60,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 /// Redirect a retired classic `/ui` route to its React `/ui/app` view.
 ///
-/// Classic templates enable `hx-boost="true"` on `<body>`, so clicking an
-/// internal link to a retired route sends `HX-Request: true` over XHR. A
-/// plain `302`/`303` redirect would cause htmx to follow the redirect inside
-/// XHR and swap only `<body>` of the React `index.html`, skipping its `<head>`
-/// module script and leaving a blank page. Answering `200 OK` with an empty
-/// body and `HX-Redirect` makes htmx perform a full page load instead.
+/// Kept for one release after classic pages retire so any classic tab still
+/// open across a hub update (which enabled `hx-boost="true"` on `<body>` and
+/// sends `HX-Request: true` over XHR) gets `200 OK` with an empty body and
+/// `HX-Redirect` to perform a full page load of the React app instead of
+/// swapping only `<body>` of `index.html`.
 fn redirect_to_app_with_status(
     headers: &HeaderMap,
     status: StatusCode,
@@ -186,6 +167,22 @@ async fn redirect_delegation_detail(headers: HeaderMap, Path(id): Path<i64>, uri
     redirect_to_app(&headers, loc)
 }
 
+async fn redirect_agents(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/agents?{q}"),
+        _ => "/ui/app/agents".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_messages(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/messages?{q}"),
+        _ => "/ui/app/messages".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
 async fn redirect_memory(headers: HeaderMap, uri: Uri) -> Response {
     let loc = match uri.query() {
         Some(q) if !q.is_empty() => format!("/ui/app/memory?{q}"),
@@ -203,6 +200,89 @@ async fn redirect_memory_note(headers: HeaderMap, Path(id): Path<String>, uri: U
     redirect_to_app(&headers, loc)
 }
 
+async fn redirect_kg(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg?{q}"),
+        _ => "/ui/app/kg".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg_entity(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg/entities/{seg}?{q}"),
+        _ => format!("/ui/app/kg/entities/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg_review(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg/review?{q}"),
+        _ => "/ui/app/kg/review".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_kg_graph(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/kg/graph?{q}"),
+        _ => "/ui/app/kg/graph".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_runs(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/runs?{q}"),
+        _ => "/ui/app/runs".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_run_detail(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/runs/{seg}?{q}"),
+        _ => format!("/ui/app/runs/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_routines(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/routines?{q}"),
+        _ => "/ui/app/routines".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_costs(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/costs?{q}"),
+        _ => "/ui/app/costs".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_computations(headers: HeaderMap, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/computations?{q}"),
+        _ => "/ui/app/computations".to_string(),
+    };
+    redirect_to_app(&headers, loc)
+}
+
+async fn redirect_computation_detail(headers: HeaderMap, Path(id): Path<String>, uri: Uri) -> Response {
+    let seg = encode_path_segment(&id);
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/computations/{seg}?{q}"),
+        _ => format!("/ui/app/computations/{seg}"),
+    };
+    redirect_to_app(&headers, loc)
+}
+
 async fn redirect_activity(headers: HeaderMap, uri: Uri) -> Response {
     let kept: Vec<&str> = uri
         .query()
@@ -216,234 +296,6 @@ async fn redirect_activity(headers: HeaderMap, uri: Uri) -> Response {
         format!("/ui/app/activity?{}", kept.join("&"))
     };
     redirect_to_app(&headers, loc)
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "ui/missing.html")]
-pub struct MissingPage {
-    pub page: PageCtx,
-    pub what: String,
-    pub back: &'static str,
-}
-
-/// What the shared layout needs on every page.
-#[derive(Debug, Clone)]
-pub struct PageCtx {
-    pub nav: &'static str,
-    pub title: String,
-    pub who: String,
-    pub verified: bool,
-    pub kind: String,
-    pub profile: String,
-    pub csrf: String,
-    /// The browser session's own CSRF token, for the sign-out form; `None`
-    /// without a cookie session (a bearer token has nothing to sign out).
-    pub session_csrf: Option<String>,
-    pub flash: Option<String>,
-    pub error: Option<String>,
-}
-
-/// The per-request UI context: the governed caller plus layout data.
-pub struct Ui {
-    pub state: AppState,
-    pub caller: Caller,
-    pub verified: bool,
-    pub csrf: String,
-    pub session_csrf: Option<String>,
-    pub flash: Option<String>,
-}
-
-impl FromRequestParts<AppState> for Ui {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        // Fail closed: the auth layer always sets the identity. If a router
-        // change ever drops that layer, refuse rather than run as anonymous.
-        let Some(id) = parts.extensions.get::<AuthIdentity>().cloned() else {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "identity layer missing").into_response());
-        };
-        let csrf = parts
-            .extensions
-            .get::<csrf::CsrfToken>()
-            .map(|t| t.0.clone())
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "csrf layer missing").into_response())?;
-        let caller = caller_for(state, &id, session_key(&parts.headers), Transport::Ui);
-        let q: HashMap<String, String> =
-            Query::try_from_uri(&parts.uri).map(|Query(q)| q).unwrap_or_default();
-        let approval = q.get("approval").and_then(|a| a.parse::<i64>().ok());
-        let flash = q.get("flash").and_then(|f| flash_text(f, approval));
-        let session_csrf = crate::login::csrf_token(&parts.extensions).map(str::to_string);
-        Ok(Self { state: state.clone(), caller, verified: id.verified, csrf, session_csrf, flash })
-    }
-}
-
-impl Ui {
-    /// Call a tool as this request's caller.
-    pub async fn call(&self, tool: &str, args: Value) -> UaResult<Value> {
-        let provenance = ua_core::CallerProvenance::new(
-            ua_core::ProvenanceSource::Ui,
-            "control-center",
-            Some(env!("CARGO_PKG_VERSION")),
-            None,
-        );
-        ua_tools::approvals::with_caller_provenance(
-            provenance,
-            self.state.registry.call(&self.state.hub, &self.caller, tool, args),
-        )
-        .await
-    }
-
-    /// Whether this request is a verified human's browser session, the only
-    /// caller whose page reads may leave no `tool_calls` rows.
-    fn human_session(&self) -> bool {
-        self.session_csrf.is_some() && self.verified && self.caller.kind == ActorKind::Human
-    }
-
-    /// A read that composes a page. For a verified human's browser session it
-    /// runs inside [`ua_tools::registry::page_reads`], so a successful
-    /// skip-eligible read leaves no `tool_calls` row. Any other caller (an
-    /// agent token on `/ui`, local anonymous use) records every call as
-    /// [`Ui::call`] does.
-    pub async fn call_read(&self, tool: &str, args: Value) -> UaResult<Value> {
-        if self.human_session() {
-            ua_tools::registry::page_reads(self.call(tool, args)).await
-        } else {
-            self.call(tool, args).await
-        }
-    }
-
-    /// Like [`Ui::call_read`], for a governed read-only repository query via
-    /// [`ua_tools::Registry::run_read`].
-    pub async fn run_read<T, F, Fut>(&self, tool: &'static str, args: Value, run: F) -> UaResult<T>
-    where
-        F: FnOnce(Caller, Value) -> Fut,
-        Fut: std::future::Future<Output = UaResult<T>>,
-    {
-        let fut = self.state.registry.run_read(&self.state.hub, &self.caller, tool, args, run);
-        if self.human_session() { ua_tools::registry::page_reads(fut).await } else { fut.await }
-    }
-
-    /// Like [`Ui::call_read`], with the error flattened to display text.
-    pub async fn read(&self, tool: &str, args: Value) -> Result<Value, String> {
-        self.call_read(tool, args).await.map_err(|e| describe(tool, &e))
-    }
-
-    /// Whether the caller's profile exposes `tool` (for direct reads).
-    pub fn may(&self, tool: &str) -> bool {
-        self.state.hub.allows_tool(&self.caller, tool)
-    }
-
-    pub fn page(&self, nav: &'static str, title: impl Into<String>, error: Option<String>) -> PageCtx {
-        PageCtx {
-            nav,
-            title: title.into(),
-            who: self.caller.label.clone(),
-            verified: self.verified,
-            kind: serde_json::to_value(self.caller.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default(),
-            profile: self.caller.profile.as_str().to_string(),
-            csrf: self.csrf.clone(),
-            session_csrf: self.session_csrf.clone(),
-            flash: self.flash.clone(),
-            error,
-        }
-    }
-}
-
-/// Fixed flash messages. Only these codes render, so a crafted link cannot
-/// put arbitrary text on the page.
-fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
-    let text = match code {
-        "kg_fact_accepted" => "Proposed fact accepted.",
-        "kg_fact_rejected" => "Proposed fact rejected.",
-        "kg_entity_merged" => "Entities merged.",
-        "kg_ontology_published" => "Draft ontology definition published.",
-        "computation_verified" => "Computation attested: verdict verified.",
-        "computation_failed" => "Computation attestation failed; value withheld.",
-        "parked" => {
-            return Some(match approval {
-                Some(id) => {
-                    format!("This change needs a human approval: approval #{id} is pending in the Inbox.")
-                }
-                None => "This change needs a human approval; it is pending in the Inbox.".into(),
-            });
-        }
-        _ => return None,
-    };
-    Some(text.to_string())
-}
-
-/// One line describing a refused call.
-pub fn describe(tool: &str, e: &UaError) -> String {
-    match e {
-        UaError::Denied { reason_code, reason, .. } if reason_code == "profile_denied" => {
-            format!("{tool} is not available to your profile ({reason})")
-        }
-        other => crate::compat_api::public_error_message(other),
-    }
-}
-
-/// The result of a write through the registry.
-pub enum Outcome {
-    Done(Value),
-    Parked(i64),
-    Failed(StatusCode, String),
-}
-
-pub fn outcome(tool: &str, r: UaResult<Value>) -> Outcome {
-    match r {
-        Ok(v) => Outcome::Done(v),
-        Err(UaError::ApprovalRequired { approval_id, .. }) => Outcome::Parked(approval_id),
-        Err(e) => Outcome::Failed(crate::api::status_for(&e), describe(tool, &e)),
-    }
-}
-
-/// `303 See Other` to `path` with a flash code.
-pub fn redirect(path: &str, flash: &str, approval: Option<i64>) -> Response {
-    let sep = if path.contains('?') { '&' } else { '?' };
-    let mut loc = format!("{path}{sep}flash={flash}");
-    if let Some(a) = approval {
-        loc.push_str(&format!("&approval={a}"));
-    }
-    (StatusCode::SEE_OTHER, [(header::LOCATION, loc)]).into_response()
-}
-
-/// Render a template with a status code.
-pub fn render(status: StatusCode, tpl: impl IntoResponse) -> Response {
-    (status, tpl).into_response()
-}
-
-// ---------------------------------------------------------------------------
-// JSON helpers for view models.
-
-/// A field as display text: strings as-is, numbers and booleans printed,
-/// null and missing as empty.
-pub fn text(v: &Value, key: &str) -> String {
-    match v.get(key) {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    }
-}
-
-pub fn int(v: &Value, key: &str) -> i64 {
-    v.get(key).and_then(Value::as_i64).unwrap_or_default()
-}
-
-pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
-}
-
-/// Shorten long text for a list cell.
-pub fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 const SECRET_HINTS: [&str; 8] =
@@ -469,16 +321,6 @@ pub fn redact(v: &Value) -> Value {
     }
 }
 
-/// Pretty, redacted JSON for display.
-pub fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(&redact(v)).unwrap_or_default()
-}
-
-/// Treat an empty form field as absent.
-pub fn non_empty(s: &Option<String>) -> Option<String> {
-    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,8 +335,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flash_codes_render_nothing() {
-        assert!(flash_text("<script>", None).is_none());
-        assert!(flash_text("parked", Some(4)).unwrap().contains("#4"));
+    fn segments_keep_unreserved_characters_and_encode_the_rest() {
+        assert_eq!(encode_path_segment("run-1-ab_c.d~"), "run-1-ab_c.d~");
+        assert_eq!(encode_path_segment("a/b?c d"), "a%2Fb%3Fc%20d");
+        assert_eq!(encode_path_segment("é"), "%C3%A9");
     }
 }

@@ -41,8 +41,8 @@ Options:
 - `--operator <LABEL>`: initial human identity recorded in `human_identities`
   and `[profiles]` (`operator` by default). The allow-list `operator` profile
   permits governed human-only agent token management (`agent_token_issue`,
-  `agent_token_rotate`, `agent_token_list`), approvals, and secrets without
-  directly granting agent execution tools (`fs_*`, `run_cmd`, `git_*`). Note
+  `agent_token_rotate`, `agent_token_revoke`, `agent_token_list`), approvals,
+  and secrets without directly granting agent execution tools (`fs_*`, `run_cmd`, `git_*`). Note
   that minting a bearer token for an agent identity can still authenticate as
   that agent and reach its configured profile's tools; `agent_token_issue` and
   `agent_token_rotate` refuse configured human labels.
@@ -510,6 +510,10 @@ the refusal until the old one exits; stop, then start (systemd and the
 compose file already do), and do not run two containers or units on one
 data volume.
 
+[Organization limits](organization-limits.md) (`organization_limits_file`)
+are enforced only by the process that holds the serve lock. `ua call` and
+`ua mcp` beside it run outside every budget.
+
 On a platform without `flock` (not Unix) nothing is locked: a second
 `ua serve` is NOT refused there, and `ua` prints a warning saying so. The
 lock is taken by the `ua` command. A program that embeds `ua-server` and
@@ -529,6 +533,29 @@ If every SQLite reader remains busy for 500 ms, a live hub can report
 temporarily unready. Overlapping checks can also receive an immediate 503
 while the active probe finishes, even after that probe's HTTP request has
 timed out. This limits the number of blocked workers to one per hub.
+
+### A write that panics
+
+A panic inside a database write is a defect, but it does not stop the hub
+from writing. Any transaction still open is rolled back, the writer
+connection is checked (no open transaction, foreign keys enforced, its
+deadline handler installed, its database readable) and the next write
+proceeds. The caller still gets the failure. A write that had already
+committed when the panic happened stays committed. Each such panic is logged
+once at error level with `marker=store_writer_recovered`, and
+`system_doctor` counts them in its `store_writer` row.
+
+If that check fails, or a panic happened while the writer was in use
+outside those paths, the state of the connection is not known and the
+writer is not used again: every write is refused with `writer_unusable: ..`
+and a reason, `GET /readyz` returns 503 `store_unavailable`, and one error
+is logged with `marker=store_writer_unusable`. `GET /healthz` stays 200.
+Database reads go on, but a governed call that reserves its record before
+it runs is refused too. Restart the hub.
+
+`system_doctor` reports the refusing state in its `store_writer` row only
+when it can run: with a policy file loaded every call reserves its record
+first, so the doctor is refused as well. Rely on `/readyz` and the log.
 
 ### Log format
 
@@ -750,7 +777,8 @@ store, read-only and before it applies any schema part:
 
 - `ua serve`, even with `--allow-newer-schema`;
 - `ua mcp`, `ua call` and `ua tools`;
-- `ua token issue` and `ua token revoke`, `ua login-link` and `ua login-revoke`;
+- `ua token issue`, `ua token revoke` and `ua token revoke-id`,
+  `ua login-link` and `ua login-revoke`;
 - `ua init` (with or without `--agent`), `ua evidence` and
   `ua import python-hub`.
 
@@ -935,9 +963,9 @@ counts. It works while `ua serve` runs; each revoked session ends on its next
 request and never becomes valid again. Revocation is atomic with respect to
 in-flight credential writes: a login link, passkey sign-in, organization
 switch, passkey registration, OAuth consent, or cookie-authenticated agent
-token issue/rotation (`agent_token_issue`, `agent_token_rotate`) re-checks its
-link, ceremony, passkey, or session inside the transaction that writes the new
-credential, so one that was checked before the revocation and writes after it
+token issue/rotation/revocation (`agent_token_issue`, `agent_token_rotate`,
+`agent_token_revoke`) re-checks its link, ceremony, passkey, or session inside
+the transaction that writes the new credential or ends the old one, so one that was checked before the revocation and writes after it
 is refused. Other non-credential tool calls a session already authorized can
 still complete; when that matters, remove the person's hub authority and
 restart first, as above. With `--oauth-grants`, `ua login-revoke` also revokes
@@ -950,7 +978,10 @@ predating bootstrap) is left live and reported explicitly in CLI output and the
 `agent.ui.credentials_revoked` event for manual review so another person's
 grant is never revoked. Without `--oauth-grants`, approved OAuth
 grants stay live until revoked. Agent tokens already issued before revocation
-stay live until `ua token revoke <label>`. Without
+stay live until `ua token revoke <label>`, or `ua token revoke-id <token-id>`
+for one of them, or until their expiry if they were issued with `--ttl-days`
+(`ua token issue <label> --ttl-days <n>` prints the id and expiry on stderr).
+Without
 `--passkeys` a person who is no longer a hub owner can still sign in with a
 passkey, as a member. Keep the
 printed user id: it is how you restore the person later.

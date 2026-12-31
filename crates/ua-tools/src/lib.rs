@@ -11,6 +11,8 @@
 //!    hub-internal identity that holds one (the GitHub connector's
 //!    `hub-github`: see [`families::github`]), and holds a session-credential
 //!    request to its grant ([`grant`]),
+//!    Then, only where organization limits are on ([`org_limits`]), takes the
+//!    call's slot or refuses it with nothing written,
 //! 2. checks the caller's profile exposes it (and the `action`, for
 //!    consolidated `*_manage` tools); a policy-file profile overlay may lower
 //!    an agent's profile first. A call of a tool that dispatches on an
@@ -33,6 +35,7 @@
 //! except an unknown or suspended organization's (step 1), which writes
 //! nothing.
 
+pub(crate) mod admission;
 pub mod approvals;
 pub mod attempt_binding;
 pub mod ci;
@@ -42,6 +45,8 @@ pub mod families;
 pub mod grant;
 pub mod harness_sandbox;
 pub mod hub;
+pub mod org_limits;
+pub(crate) mod org_limits_file;
 pub mod people;
 pub mod policy;
 pub mod policy_binding;
@@ -52,7 +57,7 @@ pub mod sessions;
 pub mod telemetry;
 
 pub use hub::Hub;
-pub use registry::{ApprovalRequest, HandlerGate, Registry, ToolCtx, ToolDef, tool};
+pub use registry::{ApprovalRequest, HandlerGate, Registry, Spend, ToolCtx, ToolDef, tool};
 
 use ua_store::{Part, SchemaPart};
 
@@ -597,6 +602,20 @@ pub fn schema_parts() -> Vec<Part> {
     // Files indexed without the parts that have a syntax error
     // (`code.v7.partial`, `docs/code-intelligence.md`, task #3459). One column.
     parts.push(families::code::V7_SCHEMA.into());
+    // Per-run review-on-finish opt-in, explicit verified reviewer, and exact
+    // pending-review run/generation binding (`dispatch.v8.review_on_finish`,
+    // task #3468 A4). Additive nullable/defaulted columns only.
+    parts.push(ua_store::task_review::TASK_REVIEW_PART.into());
+    // Optional proposal goal and per-item planned run
+    // (`governance.v6.proposal_planned_run`, task #3490 B1). Strictly additive
+    // nullable columns; items without a planned run keep their contract digest
+    // byte for byte.
+    parts.push(families::governance::PROPOSAL_PLANNED_RUN_PART.into());
+    // One approved start per item of an approved plan
+    // (`governance.v7.plan_starts`, `docs/plan-starts.md`, task #3491). A new
+    // table and one nullable column; nothing existing is rewritten.
+    parts.push(ua_store::plan_starts::SCHEMA.into());
+    parts.push(ua_store::plan_starts::TENANT_PART.into());
     parts
 }
 

@@ -202,6 +202,14 @@ beforeEach(() => {
         const [status, body] = sessionListResp();
         return Response.json(body, { status });
       }
+      if (tool === "node_list") return Response.json({ nodes: [] });
+      if (tool === "approval_pending") return Response.json({ pending: [] });
+      if (tool === "coordination_manage" && args.action === "question_list") {
+        return Response.json({ questions: [] });
+      }
+      if (tool === "coordination_manage" && args.action === "work_proposal_list") {
+        return Response.json({ proposals: [] });
+      }
       if (tool === "message_list") return Response.json({ messages: [], unread: 0 });
       if (tool === "cost_rollup") {
         return Response.json({
@@ -376,11 +384,17 @@ it("opens the agent.task. stream only on /work, and one stream on /approvals", a
   expect(FakeEventSource.instances).toHaveLength(0);
   expect(plansApp.router.state.matches.at(-1)?.search).toEqual({ status: "active", delegations: "all" });
 
+  // /agents opens one SSE live stream and closes it when navigating away.
   cleanup();
   FakeEventSource.instances = [];
   renderShell("/ui/app/agents");
-  await screen.findByRole("heading", { name: "Agents and sessions" });
-  expect(FakeEventSource.instances).toHaveLength(0);
+  await screen.findByRole("heading", { name: "Agents" });
+  expect(FakeEventSource.instances).toHaveLength(1);
+  expect(FakeEventSource.instances[0]!.url).toContain("agent.session.started");
+  const agentsSource = FakeEventSource.instances[0]!;
+  fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Messages" }));
+  await screen.findByRole("heading", { name: "Messages" });
+  expect(agentsSource.closed).toBe(true);
 
   cleanup();
   FakeEventSource.instances = [];

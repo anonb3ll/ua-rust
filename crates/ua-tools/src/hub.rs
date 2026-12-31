@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use ua_core::Config;
 use ua_store::Db;
 
+use crate::admission::{Gate, Limits};
 use crate::ci::{CiVerifier, GitHubCiVerifier};
 use crate::families::github::credentials::{self, SharedWebhookRoutes};
+use crate::org_limits::{Clock, Usage};
 
 /// Configuration, the database and the pluggable outside lookups. Cheap to clone.
 #[derive(Clone)]
@@ -27,6 +29,9 @@ struct HubInner {
     ci: Arc<dyn CiVerifier>,
     webhook_scan: Arc<WebhookScan>,
     ledger_status: Arc<RwLock<Option<LedgerStatus>>>,
+    /// Organization limits: only on the single serving process of a
+    /// database, and only when `organization_limits_file` is set.
+    limits: Option<Arc<Gate>>,
 }
 
 /// The outcome of the last full ledger verify in this process
@@ -194,6 +199,21 @@ pub fn open_db(
     Ok(db)
 }
 
+/// Why `serving` does not prove this process is the only one serving the
+/// database at `path`; `None` when it does.
+fn unproven_serving(path: &std::path::Path, serving: &ua_store::ServeLock) -> Option<String> {
+    if !cfg!(unix) {
+        return Some(
+            "organization limits need the exclusive serve lock, which this platform does not have".into(),
+        );
+    }
+    match ua_store::lock::canonical_db_path(path) {
+        Ok(db) if db == serving.database() => None,
+        Ok(_) => Some("the serve lock this process holds is for another database".into()),
+        Err(e) => Some(format!("cannot tell which database the serve lock is for: {e}")),
+    }
+}
+
 impl Hub {
     /// Open the hub database described by `cfg`, applying every schema part.
     /// A database written by a newer build is refused ([`open_db`]), and so is
@@ -237,7 +257,8 @@ impl Hub {
         ua_store::identity::refuse_serving_rehearsal(&cfg.db_path())?;
         let profiles = Self::compile_profiles(&cfg)?;
         let db = open_db(&cfg.db_path(), &crate::schema_parts(), false, Some(serving))?;
-        Ok(Self::from_parts(cfg, db, profiles).serving())
+        let unproven = unproven_serving(&cfg.db_path(), serving);
+        Ok(Self::from_parts(cfg, db, profiles).with_limits(unproven).serving())
     }
 
     /// Process-wide serialized template of the full hub schema for
@@ -258,7 +279,8 @@ impl Hub {
     pub fn in_memory(cfg: Config) -> anyhow::Result<Self> {
         let profiles = Self::compile_profiles(&cfg)?;
         let db = Self::open_in_memory_db()?;
-        Ok(Self::from_parts(cfg, db, profiles).serving())
+        // No other process can open this database, so it needs no lock.
+        Ok(Self::from_parts(cfg, db, profiles).with_limits(None).serving())
     }
 
     fn compile_profiles(cfg: &Config) -> anyhow::Result<Arc<ua_core::ProfileCatalog>> {
@@ -284,7 +306,49 @@ impl Hub {
                 ci,
                 webhook_scan,
                 ledger_status,
+                limits: None,
             }),
+        }
+    }
+
+    /// Enforce the configured organization limits on this hub, which serves
+    /// its database alone unless `unproven` says why that is not known. Must
+    /// run before the hub is cloned.
+    pub(crate) fn with_limits(mut self, unproven: Option<String>) -> Self {
+        if let Some(path) = self.inner.cfg.organization_limits_file.clone() {
+            // Skipping a shared hub would leave it silently unlimited.
+            let inner = Arc::get_mut(&mut self.inner).expect("a hub takes its limits before it is cloned");
+            inner.limits = Some(Arc::new(Gate::new(path, unproven)));
+        }
+        self
+    }
+
+    /// The organization limits in force on this hub now.
+    pub(crate) fn org_limits(&self) -> Limits {
+        self.inner.limits.as_ref().map_or(Limits::Off, |g| g.limits())
+    }
+
+    /// The caller's own organization's use of its limits; `None` while they
+    /// are not enforced.
+    pub fn org_limits_usage(&self, caller: &ua_core::Caller) -> Option<Usage> {
+        match self.org_limits() {
+            Limits::On(c) => Some(c.usage(caller)),
+            Limits::Off | Limits::Faulted => None,
+        }
+    }
+
+    /// Why the configured limits file is not in force, for the operator. What
+    /// the last valid file said, limits or none, holds meanwhile.
+    pub fn org_limits_fault(&self) -> Option<String> {
+        self.inner.limits.as_ref()?.fault()
+    }
+
+    /// Run the organization limits on `clock` (tests). Call it before the
+    /// first governed call.
+    #[doc(hidden)]
+    pub fn set_org_limits_clock(&self, clock: Arc<dyn Clock>) {
+        if let Some(g) = &self.inner.limits {
+            g.set_clock(clock);
         }
     }
 
@@ -462,6 +526,7 @@ impl Hub {
         let ledger_status = self.inner.ledger_status.clone();
         let profiles = self.inner.profiles.clone();
         let org_profiles_cache = self.inner.org_profiles_cache.clone();
+        let limits = self.inner.limits.clone();
         Self {
             inner: Arc::new(HubInner {
                 cfg,
@@ -471,6 +536,7 @@ impl Hub {
                 ledger_status,
                 profiles,
                 org_profiles_cache,
+                limits,
             }),
         }
     }

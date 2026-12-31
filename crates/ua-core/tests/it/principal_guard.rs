@@ -15,8 +15,8 @@
 //!   from a managed token's, a static token's agent row's, an OAuth grant's
 //!   or a session credential's id.
 //!
-//! `Caller` also never deserializes either field (`skip_deserializing`, a
-//! unit test in `identity.rs`), so a serialized caller cannot carry one in.
+//! `Caller` is not `Deserialize` either (`caller_guard`), so a serialized
+//! caller cannot carry one in.
 
 use crate::support;
 

@@ -276,7 +276,7 @@ vulnerability.
 |---|---|---|
 | Kernel | Identity, bearer tokens, 10 session profiles, policy rules, approvals, hash-chained ledger | [policy](docs/policy.md) |
 | Organizations | Several organizations on one hub: every tenant-scoped table carries `org_id`, and every read, write, approval and ledger row is scoped to the caller's organization, which comes from its credential; people, memberships, roles and per-organization approvers | [organization](docs/organization.md) |
-| Cost ledger | Spend records in integer micro-USD (`cost_record`, `cost_rollup`), budgets in `policy.yaml` with warnings and hard stops, usage parsed from Claude Code, Codex and Antigravity runs, `ua usage`, `GET /api/costs` and `/ui/costs` | [cost ledger](docs/cost-ledger.md) |
+| Cost ledger | Spend records in integer micro-USD (`cost_record`, `cost_rollup`), budgets in `policy.yaml` with warnings and hard stops, usage parsed from Claude Code, Codex and Antigravity runs, `ua usage`, `GET /api/costs` and `/ui/app/costs` | [cost ledger](docs/cost-ledger.md) |
 | Coordination | Tasks and dependencies, goals, plans, delegation, messaging with typed handoffs and their grounding (`handoff_ground`), agents and sessions | |
 | Memory and vault | Memory notes (FTS5, optional embeddings), Obsidian vault read/write, graph query, journal | |
 | Workspace | `fs_*`, `run_cmd`, `git_*`, worktrees, code intelligence (tree-sitter), web search and fetch | |

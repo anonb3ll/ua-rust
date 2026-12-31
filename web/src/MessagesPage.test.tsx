@@ -131,7 +131,7 @@ it("preserves the verbatim read-only banner, reverses rows newest-first, escapes
   openMessages("/ui/app/messages");
 
   expect(await screen.findByText(MESSAGES_READONLY_BANNER)).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/messages");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
 
   const items = await screen.findAllByRole("listitem");
   expect(items).toHaveLength(2);
@@ -201,4 +201,69 @@ it("renders an inline alert on 403 refusal from message_list", async () => {
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("message_list is not in this profile");
   expect(screen.queryByText("No messages.")).toBeNull();
+});
+
+it("renders hub, person, and agent sender_kind badges and omits badge for legacy null rows", async () => {
+  answer = (tool) => {
+    if (tool === "message_list") {
+      return [
+        200,
+        {
+          unread: 0,
+          messages: [
+            {
+              seq: 1,
+              created_at: "2026-06-01T09:00:00Z",
+              from_agent: "legacy-sender",
+              sender_kind: null,
+              to_agent: "builder-1",
+              act: "inform",
+              body: "Legacy row",
+              read_at: "2026-06-01T09:01:00Z",
+            },
+            {
+              seq: 2,
+              created_at: "2026-06-01T09:02:00Z",
+              from_agent: "builder-2",
+              sender_kind: "agent",
+              to_agent: "builder-1",
+              act: "inform",
+              body: "Agent row",
+              read_at: "2026-06-01T09:03:00Z",
+            },
+            {
+              seq: 3,
+              created_at: "2026-06-01T09:04:00Z",
+              from_agent: "hub-node",
+              sender_kind: "person",
+              to_agent: "builder-1",
+              act: "inform",
+              body: "Person named hub-node",
+              read_at: "2026-06-01T09:05:00Z",
+            },
+            {
+              seq: 4,
+              created_at: "2026-06-01T09:06:00Z",
+              from_agent: "hub-questions",
+              sender_kind: "hub",
+              to_agent: "builder-1",
+              act: "inform",
+              body: "Hub service row",
+              read_at: "2026-06-01T09:07:00Z",
+            },
+          ],
+        },
+      ];
+    }
+    return [404, { message: "unexpected tool" }];
+  };
+
+  openMessages("/ui/app/messages");
+  const items = await screen.findAllByRole("listitem");
+  expect(items).toHaveLength(4);
+  // Newest-first: seq 4 (hub), seq 3 (person), seq 2 (agent), seq 1 (legacy null).
+  expect(items[0]?.querySelector("[data-sender-kind='hub']")?.textContent).toBe("hub");
+  expect(items[1]?.querySelector("[data-sender-kind='person']")?.textContent).toBe("person");
+  expect(items[2]?.querySelector("[data-sender-kind='agent']")?.textContent).toBe("agent");
+  expect(items[3]?.querySelector("[data-sender-kind]")).toBeNull();
 });

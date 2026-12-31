@@ -20,6 +20,26 @@ export class ApprovalPending extends Error {
   }
 }
 
+export interface SessionMembership {
+  org_id: string;
+  identity: string;
+  role: string;
+}
+
+export interface SessionUiCapabilities {
+  dispatch_task?: boolean;
+  dispatch_cancel?: boolean;
+  task_add?: boolean;
+  task_update?: boolean;
+  message_send?: boolean;
+  task_review_accept?: boolean;
+  task_review_send_back?: boolean;
+  approval_resolve?: boolean;
+  work_proposal_decide?: boolean;
+}
+
+export type UiCapabilityKey = keyof SessionUiCapabilities;
+
 export interface Session {
   identity: string;
   kind: string;
@@ -27,6 +47,48 @@ export interface Session {
   auth: "cookie" | "bearer" | "none";
   csrf_token?: string;
   org_id?: string;
+  hub_owner?: boolean;
+  owner_dispatch_self_approve_enabled?: boolean;
+  plan_start_approval_enabled?: boolean;
+  profile?: string;
+  enforce_profile?: boolean;
+  ui_capabilities?: SessionUiCapabilities;
+  memberships?: SessionMembership[];
+}
+
+/**
+ * Whether the signed-in session's effective profile admits `cap`.
+ * When `ui_capabilities` is absent (for example before the session loads),
+ * returns `true` so existing views wait for the real answer rather than
+ * falsely claiming a refusal.
+ */
+export function sessionHasCapability(
+  session: Session | null | undefined,
+  cap: UiCapabilityKey,
+): boolean {
+  const caps = session?.ui_capabilities;
+  if (!caps || caps[cap] === undefined) return true;
+  return caps[cap] === true;
+}
+
+/**
+ * Explain before the click why an action is unavailable under the session's
+ * current profile and name the exact setting to change (`#3483`).
+ */
+export function profileCapabilityHint(
+  session: Session | null | undefined,
+  actionLabel: string,
+  missingTools: readonly string[],
+): string | null {
+  if (!session || missingTools.length === 0) return null;
+  const profile = session.profile?.trim() || "your current profile";
+  const toolList = missingTools.join(", ");
+  const orgId = (session.org_id ?? "default").trim() || "default";
+  if (orgId === "default" && session.hub_owner === true) {
+    const owner = session.identity?.trim() || "operator";
+    return `Your current profile (${profile}) does not include ${toolList}, so ${actionLabel} is unavailable. Set [profiles] ${owner} = "coordinator" in config.toml and restart the hub.`;
+  }
+  return `Your current profile (${profile}) does not include ${toolList}, so ${actionLabel} is unavailable. Ask an organization owner to assign a profile that includes ${toolList} (such as coordinator).`;
 }
 
 async function readJson(resp: Response): Promise<Record<string, unknown>> {

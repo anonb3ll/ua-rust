@@ -33,7 +33,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use ua_core::{ActorKind, Caller, UaError, UaResult, identity::Transport};
+use ua_core::{Caller, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
 use crate::families::plans::{row_map, write_identity};
@@ -490,19 +490,8 @@ fn require_operator(
 /// person); an unattended run is an agent under the owner's label, so policy
 /// overlays clamp it like any agent.
 fn owner_caller(hub: &Hub, owner: &str, as_human: bool) -> Caller {
-    let kind = if as_human { ActorKind::Human } else { ActorKind::Agent };
-    Caller {
-        label: owner.to_string(),
-        kind,
-        profile: crate::sessions::default_profile(hub, ua_core::DEFAULT_ORG, owner),
-        enforce_profile: true,
-        session_key: None,
-        transport: Transport::Internal,
-        org_id: ua_core::DEFAULT_ORG.into(),
-        principal_kind: None,
-        principal_id: None,
-        oauth: None,
-    }
+    let profile = crate::sessions::default_profile(hub, ua_core::DEFAULT_ORG, owner);
+    if as_human { Caller::attended_run(owner, profile) } else { Caller::unattended_run(owner, profile) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1154,6 +1143,11 @@ pub struct PauseArgs {
     pub paused: bool,
 }
 
+/// Whether a `routine_pause` call with `args` pauses, rather than resumes.
+pub(crate) fn pauses(args: &Value) -> bool {
+    serde_json::from_value::<PauseArgs>(args.clone()).is_ok_and(|a| a.paused)
+}
+
 async fn routine_pause(ctx: ToolCtx, a: PauseArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     ctx.hub
@@ -1311,6 +1305,8 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
+    use ua_core::{ActorKind, identity::Transport};
+
     use super::*;
 
     #[test]

@@ -7,19 +7,23 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RunDetailPage } from "./RunDetailPage";
 import {
   formatDetailFields,
   isSecretKey,
+  parseNodeItemIdFromEvidenceRef,
   parseRunsSearch,
   redactValue,
+  resolveNodeItemIdForRun,
   type RunRow,
   type RunsSearch,
+  summarizeNodeReceipt,
   validateRunsSearch,
 } from "./runs";
 import { RunsPage } from "./RunsPage";
+import { taskDetailQuery } from "./tasks";
 
 interface ToolCall {
   url: string;
@@ -196,7 +200,7 @@ function openApp(initialPath: string) {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return { router };
+  return { client, router };
 }
 
 it("redacts every secret-shaped key at any depth matching ui/mod.rs", () => {
@@ -247,13 +251,13 @@ it("redacts every secret-shaped key at any depth matching ui/mod.rs", () => {
   expect(fields.find((f) => f.key === "empty")?.value).toBe("");
 });
 
-it("calls run_list with limit 200 + CSRF, renders runs with abandoned chips, task links, run links and classic link", async () => {
+it("calls run_list with limit 200 + CSRF, renders runs with abandoned chips, task links, and run links without Classic view", async () => {
   openApp("/ui/app/runs");
 
   const runLink = await screen.findByRole("link", { name: "run-sess-1" });
   expect(runLink.getAttribute("href")).toBe("/ui/app/runs/run-sess-1");
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByText("abandoned: stale_heartbeat")).toBeTruthy();
   expect(screen.getByText("run-disp-2")).toBeTruthy();
 
@@ -326,6 +330,152 @@ it("renders an inline alert preserving exact message on 403 profile refusal", as
   expect(screen.queryByText("No runs.")).toBeNull();
 });
 
+const cancelledDispatch = (id: string, over: Partial<RunRow> = {}) =>
+  sampleRun(id, {
+    kind: "dispatch",
+    status: "cancelled",
+    outcome: "cancelled",
+    ended_at: "2026-06-01T10:30:00Z",
+    ...over,
+  });
+
+it("keeps cancelled dispatches filterable and requires an explicit stop confirmation", async () => {
+  const runs = [
+    cancelledDispatch("run-node", { termination_outcome: "unknown" }),
+    cancelledDispatch("run-legacy"),
+    cancelledDispatch("run-null", { termination_outcome: null }),
+    cancelledDispatch("run-unrecognized", { termination_outcome: "other" }),
+    cancelledDispatch("run-confirmed", { termination_outcome: "confirmed" }),
+    cancelledDispatch("node-item", { kind: "node" }),
+    sampleRun("run-live", { kind: "dispatch", termination_outcome: "requested" }),
+  ];
+  answer = () => [200, { runs }];
+  openApp("/ui/app/runs?status=cancelled");
+
+  const row = (name: string) => within(screen.getByRole("row", { name: new RegExp(name) }));
+  await screen.findByRole("link", { name: "run-node" });
+  for (const id of ["run-node", "run-legacy", "run-null", "run-unrecognized"]) {
+    expect(row(id).getByText("Stop unconfirmed")).toBeTruthy();
+    expect(row(id).getByText("Hub record")).toBeTruthy();
+  }
+  expect(row("run-confirmed").getByText("Stop confirmed")).toBeTruthy();
+  expect(row("node-item").queryByText(/Stop/)).toBeNull();
+  expect(screen.queryByText("run-live")).toBeNull();
+  expect(calls.map((c) => c.tool)).toEqual(["run_list"]);
+});
+
+it("distinguishes a stop request and an unresolved lease from ordinary failures", async () => {
+  const runs = [
+    sampleRun("run-live", { kind: "dispatch", termination_outcome: "requested" }),
+    sampleRun("run-lost", {
+      kind: "dispatch", status: "failed", failure_reason: "lease_expired_outcome_unknown",
+    }),
+    sampleRun("run-reconciled", {
+      kind: "dispatch", status: "failed", failure_reason: "lease_expired_outcome_unknown",
+      termination_outcome: "confirmed",
+    }),
+    sampleRun("run-crash", { kind: "dispatch", status: "failed", failure_reason: "exit_1" }),
+    sampleRun("session-1", { kind: "session", termination_outcome: "requested" }),
+  ];
+  answer = () => [200, { runs }];
+  openApp("/ui/app/runs");
+
+  expect(await screen.findByText("Stop requested")).toBeTruthy();
+  expect(screen.getByRole("row", { name: /run-lost.*Stop unconfirmed/ })).toBeTruthy();
+  expect(screen.getByRole("row", { name: /run-reconciled.*Stop confirmed/ })).toBeTruthy();
+  expect(screen.getByRole("row", { name: /run-crash/ }).textContent).not.toContain("Stop");
+});
+
+it("refreshes the stop confirmation without treating the hub timestamp as a worker exit", async () => {
+  let termination = "unknown";
+  answer = () => [200, { run: cancelledDispatch("run-1", { termination_outcome: termination }) }];
+  openApp("/ui/app/runs/run-1");
+
+  expect(await screen.findByText("Stop unconfirmed")).toBeTruthy();
+  expect(screen.getByText(/work may still be running/i)).toBeTruthy();
+  expect(screen.getByText(/hub recorded cancellation/i)).toBeTruthy();
+  expect(screen.queryByText(/· ended/)).toBeNull();
+  termination = "confirmed";
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Stop confirmed")).toBeTruthy();
+  expect(screen.queryByText(/work may still be running/i)).toBeNull();
+  expect(screen.getByText(/hub recorded cancellation/i)).toBeTruthy();
+  expect(calls.map((c) => c.tool)).toEqual(["run_get", "run_get"]);
+});
+
+it("hides a prior stop confirmation when the refresh is denied", async () => {
+  answer = () => [200, { run: cancelledDispatch("run-1", { termination_outcome: "confirmed" }) }];
+  openApp("/ui/app/runs/run-1");
+  expect(await screen.findByText("Stop confirmed")).toBeTruthy();
+
+  answer = () => [403, { message: "Run access denied" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Run access denied")).toBeTruthy();
+  expect(screen.queryByText("Stop confirmed")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Details" })).toBeNull();
+});
+
+const reviewRunId = "run-42-r2";
+const reviewTask = { status: "waiting_review", waiting_review_run_id: reviewRunId };
+
+function mockFinishedDispatch(readTask: () => [number, unknown]) {
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [200, { run: sampleRun(String(args.run_id), { kind: "dispatch", status: "finished" }) }];
+    }
+    if (tool === "platform_object_get" && args.kind === "task" && args.id === "42") {
+      return readTask();
+    }
+    return [404, { message: "unexpected tool" }];
+  };
+}
+
+it("links a finished dispatch awaiting review to its task drawer", async () => {
+  mockFinishedDispatch(() => [200, { task: reviewTask }]);
+  openApp(`/ui/app/runs/${reviewRunId}`);
+
+  const link = await screen.findByRole("link", { name: "Awaiting review" });
+  expect(link.getAttribute("href")).toBe("/ui/app/work?task=42");
+  expect(calls.map((c) => c.tool)).toEqual(["run_get", "platform_object_get"]);
+});
+
+it("leaves the review link off an older attempt of the same task", async () => {
+  mockFinishedDispatch(() => [200, { task: reviewTask }]);
+  const { client } = openApp("/ui/app/runs/run-42-r1");
+
+  await act(async () => {
+    await waitFor(() => expect(client.getQueryState(taskDetailQuery(42).queryKey)?.status).toBe("success"));
+  });
+  expect(screen.getByRole("heading", { name: "Run run-42-r1" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Awaiting review" })).toBeNull();
+});
+
+it.each([403, 404])("keeps run detail usable when task detail returns %i", async (status) => {
+  mockFinishedDispatch(() => [status, { message: "Task unavailable" }]);
+  const { client } = openApp(`/ui/app/runs/${reviewRunId}`);
+
+  await waitFor(() => expect(client.getQueryState(taskDetailQuery(42).queryKey)?.status).toBe("error"));
+  expect(screen.getByRole("region", { name: "Details" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "#42" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Awaiting review" })).toBeNull();
+});
+
+it("clears the review link when Refresh finds that the review has been resolved", async () => {
+  let taskStatus = "waiting_review";
+  mockFinishedDispatch(() => [200, { task: { ...reviewTask, status: taskStatus } }]);
+  const { client } = openApp(`/ui/app/runs/${reviewRunId}`);
+  expect(await screen.findByRole("link", { name: "Awaiting review" })).toBeTruthy();
+
+  taskStatus = "done";
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(client.getQueryData(taskDetailQuery(42).queryKey)?.task.status).toBe("done"));
+  });
+  expect(screen.queryByRole("link", { name: "Awaiting review" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Details" })).toBeTruthy();
+});
+
 it("renders RunDetailPage with summary, evidence count, cross-links, redacted alphabetical details, and zero localStorage caching", async () => {
   const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
   openApp("/ui/app/runs/node-item-7");
@@ -333,7 +483,7 @@ it("renders RunDetailPage with summary, evidence count, cross-links, redacted al
   expect(await screen.findByRole("heading", { name: /Run node-item-7/ })).toBeTruthy();
   expect(screen.getByText(/2 ledger event\(s\)/)).toBeTruthy();
   expect(screen.getByRole("link", { name: "← Runs" }).getAttribute("href")).toBe("/ui/app/runs");
-  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs/node-item-7");
+  expect(screen.queryByRole("link", { name: "Classic view" })).toBeNull();
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
   expect(screen.getByRole("link", { name: "#17" }).getAttribute("href")).toBe("/ui/app/delegations/17");
   expect(screen.getByRole("link", { name: "disp-parent-1" }).getAttribute("href")).toBe("/ui/app/runs/disp-parent-1");
@@ -396,4 +546,212 @@ it("shows Run unavailable alert on 404 and 403 from run_get", async () => {
   openApp("/ui/app/runs/secret-1");
   expect(await screen.findByRole("heading", { name: "Run unavailable" })).toBeTruthy();
   expect(screen.getByRole("alert").textContent).toContain("run_get is not in this profile");
+});
+
+it("displays task run count (run X of Y) distinctly from attempt on RunsPage", async () => {
+  const usual = answer;
+  answer = (tool, args) => {
+    if (tool === "run_list") {
+      return [
+        200,
+        {
+          runs: [
+            {
+              kind: "dispatch",
+              run_id: "run-99-r2",
+              status: "finished",
+              agent: "builder-1",
+              started_at: "2026-12-30T10:00:00Z",
+              ended_at: "2026-12-30T10:05:00Z",
+              task_id: 99,
+              task_run_index: 2,
+              task_run_count: 3,
+              review_on_finish: true,
+              reviewer_label: "operator",
+            },
+          ],
+          truncated: false,
+        },
+      ];
+    }
+    return usual(tool, args);
+  };
+  openApp("/ui/app/runs");
+  expect(await screen.findByText(/run 2 of 3/)).toBeTruthy();
+});
+
+it("parses node item ids strictly and summarizes node receipts", () => {
+  expect(parseNodeItemIdFromEvidenceRef("node:Desktop:nd-e796eb94609d4ad6")).toBe("nd-e796eb94609d4ad6");
+  expect(parseNodeItemIdFromEvidenceRef("node:my-node_1:nd-0123456789abcdef")).toBe("nd-0123456789abcdef");
+  expect(parseNodeItemIdFromEvidenceRef("pr#2@new-r2")).toBeNull();
+  expect(parseNodeItemIdFromEvidenceRef("node:Desktop:nd-SHORT")).toBeNull();
+  expect(parseNodeItemIdFromEvidenceRef(null)).toBeNull();
+
+  expect(
+    resolveNodeItemIdForRun({ kind: "dispatch", run_id: "run-1", evidence_ref: "node:Desktop:nd-e796eb94609d4ad6" }),
+  ).toBe("nd-e796eb94609d4ad6");
+  expect(resolveNodeItemIdForRun({ kind: "node", run_id: "nd-0123456789abcdef", evidence_ref: null })).toBe(
+    "nd-0123456789abcdef",
+  );
+  expect(resolveNodeItemIdForRun({ kind: "dispatch", run_id: "run-1", evidence_ref: "abc123" })).toBeNull();
+
+  const empty = summarizeNodeReceipt({
+    item_id: "nd-e796eb94609d4ad6",
+    status: "finished",
+    receipt: { status: "finished", text: "   ", exit_code: 0, files_modified: [], truncated: false },
+  });
+  expect(empty.hasReceipt).toBe(true);
+  expect(empty.hasAnswer).toBe(false);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.filesChangedCount).toBe(0);
+  expect(empty.truncated).toBe(false);
+
+  const running = summarizeNodeReceipt({
+    item_id: "nd-e796eb94609d4ad6",
+    status: "claimed",
+    receipt: null,
+  });
+  expect(running.hasReceipt).toBe(false);
+  expect(running.inProgress).toBe(true);
+});
+
+it("shows the node receipt answer on RunDetailPage for node-backed dispatch runs and refetches on Refresh", async () => {
+  let receiptText = "<b>escaped</b>\nCompleted step 1.";
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "dispatch",
+            status: "finished",
+            outcome: "finished",
+            ended_at: "2026-12-30T16:25:00Z",
+            evidence_ref: "node:Desktop:nd-e796eb94609d4ad6",
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items" && args.item_id === "nd-e796eb94609d4ad6") {
+      return [
+        200,
+        {
+          item: {
+            item_id: "nd-e796eb94609d4ad6",
+            node: "Desktop",
+            agent: "builder-1",
+            status: "finished",
+            receipt: {
+              status: "finished",
+              text: receiptText,
+              exit_code: 0,
+              files_modified: ["README.md"],
+              truncated: false,
+            },
+          },
+        },
+      ];
+    }
+    return [404, { message: "unexpected tool" }];
+  };
+
+  openApp("/ui/app/runs/run-3480-1");
+  const answerRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(await within(answerRegion).findByText("exit code 0")).toBeTruthy();
+  expect(within(answerRegion).getByText("1 file changed")).toBeTruthy();
+  expect(answerRegion.querySelector("pre")!.textContent).toBe("<b>escaped</b>\nCompleted step 1.");
+  expect(answerRegion.querySelector("b")).toBeNull();
+
+  receiptText = "Updated receipt text.";
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(answerRegion.querySelector("pre")!.textContent).toBe("Updated receipt text."));
+  expect(calls.filter((c) => c.tool === "node_items")).toHaveLength(2);
+});
+
+it("shows empty-answer notice, refusal notice, and local-harness notice cleanly on RunDetailPage", async () => {
+  // 1. Empty answer on a node run
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "node",
+            status: "finished",
+            outcome: "finished",
+            evidence_ref: "node:Desktop:nd-e796eb94609d4ad6",
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items") {
+      return [
+        200,
+        {
+          item: {
+            item_id: "nd-e796eb94609d4ad6",
+            status: "finished",
+            receipt: { status: "finished", text: "", exit_code: 0, files_modified: [], truncated: false },
+          },
+        },
+      ];
+    }
+    return [404, { message: "unexpected" }];
+  };
+  openApp("/ui/app/runs/nd-e796eb94609d4ad6");
+  const emptyRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(await within(emptyRegion).findByText("This run finished without an answer.")).toBeTruthy();
+  expect(within(emptyRegion).getByText("exit code 0")).toBeTruthy();
+  expect(within(emptyRegion).getByText("0 files changed")).toBeTruthy();
+
+  // 2. node_items refused (404/403)
+  cleanup();
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "dispatch",
+            status: "finished",
+            evidence_ref: "node:Desktop:nd-0123456789abcdef",
+          }),
+        },
+      ];
+    }
+    if (tool === "node_items") {
+      return [404, { message: "no node item nd-0123456789abcdef visible to you" }];
+    }
+    return [404, { message: "unexpected" }];
+  };
+  openApp("/ui/app/runs/run-hidden-1");
+  const deniedRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect((await within(deniedRegion).findByRole("alert")).textContent).toContain(
+    "no node item nd-0123456789abcdef visible to you",
+  );
+  expect(screen.getByRole("region", { name: "Details" })).toBeTruthy();
+
+  // 3. Local harness dispatch run (does not call node_items)
+  cleanup();
+  calls = [];
+  answer = (tool, args) => {
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "dispatch",
+            status: "finished",
+            harness: "codex",
+            evidence_ref: "commit-abc123",
+          }),
+        },
+      ];
+    }
+    return [404, { message: "unexpected" }];
+  };
+  openApp("/ui/app/runs/run-local-1");
+  const localRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(within(localRegion).getByText(/local harness run \(codex\)/i)).toBeTruthy();
+  await waitFor(() => expect(calls.map((c) => c.tool)).toEqual(["run_get", "platform_object_get"]));
 });

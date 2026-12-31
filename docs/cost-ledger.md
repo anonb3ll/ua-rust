@@ -21,7 +21,8 @@
 > `agent.budget.run_stop` events. S4 is built (task #3080): Claude Code, Codex,
 > and Antigravity stream/receipt usage parsers with billing detection and
 > sticky `cost_complete`, the `ua usage measure` / `ua usage hook` interactive
-> transcript reporter, and read-only `GET /api/costs` + `/ui/costs`.
+> transcript reporter, and read-only `GET /api/costs` + `/ui/app/costs`
+> (legacy `/ui/costs` redirects).
 > Slice 2 of epic #3191 (task #3193, [team-board-and-steering.md](team-board-and-steering.md))
 > extends `policy.yaml` `budgets:` with optional `limit_tokens`
 > (`input_tokens + output_tokens` across all billing classes, with cache and
@@ -658,13 +659,14 @@ always-gated tool `budget_override_request`:
     will be counted twice. `policy.yaml` `rate_limit` and `cooldown` rules on
     `cost_record` do not count inline `task_update(run_usage)` calls (which are
     logged under `task_update`).
-- **Read-only `/api/costs` and `/ui/costs`:**
+- **Read-only `/api/costs` and `/ui/app/costs`:**
   - `GET /api/costs` accepts `group_by` (`org`, `agent`, `task`, `session`,
     `run`, `provider`, `model`, `billing`), `since`, and `until`, routing
     through `Registry::call("cost_rollup", ...)` so profiles, organization
     scoping, and `org` vs `own` visibility apply identically to MCP.
-  - `GET /ui/costs` renders the same `cost_rollup` view in the Control Center
-    with exact micro-USD formatting and a link to `/api/costs`.
+  - `/ui/app/costs` (with legacy `GET /ui/costs` redirecting `302 Found` to it)
+    renders the same `cost_rollup` view in the Control Center with exact
+    micro-USD formatting and a link to `/api/costs`.
 
 ## 9. Metered Billing and Warehouse Export Readiness
 

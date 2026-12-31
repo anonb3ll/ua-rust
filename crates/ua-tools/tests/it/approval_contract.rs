@@ -383,3 +383,59 @@ fn reusable_pass_opt_in_is_exact_and_excludes_dangerous_tools() {
         );
     }
 }
+
+#[tokio::test]
+async fn dispatch_tools_are_gates_in_handler_without_widening_handler_may_gate_tools() {
+    let reg = builtin_registry();
+    for tool in ["dispatch_task", "dispatch_resume"] {
+        let def = reg.get(tool).unwrap_or_else(|| panic!("missing tool {tool}"));
+        assert!(def.gates_in_handler, "{tool} must declare gates_in_handler");
+        assert!(def.handler_decides(&json!({})), "{tool} must answer handler_decides");
+        assert!(!def.reusable_pass_allowed, "{tool} must never allow reusable passes");
+    }
+    // Conditional handler-gating tools (`HandlerGate::Always`) must NOT be marked
+    // `gates_in_handler`, so registry policy `require_approval` rules still gate
+    // every call their handler does not gate itself.
+    for conditional in ["run_cmd", "workflow_run", "routine_fire"] {
+        if let Some(def) = reg.get(conditional) {
+            assert!(
+                !def.gates_in_handler,
+                "{conditional} must keep gates_in_handler = false so policy rules are never skipped"
+            );
+            assert!(
+                matches!(def.handler_may_gate, ua_tools::HandlerGate::Always),
+                "{conditional} must keep HandlerGate::Always"
+            );
+        }
+    }
+
+    // `approval_request` answers `GatesInHandler` for `dispatch_task` and `dispatch_resume`
+    // both with no policy file and when `preset: balanced` is active.
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "version: 1\nenabled: true\npreset: balanced\ndefault_action: allow\nrules: []\n",
+    )
+    .unwrap();
+    for with_policy in [false, true] {
+        let mut cfg = Config::for_home(dir.path().join(if with_policy { "p" } else { "n" }));
+        cfg.human_identities = vec!["operator".into()];
+        if with_policy {
+            cfg.policy_file = Some(policy_path.clone());
+        }
+        let hub = Hub::in_memory(cfg).unwrap();
+        let human = Caller { kind: ua_core::ActorKind::Human, ..Caller::local("operator", Transport::Http) };
+        for (tool, args) in [
+            ("dispatch_task", json!({ "task_id": 1, "agent": "builder-1" })),
+            ("dispatch_resume", json!({ "run_id": "run-1-deadbeef" })),
+        ] {
+            let got = reg.approval_request(&hub, &human, tool, args).await.unwrap();
+            assert_eq!(
+                got,
+                ApprovalRequest::GatesInHandler,
+                "with_policy={with_policy}: {tool} must answer GatesInHandler"
+            );
+        }
+    }
+}

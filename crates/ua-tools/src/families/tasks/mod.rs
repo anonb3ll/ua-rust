@@ -10,9 +10,10 @@
 
 pub(crate) mod comments;
 pub mod goal_links;
-mod goals;
+pub(crate) mod goals;
 mod graph;
 mod list;
+pub(crate) mod review;
 mod write;
 pub use graph::{
     DEPENDS_ON_GRAPH_ALL_ORGS_PART, DEPENDS_ON_GRAPH_PART, depends_on_all_orgs_migration_summary,
