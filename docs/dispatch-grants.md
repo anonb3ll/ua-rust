@@ -296,6 +296,24 @@ has chosen the direction: a standing grant with limits, instead of an
 approval per batch or per run. The owner has also decided its limits and
 where workers may run ([Owner decisions](#owner-decisions)).
 
+**What plan starts already cover.** Since this was designed,
+[plan starts](plan-starts.md) were built. A hub owner approves a plan and, in
+the same decision, one start of each of its tasks, and the lead then starts
+them itself. That is the narrower tool, because a person sees every prompt
+first, and it is the better choice when the work is known up front. A lead
+grant adds only what a plan start leaves out:
+
+| | Plan start | Lead grant |
+|---|---|---|
+| Work orders | Fixed and shown at approval | Written by the lead as it goes, read by no human first |
+| Starts | One per task, 10 per decision | Up to `max_runs`, retries and replacements included |
+| At once | 2 per plan | `max_concurrent` |
+| Spend limit | Policy budgets only | Policy budgets and its own |
+| Approved with | The owner's live Control Center session | A fresh passkey assertion |
+
+The two never mix: a run is started by one or the other. While a lead holds an
+unspent plan start for a task, a `grant_id` on that task is refused.
+
 A **lead grant** is a verified human's standing authorization for one named
 lead agent to start runs as other named agents, on one goal, within count,
 spend and time limits, until it expires or is revoked. The human approves
@@ -375,11 +393,11 @@ launcher (#3396). That is a later change with its own owner read.
 
 1. The lead calls `delegate` with the goal, or a task below it, as
    `parent_task_id`. This already creates the child task and stores the work
-   order on the delegation row. It gains `worktree_path` and `branch`, which
-   it records on the child task. Today only `task_claim` records them, and a
-   claim held by the lead would block the worker's dispatch (`task_claimed`).
-2. The lead calls `dispatch_task` with that child task, the worker as `agent`
-   and the `grant_id`.
+   order on the delegation row.
+2. The lead calls `dispatch_task` with that child task, the worker as `agent`,
+   the `grant_id`, and the worker's checkout as `node_cwd`
+   ([dispatch.md](dispatch.md#routing-a-run-to-a-node)). The hub records that
+   path on the child task in the transaction that spends the grant.
 
 The second call replaces check 6 of [the check at dispatch](#the-check-at-dispatch)
 and adds to the others. It passes only when:
@@ -393,23 +411,32 @@ and adds to the others. It passes only when:
   is still open, and its contract still matches `goal_digest`.
 - The resolved `workdir` is under a bound repository's roots and no other
   live run is using it (`workdir_in_use`). Two workers never share a checkout.
-  A child task with no recorded checkout under the node's roots is refused
-  (`workdir_required`): the usual fallback to the node's first root does not
-  apply.
+  A call without `node_cwd` is refused (`workdir_required`): the usual
+  fallbacks to the task's recorded worktree and the node's first root do not
+  apply. The checkout is where a run starts,
+  [not a limit](plan-starts.md#the-folder-is-not-a-limit). What a worker can
+  reach is set by its node's OS account and its backend's own sandbox.
 - `max_runs`, `max_concurrent` and the spend limit have room.
 
 **Policy still applies to every call.** A grant replaces only the approval
-that `dispatch_task` asks for itself. Each call still passes the policy file
-and `approval_tools`, and a `require_approval` rule that matches it still
-parks it for a human. A grant never satisfies or skips such a rule.
+that `dispatch_task` asks for by default. It never satisfies or skips a
+`require_approval` rule or an `approval_tools` entry that matches the call.
+
+The grant check has to enforce this itself. `dispatch_task` gates in its
+handler, so the registry no longer parks such a call: it hands the matched
+rule to the handler's own approval step
+([policy.md](policy.md#requesting-an-approval-ahead-of-a-call)), which is the
+step a grant replaces. Skipping that step alone would skip the rule too. A
+granted call, of either kind, that a rule or `approval_tools` gates is
+therefore refused (`grant_blocked_by_policy`), and nothing is parked.
 
 A lead grant is therefore useless under a policy that gates or denies
 `dispatch_task`, as the `balanced` and `locked` presets do
 ([policy.md](policy.md#1-named-presets-observe-balanced-locked)).
 `dispatch_grant_issue` evaluates the current policy for the lead and refuses
 the grant when a rule would deny its `dispatch_task` calls or park them
-(`grant_blocked_by_policy`, naming the rule). A rule added later still applies
-to every call.
+(`grant_blocked_by_policy`, naming the rule). A rule added later makes every
+later call refuse the same way.
 
 The contract check moves from the child task to the goal, and
 `dispatch-ready` is not required of the child. Every one of these is checked
@@ -538,7 +565,8 @@ On the shadow hub, with one lead grant and no human act after it is issued
 2. **Spending.** `dispatch_task(grant_id)`: the dispatch check, the frozen
    work order (`grant_prompt_override`, no reroute), the start fence for
    local runs and in `node_claim`, the per-grant and per-agent limits, the
-   run fields, the receipt and the events. The negative tests assert **no
+   run fields, the receipt and the events. A call that a `require_approval`
+   rule or `approval_tools` gates is refused. The negative tests assert **no
    admitted run and no launch**: no run past `claimed`, no spawned process, no node item handed out. They cover revoke between
    enqueue and claim, expiry between enqueue and start, a limit reached by
    a concurrent run, overlapping grants for one agent, a wrong agent, a
@@ -557,10 +585,9 @@ Lead grants follow slice 2, each step inert until slice 4:
 - **L1. Fields and issue rules.** `kind`, the fields above and every refusal
   at issue, `lead_grant_needs_isolation` and `grant_blocked_by_policy`
   included. No new way to start a run.
-- **L2. Spending.** `worktree_path` and `branch` on `delegate`, the lead's
-  `dispatch_task`, still behind the policy file
-  and every `require_approval` rule, the hub-built prompt, the spend and count
-  limits at both checks, and `workdir_in_use`. The negative tests assert no
+- **L2. Spending.** The lead's `dispatch_task` with a required `node_cwd`,
+  still behind the policy file and every `require_approval` rule, the
+  hub-built prompt, the spend and count limits at both checks, and `workdir_in_use`. The negative tests assert no
   launch: another agent, a run credential, an unnamed worker, a call a policy
   rule holds for approval, a worker on another entry's target, a task outside
   the goal, a delegation the lead did not write, a closed or changed goal, two
