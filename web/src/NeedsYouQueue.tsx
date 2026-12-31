@@ -1,13 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fetchSession, profileCapabilityHint, sessionHasCapability } from "./api";
 import {
   acceptTaskReview,
   answerQuestion,
-  hasNoQueue,
+  joinNames,
   needsYouKey,
   needsYouQuery,
+  noQueueMessage,
   sendBackTaskReview,
   type NeedsYouRow,
   type Question,
@@ -35,6 +36,12 @@ const BLOCKS_LABEL: Record<string, string> = {
   part: "Blocks part of the agent's work",
   nothing: "Blocks nothing",
 };
+
+type PendingAction =
+  | { kind: "answer"; id: string }
+  | { kind: "accept"; taskId: number }
+  | { kind: "send_back"; taskId: number }
+  | null;
 
 /** Another agent's words: kept apart from the page's own text and its direction. */
 function Words({ children }: { children: string }) {
@@ -109,11 +116,28 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
   const sources = Object.entries(data?.sources ?? {});
   const failed = sources.filter(([, s]) => s.error !== undefined).map(([name]) => SOURCE_LABEL[name] ?? name);
   const cut = sources.filter(([, s]) => (s.total ?? 0) > (s.shown ?? 0));
+  const refusalMessage = queue.isError ? noQueueMessage(queue.error) : null;
+  const headingSuffix = data
+    ? data.total != null
+      ? ` (${data.total})`
+      : data.rows.length === 0
+        ? " (incomplete)"
+        : ` (${data.rows.length}+)`
+    : "";
+  const pendingAction: PendingAction =
+    answer.isPending && answer.variables
+      ? { kind: "answer", id: answer.variables.id }
+      : accept.isPending && accept.variables
+        ? { kind: "accept", taskId: accept.variables.task_id }
+        : sendBack.isPending && sendBack.variables
+          ? { kind: "send_back", taskId: sendBack.variables.task_id }
+          : null;
+  const busy = answer.isPending || accept.isPending || sendBack.isPending;
 
   return (
     <section aria-labelledby="needs-you-h" className="mb-8">
       <h2 id="needs-you-h" className="text-lg font-semibold">
-        Waiting for you{data ? ` (${data.total ?? `${data.rows.length}+`})` : ""}
+        Waiting for you{headingSuffix}
       </h2>
       {sent && (
         <p role="status" className={`my-2 text-sm ${sent.ok ? "text-ok" : "text-warn"}`}>
@@ -126,13 +150,8 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
           Loading what waits for you…
         </p>
       )}
-      {queue.isError && hasNoQueue(queue.error) && (
-        <p className="mt-2 text-sm text-muted">
-          Your access to this organization does not include answering questions or deciding approvals, so nothing waits
-          for you here.
-        </p>
-      )}
-      {queue.isError && !hasNoQueue(queue.error) && (
+      {refusalMessage && <p className="mt-2 text-sm text-muted">{refusalMessage}</p>}
+      {queue.isError && !refusalMessage && (
         <p role="alert" className="my-2 text-sm text-danger">
           Could not load what waits for you: {queue.error.message}{" "}
           <button type="button" className="btn ml-2" onClick={() => void queue.refetch()}>
@@ -142,7 +161,10 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
       )}
       {failed.length > 0 && (
         <p role="alert" className="my-2 text-sm text-warn">
-          Could not read your {failed.join(" and ")}, so this list is not complete.
+          Could not read your {joinNames(failed)}, so this list is not complete.{" "}
+          <button type="button" className="btn ml-2" onClick={() => void queue.refetch()}>
+            Try again
+          </button>
         </p>
       )}
       {cut.map(([name, s]) => (
@@ -159,7 +181,8 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
             <li key={`${row.kind}-${row.id}`}>
               <Row
                 row={row}
-                busy={answer.isPending || accept.isPending || sendBack.isPending}
+                busy={busy}
+                pendingAction={pendingAction}
                 canAccept={canAccept}
                 canSendBack={canSendBack}
                 reviewProfileHint={reviewProfileHint}
@@ -185,6 +208,7 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
 function Row({
   row,
   busy,
+  pendingAction,
   canAccept,
   canSendBack,
   reviewProfileHint,
@@ -194,6 +218,7 @@ function Row({
 }: {
   row: NeedsYouRow;
   busy: boolean;
+  pendingAction: PendingAction;
   canAccept: boolean;
   canSendBack: boolean;
   reviewProfileHint: string | null;
@@ -221,6 +246,14 @@ function Row({
     row.waiting_review_run_id.length > 0 &&
     typeof row.review_generation === "number" &&
     row.review_generation >= 1;
+  const pendingReviewAction =
+    row.kind === "task" && pendingAction?.kind === "accept" && pendingAction.taskId === Number(row.id)
+      ? "accept"
+      : row.kind === "task" && pendingAction?.kind === "send_back" && pendingAction.taskId === Number(row.id)
+        ? "send_back"
+        : null;
+  const sendingAnswer =
+    row.kind === "question" && pendingAction?.kind === "answer" && pendingAction.id === String(row.id);
   const facts = [
     row.blocks ? (BLOCKS_LABEL[row.blocks] ?? row.blocks) : "Not said what it blocks",
     row.minutes ? `about ${row.minutes} min` : "no time estimate",
@@ -263,9 +296,12 @@ function Row({
         {row.why ? <Words>{row.why}</Words> : <span className="text-muted">No reason given.</span>}
       </p>
       {hasPendingReview && row.evidence_ref && (
-        <p className="mt-2 text-xs text-muted">
-          Evidence: <code className="wrap-anywhere">{row.evidence_ref}</code>
-        </p>
+        <details className="mt-2 text-xs text-muted">
+          <summary className="cursor-pointer">Technical details</summary>
+          <p className="mt-1">
+            Evidence: <code className="wrap-anywhere">{row.evidence_ref}</code>
+          </p>
+        </details>
       )}
       {hasPendingReview && (
         <NodeRunAnswer
@@ -301,6 +337,7 @@ function Row({
           runId={row.waiting_review_run_id}
           reviewGeneration={row.review_generation}
           busy={busy}
+          pendingReviewAction={pendingReviewAction}
           canAccept={canAccept}
           canSendBack={canSendBack}
           reviewProfileHint={reviewProfileHint}
@@ -308,7 +345,7 @@ function Row({
           onSendBack={onSendBack}
         />
       )}
-      {row.question && <AnswerForm q={row.question} busy={busy} onAnswer={onAnswer} />}
+      {row.question && <AnswerForm q={row.question} busy={busy} sending={sendingAnswer} onAnswer={onAnswer} />}
     </article>
   );
 }
@@ -318,6 +355,7 @@ function TaskReviewActions({
   runId,
   reviewGeneration,
   busy,
+  pendingReviewAction,
   canAccept,
   canSendBack,
   reviewProfileHint,
@@ -328,6 +366,7 @@ function TaskReviewActions({
   runId: string;
   reviewGeneration: number;
   busy: boolean;
+  pendingReviewAction: "accept" | "send_back" | null;
   canAccept: boolean;
   canSendBack: boolean;
   reviewProfileHint: string | null;
@@ -343,6 +382,11 @@ function TaskReviewActions({
   const [sendingBack, setSendingBack] = useState(false);
   const [note, setNote] = useState("");
   const [noteError, setNoteError] = useState<string | null>(null);
+  const noteRef = useRef<HTMLTextAreaElement>(null);
+  const showSendBackForm = sendingBack && canSendBack;
+  useEffect(() => {
+    if (showSendBackForm) noteRef.current?.focus();
+  }, [showSendBackForm]);
   return (
     <div className="mt-3 grid gap-2 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -353,11 +397,12 @@ function TaskReviewActions({
           title={!canAccept ? (reviewProfileHint ?? undefined) : undefined}
           onClick={() => onAccept(taskId, runId, reviewGeneration)}
         >
-          Accept
+          {pendingReviewAction === "accept" ? "Accepting…" : "Accept"}
         </button>
         <button
           type="button"
           className="btn"
+          aria-expanded={showSendBackForm}
           disabled={busy || !canSendBack}
           title={!canSendBack ? (reviewProfileHint ?? undefined) : undefined}
           onClick={() => {
@@ -371,12 +416,17 @@ function TaskReviewActions({
           Open task #{taskId}
         </Link>
       </div>
+      {(canAccept || canSendBack) && (
+        <p className="text-xs text-muted">
+          Accept marks this task done. Send back returns it to the agent with your note.
+        </p>
+      )}
       {reviewProfileHint && (
         <p data-slot="review-profile-note" className="text-xs text-warn">
           {reviewProfileHint}
         </p>
       )}
-      {sendingBack && canSendBack && (
+      {showSendBackForm && (
         <form
           className="grid gap-2"
           onSubmit={(e) => {
@@ -396,6 +446,7 @@ function TaskReviewActions({
           <label className="grid gap-1">
             <span className="text-xs text-muted">Note for the agent (required)</span>
             <textarea
+              ref={noteRef}
               rows={2}
               value={note}
               onChange={(e) => setNote(e.target.value)}
@@ -409,9 +460,21 @@ function TaskReviewActions({
               {noteError}
             </p>
           )}
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             <button type="submit" className="btn btn-primary" disabled={busy}>
-              Confirm send back
+              {pendingReviewAction === "send_back" ? "Sending back…" : "Confirm send back"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                setSendingBack(false);
+                setNote("");
+                setNoteError(null);
+              }}
+            >
+              Cancel
             </button>
           </div>
         </form>
@@ -423,10 +486,12 @@ function TaskReviewActions({
 function AnswerForm({
   q,
   busy,
+  sending,
   onAnswer,
 }: {
   q: Question;
   busy: boolean;
+  sending: boolean;
   onAnswer: (option: string | undefined, text: string) => void;
 }) {
   const [option, setOption] = useState<string>();
@@ -464,6 +529,18 @@ function AnswerForm({
               </span>
             </label>
           ))}
+          {option !== undefined && (
+            <div>
+              <button
+                type="button"
+                className="btn text-xs"
+                disabled={busy}
+                onClick={() => setOption(undefined)}
+              >
+                Clear choice
+              </button>
+            </div>
+          )}
         </fieldset>
       )}
       <label className="grid gap-1">
@@ -485,7 +562,7 @@ function AnswerForm({
       )}
       <div className="flex flex-wrap items-center gap-3">
         <button type="submit" className="btn btn-primary" disabled={busy || (!option && text.trim() === "")}>
-          {busy ? "Sending…" : "Send answer"}
+          {sending ? "Sending…" : "Send answer"}
         </button>
         <span className="text-muted">
           {q.needs_go
