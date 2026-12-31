@@ -989,6 +989,7 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
                 }
                 _ => None,
             };
+            let mut started = Vec::new();
             let ts = now();
             for d in a.decisions.iter().filter(|d| !d.approve) {
                 let Some(row) = rows.iter().find(|r| r.idx == d.index) else { continue };
@@ -1071,7 +1072,11 @@ pub(crate) async fn work_proposal_decide(ctx: ToolCtx, a: DecideArgs) -> UaResul
                 )?;
                 if let Some((offer, proof)) = &offer {
                     plan_starts::approve(tx, &cfg, proof, &org, &pid, offer, d.index, task_id)?;
+                    started.push(task_id);
                 }
+            }
+            if let Some((offer, proof)) = &offer {
+                plan_starts::tell_lead(tx, &cfg, proof, &org, &pid, offer, &started)?;
             }
             refresh(tx, &org, &pid)?;
             Ok(json!({ "ok": true, "proposal": public(tx, &org, &load(tx, &org, &pid)?, true)? }))

@@ -43,6 +43,9 @@ for review (`review_on_finish`).
 
 ## Starting
 
+The lead gets one message from `hub-plans` naming the plan and the tasks it
+may start. The message grants nothing.
+
 `work_proposal_get` lists the plan's `starts`; each unspent one carries
 `start_args`. The lead calls `dispatch_task` with exactly those arguments, as
 itself: a dispatch run's credential or an OAuth sign-in is refused
