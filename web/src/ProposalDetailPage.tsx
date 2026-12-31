@@ -19,11 +19,11 @@ import {
   formatTimeoutLimit,
   getPlanStartAccess,
   getProposalDecideAccess,
-  isPlanStartEndedWithoutRun,
   MAX_PLAN_START_HOURS,
   MAX_PLAN_STARTS,
   MAX_PLANNED_RUN_TIMEOUT_MIN,
   MAX_STOP_REASON_LEN,
+  offersManualStart,
   type PlanStartAccess,
   type PlanStartPreview,
   type PlanStartRow,
@@ -1559,9 +1559,7 @@ function ProposalItemCard({
   const scopeFiles = item.scope?.files ?? [];
   const startSearch = buildStartFromPlanSearch(item);
   const startRunId = itemStart?.run_id?.trim() || null;
-  const showStartThisTask = Boolean(
-    startSearch && (!itemStart || isPlanStartEndedWithoutRun(itemStart)),
-  );
+  const showStartThisTask = offersManualStart(item, itemStart);
   const startRefusal = showStartThisTask ? formatStartTaskRefusal(startAccess) : null;
 
   return (

@@ -713,6 +713,63 @@ async fn a_stop_ends_what_has_not_begun_and_lists_what_has() {
     assert_eq!(h.text("SELECT status FROM node_dispatch"), "claimed");
 }
 
+/// Each way to end a run nobody claimed ends its start with it, once.
+#[tokio::test]
+async fn a_run_cancelled_before_it_begins_ends_its_start() {
+    for how in ["dispatch_cancel", "node_item_cancel", "agent_pause", "session_rotate", "wait_expired"] {
+        let h = H::new().await;
+        let (pid, s) = h.queued().await;
+        let run = h.text("SELECT run_id FROM plan_starts");
+        let item = h.text("SELECT id FROM node_dispatch");
+        let (worker, operator) = (agent("builder-1"), h.person("operator"));
+        match how {
+            "dispatch_cancel" => {
+                let v = h.ok(&operator, how, json!({ "run_id": run, "reason": "not now" })).await;
+                assert_eq!(v["state"], "cancelled", "{v}");
+            }
+            "node_item_cancel" => {
+                h.act_ok(&worker, how, json!({ "item_id": item, "reason": "not now" })).await;
+            }
+            "agent_pause" => {
+                h.act_ok(&operator, how, json!({ "agent": "builder-1", "reason": "not now" })).await;
+            }
+            "session_rotate" => {
+                let v = h.ok(&worker, "session_start", json!({ "agent": "builder-1", "kind": "test" })).await;
+                let args = json!({ "session_id": v["session_id"], "item_id": item, "run_id": run });
+                h.act_ok(&worker, how, args).await;
+            }
+            _ => {
+                h.sql(
+                    "UPDATE node_dispatch SET wait_reason = 'node_offline', \
+                     wait_expires_at = '2020-01-01T00:00:00+00:00'",
+                );
+                assert!(h.claim().await["item"].is_null());
+            }
+        }
+        let why = if how == "wait_expired" { how } else { "run_cancelled" };
+        assert_eq!(h.start_state(), ("stopped".into(), why.into()), "{how}");
+        assert_eq!(h.num(ENDED_COUNT), 1, "{how}");
+        let ended = h.text(ENDED);
+        assert!(ended.contains(why) && ended.contains(&run), "{how}: {ended}");
+        assert_eq!(h.approval(&s), "consumed", "{how}: the approval was used and stays used");
+        // The plan says so, and that the task can still be worked on.
+        let p = h.act_ok(&agent("lead-1"), "work_proposal_get", json!({ "proposal_id": pid })).await;
+        assert_eq!(p["proposal"]["starts"][0]["state"], "stopped", "{how}: {p}");
+        assert_eq!(p["proposal"]["items"][0]["task_status"], "doing", "{how}: {p}");
+        // Stopping the plan afterwards records nothing twice.
+        h.owner("work_proposal_starts_stop", json!({ "proposal_id": pid })).await;
+        assert_eq!(h.num(ENDED_COUNT), 1, "{how}");
+    }
+
+    // Work a node already has keeps its start: it began.
+    let h = H::new().await;
+    h.queued().await;
+    assert!(!h.claim().await["item"].is_null());
+    let run = h.text("SELECT run_id FROM plan_starts");
+    h.ok(&h.person("operator"), "dispatch_cancel", json!({ "run_id": run, "reason": "stop" })).await;
+    assert_eq!((h.start_state().0.as_str(), h.num(ENDED_COUNT)), ("spent", 0));
+}
+
 #[tokio::test]
 async fn two_calls_at_once_spend_one_start_and_a_busy_worker_waits() {
     let h = H::new().await;

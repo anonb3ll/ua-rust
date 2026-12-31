@@ -51,7 +51,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{ActorKind, Caller, UaError, UaResult};
-use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
+use ua_store::{EventInput, SchemaPart, WriteTx, ledger, plan_starts};
 
 use super::agents::verified;
 use super::{governance, nodes};
@@ -1399,6 +1399,7 @@ pub(crate) fn cancel_item(
         record(tx, org, "cancelled", json!({ "node": item.node, "item_id": id, "reason": reason }), actor)?;
         relay::drop_open_followups(tx, org, id, "item_cancelled")?;
         credentials::revoke_for_item(tx, org, id, "cancelled", actor)?;
+        plan_starts::end_unclaimed(tx, org, item.run_id.as_deref(), plan_starts::RUN_CANCELLED, actor, &ts)?;
         let run = close_linked_cancel(tx, &item, actor)?;
         return Ok(
             json!({ "item_id": id, "status": "cancelled", "cancel_requested": true, "changed": true, "run_outcome": run }),
@@ -1762,6 +1763,14 @@ pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<(&str, &str)>, actor: 
                 actor,
             )?;
             relay::drop_open_followups(tx, &item.org_id, &item.id, "session_ended_before_delivery")?;
+            plan_starts::end_unclaimed(
+                tx,
+                &item.org_id,
+                item.run_id.as_deref(),
+                plan_starts::WAIT_EXPIRED,
+                actor,
+                &ts,
+            )?;
             command::record_completion(tx, &item, "failed", &receipt)?;
             close_linked_run(tx, &item, "failed", Some(WAIT_EXPIRED), actor, false)?;
             expired.push(item.id);

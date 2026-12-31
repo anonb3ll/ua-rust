@@ -116,6 +116,13 @@ longer holds. The claim then cancels it, names the reason on the item, and
 records the end of the start. Work a node has already begun is not stopped by
 any of this.
 
+A queued run can also be cancelled directly: by `dispatch_cancel`, a halt, a
+hold, a budget limit, an agent stop or a session that rotates. That ends its
+start as `run_cancelled` in the same step (`wait_expired` when the run waited
+too long). A `stopped` start therefore never began, even when it names a run,
+and the plan page offers **Start this task** again while the task is open. A
+start whose node had already claimed the work stays `spent`.
+
 `work_proposal_starts_stop` (`proposal_id`, `reason`; the people who may
 decide the plan) revokes every unspent start and cancels queued runs. It names
 the runs a node is already working on; `dispatch_cancel` stops those. It works

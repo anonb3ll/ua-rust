@@ -111,6 +111,8 @@ const PLAN_START_REASON_LABELS = new Map<string, string>([
   ["node_missing", "computer is no longer registered"],
   ["node_changed", "computer settings changed"],
   ["run_changed", "what would run changed"],
+  ["run_cancelled", "the run was cancelled before it began"],
+  ["wait_expired", "the run waited too long to begin"],
 ]);
 
 /** Plain-English label for known start state reasons, leaving unknown reasons as they came. */
@@ -160,6 +162,8 @@ export interface ProposalItem {
   decided_by?: string | null;
   decided_at?: string | null;
   task_id?: number | null;
+  /** The task's status now; absent before approval and on older hubs. */
+  task_status?: string | null;
 }
 
 export interface WorkProposalSummary {
@@ -589,12 +593,22 @@ export function findPlanStartForItem(
 }
 
 /**
- * Whether an approved start row ended without creating a run, so the task card
- * should offer manual "Start this task" again.
+ * Whether an approved start ended before any work began, so the task card
+ * should offer manual "Start this task" again. The hub only stops a start whose
+ * run was still queued, so a stopped start with a run id never began either.
  */
-export function isPlanStartEndedWithoutRun(start: PlanStartRow): boolean {
-  if (start.run_id && start.run_id.trim()) return false;
+export function isPlanStartEndedBeforeWork(start: PlanStartRow): boolean {
   return start.state === "stopped" || start.state === "expired" || start.state === "void";
+}
+
+/**
+ * Whether the card offers manual "Start this task": the item has a planned run
+ * and an unfinished task, and no approved start is waiting or has begun work.
+ */
+export function offersManualStart(item: ProposalItem, start: PlanStartRow | null): boolean {
+  if (!buildStartFromPlanSearch(item)) return false;
+  if (item.task_status && item.task_status !== "open" && item.task_status !== "doing") return false;
+  return !start || isPlanStartEndedBeforeWork(start);
 }
 
 export function draftFromProposalItem(item: ProposalItem): ProposalItemEditDraft {

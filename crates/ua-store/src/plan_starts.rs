@@ -506,6 +506,18 @@ pub fn mark_node(tx: &mut WriteTx<'_>, org: &str, node_id: &str, reason: &str) -
     )?)
 }
 
+/// `(item index, task status)` of every item of a proposal that has a task.
+pub fn task_statuses(c: &Connection, org: &str, proposal_id: &str) -> UaResult<Vec<(i64, String)>> {
+    let mut stmt = c.prepare(
+        "SELECT i.idx, t.status FROM work_proposal_items i JOIN tasks t ON t.org_id = i.org_id AND t.id = i.task_id \
+         WHERE i.org_id = ?1 AND i.proposal_id = ?2 ORDER BY i.idx",
+    )?;
+    let rows = stmt
+        .query_map(params![org, proposal_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// `(item id, status)` of the node item that carries run `run_id`.
 pub fn item_of_run(c: &Connection, org: &str, run_id: &str) -> UaResult<Option<(String, String)>> {
     Ok(c.query_row(
@@ -530,6 +542,30 @@ pub fn stop_spent(tx: &mut WriteTx<'_>, s: &PlanStart, reason: &str, by: &str, n
     }
     append_event(tx, &s.org_id, "start_ended", event(s, "stopped", Some(reason)), by)?;
     Ok(true)
+}
+
+/// The run never began: a queued node item was cancelled, whoever did it.
+pub const RUN_CANCELLED: &str = "run_cancelled";
+/// The run never began: its queued node item waited too long.
+pub const WAIT_EXPIRED: &str = "wait_expired";
+
+/// End the start whose queued node item just ended without being claimed.
+/// Every path that ends a queued item calls this in the same transaction, so
+/// `stopped` with a `run_id` always means the run never began. Does nothing
+/// for an item no plan started, or a start that has already ended.
+pub fn end_unclaimed(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    run_id: Option<&str>,
+    reason: &str,
+    by: &str,
+    now: &str,
+) -> UaResult<bool> {
+    let Some(run_id) = run_id else { return Ok(false) };
+    match for_run(tx, org, run_id)? {
+        Some(s) => stop_spent(tx, &s, reason, by, now),
+        None => Ok(false),
+    }
 }
 
 /// Append `agent.work_proposal.<kind>` to the ledger of the starts' organization.
