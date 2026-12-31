@@ -284,6 +284,35 @@ async fn retire_then_forget_never_revives_a_static_or_managed_token() {
     );
 }
 
+/// Revoking one managed token by its id ends that bearer on its next request
+/// and leaves the same agent's other bearer working.
+#[tokio::test]
+async fn a_token_revoked_by_id_stops_authenticating_and_its_sibling_does_not() {
+    let hub = hub();
+    let sibling = "a-second-token-not-real-0123456789abcdef";
+    issue(&hub, "heron-agent", sibling).await;
+    for token in [A_TOKEN, sibling] {
+        assert_eq!(call(&hub, token, "session_list", json!({})).await.status(), StatusCode::OK);
+    }
+    let id: i64 = text(
+        &hub,
+        &format!("SELECT CAST(id AS TEXT) FROM agent_tokens WHERE token_hash = '{}'", digest(A_TOKEN)),
+    )
+    .parse()
+    .unwrap();
+    // The agent cannot revoke its own or its sibling's token.
+    let resp = call(&hub, sibling, "agent_token_revoke", json!({ "token_id": id })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = call(&hub, OPERATOR_TOKEN, "agent_token_revoke", json!({ "token_id": id })).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", json_body(resp).await);
+    assert_eq!(call(&hub, A_TOKEN, "session_list", json!({})).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&hub, sibling, "session_list", json!({})).await.status(), StatusCode::OK);
+    // Static tokens and another organization's managed token are untouched.
+    for token in [AGENT_STATIC_TOKEN, B_TOKEN] {
+        assert_eq!(call(&hub, token, "session_list", json!({})).await.status(), StatusCode::OK);
+    }
+}
+
 /// `(label, organization, principal)` of a resolved bearer.
 type Resolved = (String, String, Option<(ua_core::PrincipalKind, String)>);
 
