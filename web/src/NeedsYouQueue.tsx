@@ -5,7 +5,6 @@ import { fetchSession, profileCapabilityHint, sessionHasCapability } from "./api
 import {
   acceptTaskReview,
   answerQuestion,
-  joinNames,
   needsYouKey,
   needsYouQuery,
   noQueueMessage,
@@ -17,6 +16,7 @@ import { NodeRunAnswer } from "./NodeRunAnswer";
 import { Problem } from "./Problem";
 import { formatTaskRunCount, parseNodeItemIdFromEvidenceRef, runKeys } from "./runs";
 import { taskKeys } from "./tasks";
+import { joinNames } from "./text";
 import { timeAgo } from "./time";
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -62,9 +62,7 @@ export function NeedsYouQueue({ pollMs }: { pollMs: number | false }) {
     !canAccept || !canSendBack
       ? profileCapabilityHint(
           sessionQuery.data,
-          [!canAccept ? "Accept" : null, !canSendBack ? "Send back" : null]
-            .filter(Boolean)
-            .join(" and "),
+          [...(canAccept ? [] : ["Accept"]), ...(canSendBack ? [] : ["Send back"])],
           ["task_update"],
         )
       : null;

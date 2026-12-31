@@ -110,12 +110,6 @@ export function noQueueMessage(error: unknown): string | null {
   return "Your access to this organization does not include answering questions, reviewing tasks, or deciding approvals and plans, so nothing waits for you here.";
 }
 
-export function joinNames(names: readonly string[]): string {
-  if (names.length <= 1) return names[0] ?? "";
-  const last = names[names.length - 1] ?? "";
-  return `${names.slice(0, -1).join(", ")} and ${last}`;
-}
-
 export const needsYouQuery = (pollMs: number | false = false) =>
   queryOptions({
     queryKey: needsYouKey,

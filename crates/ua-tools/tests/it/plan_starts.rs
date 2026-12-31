@@ -311,6 +311,7 @@ async fn an_approved_plan_lets_its_lead_start_exactly_the_shown_work_once() {
     let prompt = shown["starts"][0]["prompt"].as_str().unwrap();
     let prompt = prompt.replace("{task_id}", &tid.to_string()).replace("{run_id}", &run_id);
     assert!(prompt.contains("at most 7000 characters"), "the node keeps 8000 and drops the rest: {prompt}");
+    assert!(prompt.contains("plain path:line, not as a link"), "links use up the limit: {prompt}");
     assert_eq!(h.text("SELECT prompt FROM node_dispatch"), prompt);
     assert_eq!(h.start_state().0, "spent");
     assert_eq!(h.approval(&s), "consumed");
