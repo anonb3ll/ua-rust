@@ -2398,8 +2398,8 @@ mod tests {
         let reg = builtin_registry();
         let recipient = verified_agent("builder-1");
 
-        // All four production `send_system` service names plus `"system"`.
-        let senders = ["hub-delegations", "hub-questions", "hub-node", "pr-watch", "system"];
+        // All five production `send_system` service names plus `"system"`.
+        let senders = ["hub-delegations", "hub-questions", "hub-node", "hub-plans", "pr-watch", "system"];
         for (i, from) in senders.iter().enumerate() {
             let sent = hub
                 .db()

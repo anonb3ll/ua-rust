@@ -294,6 +294,16 @@ async fn an_approved_plan_lets_its_lead_start_exactly_the_shown_work_once() {
     ));
     assert_eq!(row, "dispatch_task|approved|lead-1|agent|id-lead-1|operator|user|1");
     assert_eq!(h.runs(), 0, "approving starts nothing by itself");
+    // The lead, and only the lead, is told what it may start.
+    let mail = h.act_ok(&agent("lead-1"), "message_inbox", json!({})).await;
+    assert_eq!(mail["messages"].as_array().map(Vec::len), Some(1), "{mail}");
+    let m = &mail["messages"][0];
+    assert_eq!((&m["from_agent"], &m["sender_kind"]), (&json!("hub-plans"), &json!("hub")));
+    for part in [pid.as_str(), &format!("#{tid}"), "4 h", "approves nothing"] {
+        assert!(m["body"].as_str().unwrap().contains(part), "{part:?} is missing from {m}");
+    }
+    let other = h.act_ok(&agent("builder-1"), "message_inbox", json!({})).await;
+    assert_eq!(other["messages"], json!([]), "{other}");
 
     // The lead starts it; the prompt is the shown one with its two ids filled.
     let out = h.ok(&agent("lead-1"), "dispatch_task", s["start_args"].clone()).await;
@@ -326,6 +336,8 @@ async fn approving_without_starts_creates_none_and_the_lead_gains_nothing() {
         ["proposal"]
         .clone();
     assert!(p["starts"].is_null(), "{p}");
+    let mail = h.act_ok(&agent("lead-1"), "message_inbox", json!({})).await;
+    assert_eq!(mail["messages"], json!([]), "no start, no message: {mail}");
     let e = h
         .call(
             &agent("lead-1"),

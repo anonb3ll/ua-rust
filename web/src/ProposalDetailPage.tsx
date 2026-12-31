@@ -272,7 +272,7 @@ export function ProposalDetailPage({ id }: { id: string }) {
         const startsText = startCount === 1 ? "1 approved start" : `${startCount} approved starts`;
         setNotice({
           ok: true,
-          text: `Approved and created ${tasksText} with ${startsText} (valid ${hours} h). Lead ${preview.lead} may start each once.`,
+          text: `Approved and created ${tasksText} with ${startsText} (valid ${hours} h). Lead ${preview.lead} was notified and may start each once.`,
         });
         client.setQueryData(proposalKeys.detail(trimmed), { proposal: res.proposal });
         void client.invalidateQueries({ queryKey: proposalKeys.all });

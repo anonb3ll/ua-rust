@@ -431,7 +431,10 @@ fn check_value(value: &str) -> UaResult<()> {
     Ok(())
 }
 
-fn expires_at(ttl_days: Option<u32>) -> UaResult<Option<String>> {
+/// When a managed token issued now with `ttl_days` expires; `None` never does.
+/// The one expiry rule: `agent_token_issue`, `agent_token_rotate` and
+/// `ua token issue --ttl-days` all use it.
+pub fn expires_at(ttl_days: Option<u32>) -> UaResult<Option<String>> {
     match ttl_days {
         None => Ok(None),
         Some(0) => Err(UaError::invalid("ttl_days must be positive")),

@@ -825,7 +825,9 @@ it("previews full prompts and approves starts with expected_preview_sha256", asy
   // Confirm approve and start.
   fireEvent.click(within(previewRegion).getByRole("button", { name: "Confirm approve and start" }));
   expect(
-    await screen.findByText(/Approved and created task #500 with 1 approved start \(valid 4 h\)/),
+    await screen.findByText(
+      /Approved and created task #500 with 1 approved start \(valid 4 h\)\. Lead lead-1 was notified/,
+    ),
   ).toBeTruthy();
   expect(decideCalls).toEqual([
     {
