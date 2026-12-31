@@ -441,6 +441,29 @@ export function buildStartFromPlanSearch(item: ProposalItem): Record<string, str
   };
 }
 
+/** Find the approved start row matching a proposal item, if any. */
+export function findPlanStartForItem(
+  starts: readonly PlanStartRow[] | undefined,
+  item: ProposalItem,
+): PlanStartRow | null {
+  if (!starts || starts.length === 0) return null;
+  const byIndex = starts.find((s) => s.index === item.index);
+  if (byIndex) return byIndex;
+  if (typeof item.task_id === "number") {
+    return starts.find((s) => s.task_id === item.task_id) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Whether an approved start row ended without creating a run, so the task card
+ * should offer manual "Start this task" again.
+ */
+export function isPlanStartEndedWithoutRun(start: PlanStartRow): boolean {
+  if (start.run_id && start.run_id.trim()) return false;
+  return start.state === "stopped" || start.state === "expired" || start.state === "void";
+}
+
 export function draftFromProposalItem(item: ProposalItem): ProposalItemEditDraft {
   const pr = item.planned_run;
   return {

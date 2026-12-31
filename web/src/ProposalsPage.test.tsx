@@ -18,7 +18,9 @@ import { PlansPage } from "./PlansPage";
 import {
   buildProposalItemEdits,
   buildStartFromPlanSearch,
+  findPlanStartForItem,
   formatTimeoutLimit,
+  isPlanStartEndedWithoutRun,
   isWorkProposalId,
   type WorkProposalDetail,
 } from "./proposals";
@@ -79,9 +81,13 @@ let currentProposal: WorkProposalDetail;
 let decideCalls: Array<Record<string, unknown>>;
 let decideAnswer: (params: Record<string, unknown>) => [number, unknown];
 let previewCalls: Array<Record<string, unknown>>;
-let previewAnswer: (params: Record<string, unknown>) => [number, unknown];
+let previewAnswer: (
+  params: Record<string, unknown>,
+) => [number, unknown] | Promise<[number, unknown]>;
 let stopStartsCalls: Array<Record<string, unknown>>;
-let stopStartsAnswer: (params: Record<string, unknown>) => [number, unknown];
+let stopStartsAnswer: (
+  params: Record<string, unknown>,
+) => [number, unknown] | Promise<[number, unknown]>;
 let dispatchCalls: Array<Record<string, unknown>>;
 let approvalDetailBody: Record<string, unknown>;
 
@@ -282,12 +288,12 @@ beforeEach(() => {
       }
       if (action === "work_proposal_start_preview") {
         previewCalls.push(params);
-        const [status, body] = previewAnswer(params);
+        const [status, body] = await previewAnswer(params);
         return Response.json(body, { status });
       }
       if (action === "work_proposal_starts_stop") {
         stopStartsCalls.push(params);
-        const [status, body] = stopStartsAnswer(params);
+        const [status, body] = await stopStartsAnswer(params);
         return Response.json(body, { status });
       }
       if (action === "needs_you") {
@@ -510,6 +516,28 @@ it("helper functions validate proposal ids, timeouts, edits, and Start prefill l
     timeoutText: "180",
   });
   expect(cleared).toEqual({ ok: true, edits: { clear_planned_run: true } });
+
+  const baseStart = {
+    index: 0,
+    task_id: 500,
+    approval_id: 77,
+    lead: "lead-1",
+    agent: "builder-1",
+    node: "workstation",
+    state: "active",
+    state_reason: null,
+    run_id: null,
+    expires_at: "2026-12-30T22:00:00Z",
+  };
+  expect(findPlanStartForItem([baseStart], { ...item, status: "approved", task_id: 500 })).toEqual(
+    baseStart,
+  );
+  expect(isPlanStartEndedWithoutRun(baseStart)).toBe(false);
+  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "spent", run_id: "run-1" })).toBe(false);
+  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "stopped", run_id: "run-1" })).toBe(false);
+  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "stopped", run_id: null })).toBe(true);
+  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "expired", run_id: null })).toBe(true);
+  expect(isPlanStartEndedWithoutRun({ ...baseStart, state: "void", run_id: null })).toBe(true);
 });
 
 it("lists Proposed plans on PlansPage as plain text and opens detail view", async () => {
@@ -1163,4 +1191,404 @@ it("refreshes the proposal detail page live when a start_spent event arrives (#3
   expect(
     within(startsSection).getByRole("link", { name: /run-live-9/ }).getAttribute("href"),
   ).toBe("/ui/app/runs/run-live-9");
+});
+
+it("disables the clicked preview button with 'Loading preview…', then focuses and scrolls the preview heading respecting reduced motion", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
+  const originalScrollIntoView = Element.prototype.scrollIntoView;
+  const scrollIntoView = vi.fn();
+  Element.prototype.scrollIntoView = scrollIntoView;
+  let reducedMotion = false;
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      matches: reducedMotion && query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  );
+
+  try {
+    const defaultPreview = previewAnswer;
+    let resolvePreview!: (res: [number, unknown]) => void;
+    let previewPromise = new Promise<[number, unknown]>((resolve) => {
+      resolvePreview = resolve;
+    });
+    previewAnswer = () => previewPromise;
+
+    openApp(`/ui/app/plans/${PID}`);
+    const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
+    const itemStartBtn = within(item1).getByRole("button", { name: "Approve & start" });
+    fireEvent.click(itemStartBtn);
+
+    // Clicked item button disables and shows Loading preview…; top batch button stays unchanged; panel waits until loaded.
+    const loadingBtn = within(item1).getByRole("button", {
+      name: "Loading preview…",
+    }) as HTMLButtonElement;
+    expect(loadingBtn.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Approve and start (1)" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Approve and start preview" })).toBeNull();
+    await vi.waitFor(() => expect(previewCalls).toHaveLength(1));
+
+    // Resolve preview -> panel opens, focuses its heading, and scrolls smoothly when motion is not reduced.
+    resolvePreview(
+      await defaultPreview({ proposal_id: PID, decisions: [{ index: 0, approve: true }], valid_hours: 8 }),
+    );
+    const previewRegion = await screen.findByRole("region", { name: "Approve and start preview" });
+    const heading = within(previewRegion).getByRole("heading", { name: "Approve and start preview" });
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(heading);
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
+    });
+    expect(within(item1).getByRole("button", { name: "Approve & start" })).toBeTruthy();
+
+    // With prefers-reduced-motion: reduce, clicking the batch button shows Loading preview… and scrolls with behavior: "auto".
+    scrollIntoView.mockClear();
+    reducedMotion = true;
+    previewPromise = new Promise<[number, unknown]>((resolve) => {
+      resolvePreview = resolve;
+    });
+    fireEvent.click(within(previewRegion).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve and start (1)" }));
+
+    const loadingBatchBtn = screen.getByRole("button", {
+      name: "Loading preview…",
+    }) as HTMLButtonElement;
+    expect(loadingBatchBtn.disabled).toBe(true);
+    expect(within(item1).getByRole("button", { name: "Approve & start" })).toBeTruthy();
+    await vi.waitFor(() => expect(previewCalls).toHaveLength(2));
+
+    resolvePreview(
+      await defaultPreview({ proposal_id: PID, decisions: [{ index: 0, approve: true }], valid_hours: 8 }),
+    );
+    const reducedPreviewRegion = await screen.findByRole("region", {
+      name: "Approve and start preview",
+    });
+    const reducedHeading = within(reducedPreviewRegion).getByRole("heading", {
+      name: "Approve and start preview",
+    });
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(reducedHeading);
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "auto", block: "start" });
+    });
+  } finally {
+    Element.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+it("shows single-task approve, reject, edit, and preview errors on that task card while keeping all-tasks errors at the top", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
+  openApp(`/ui/app/plans/${PID}`);
+  const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
+  const item2 = screen.getByRole("article", { name: /#2.*Write manual notes/ });
+
+  // Approve error on task #1 shows on card #1 only, not at top or card #2.
+  decideAnswer = () => [400, { message: "approve task 1 failed" }];
+  fireEvent.click(within(item1).getByRole("button", { name: "Approve" }));
+  expect((await within(item1).findByRole("alert")).textContent).toContain("approve task 1 failed");
+  expect(within(item2).queryByRole("alert")).toBeNull();
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+  // Reject error on task #2 shows on card #2, not at top.
+  decideAnswer = () => [400, { message: "reject task 2 failed" }];
+  fireEvent.click(within(item2).getByRole("button", { name: "Reject" }));
+  expect((await within(item2).findByRole("alert")).textContent).toContain("reject task 2 failed");
+  expect(
+    screen.getAllByRole("alert").every((el) => item1.contains(el) || item2.contains(el)),
+  ).toBe(true);
+
+  // Single-task preview error on task #1 shows on card #1 and does not open an empty preview panel.
+  previewAnswer = () => [400, { message: "preview task 1 failed" }];
+  fireEvent.click(within(item1).getByRole("button", { name: "Approve & start" }));
+  expect((await within(item1).findByRole("alert")).textContent).toContain("preview task 1 failed");
+  expect(screen.queryByRole("region", { name: "Approve and start preview" })).toBeNull();
+  expect(
+    screen.getAllByRole("alert").every((el) => item1.contains(el) || item2.contains(el)),
+  ).toBe(true);
+
+  // Edit & preview start / Save edits & approve errors on task #1 show on card #1 with draft kept.
+  fireEvent.click(within(item1).getByRole("button", { name: "Edit" }));
+  const editForm = within(item1).getByRole("form", { name: "Edit proposed task #1" });
+  fireEvent.change(within(editForm).getByLabelText("Task title"), {
+    target: { value: "Edited title for error check" },
+  });
+  previewAnswer = () => [400, { message: "edit preview task 1 failed" }];
+  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & preview start" }));
+  expect((await within(item1).findByRole("alert")).textContent).toContain(
+    "edit preview task 1 failed",
+  );
+  expect((within(editForm).getByLabelText("Task title") as HTMLInputElement).value).toBe(
+    "Edited title for error check",
+  );
+
+  decideAnswer = () => [400, { message: "edit save task 1 failed" }];
+  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & approve" }));
+  expect((await within(item1).findByRole("alert")).textContent).toContain("edit save task 1 failed");
+  expect(
+    screen.getAllByRole("alert").every((el) => item1.contains(el) || item2.contains(el)),
+  ).toBe(true);
+  fireEvent.click(within(editForm).getByRole("button", { name: "Cancel" }));
+
+  // All-tasks buttons keep their errors at the top (outside every task card).
+  decideAnswer = () => [500, { message: "approve all failed at top" }];
+  fireEvent.click(screen.getByRole("button", { name: "Approve all pending (2)" }));
+  const batchApproveAlert = await screen.findByText(/approve all failed at top/);
+  expect(item1.contains(batchApproveAlert)).toBe(false);
+  expect(item2.contains(batchApproveAlert)).toBe(false);
+
+  previewAnswer = () => [500, { message: "preview all failed at top" }];
+  fireEvent.click(screen.getByRole("button", { name: "Approve and start (1)" }));
+  const batchPreviewAlert = await screen.findByText(/preview all failed at top/);
+  expect(item1.contains(batchPreviewAlert)).toBe(false);
+  expect(item2.contains(batchPreviewAlert)).toBe(false);
+  expect(screen.queryByRole("region", { name: "Approve and start preview" })).toBeNull();
+
+  decideAnswer = () => [500, { message: "reject all failed at top" }];
+  fireEvent.click(screen.getByRole("button", { name: "Reject all pending (2)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm reject all" }));
+  const batchRejectAlert = await screen.findByText(/reject all failed at top/);
+  expect(item1.contains(batchRejectAlert)).toBe(false);
+  expect(item2.contains(batchRejectAlert)).toBe(false);
+});
+
+it("keeps the Stop starts form open with typed reason and inline error on failure, and closes and clears only after success", async () => {
+  currentProposal = sampleProposal({
+    status: "approved",
+    items: [
+      { ...sampleProposal().items[0]!, status: "approved", task_id: 500 },
+      { ...sampleProposal().items[1]!, status: "approved", task_id: 501 },
+    ],
+    starts: [
+      {
+        index: 0,
+        task_id: 500,
+        approval_id: 77,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "active",
+        state_reason: null,
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 1,
+        task_id: 501,
+        approval_id: 78,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "spent",
+        state_reason: null,
+        run_id: "run-live-1",
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+    ],
+  });
+
+  let resolveStop!: (res: [number, unknown]) => void;
+  const stopPromise = new Promise<[number, unknown]>((resolve) => {
+    resolveStop = resolve;
+  });
+  stopStartsAnswer = () => stopPromise;
+
+  openApp(`/ui/app/plans/${PID}`);
+  const startsSection = await screen.findByRole("region", { name: "Approved starts (2)" });
+  fireEvent.click(within(startsSection).getByRole("button", { name: "Stop starts" }));
+
+  const confirmForm = within(startsSection).getByRole("form", { name: "Confirm stop starts" });
+  const reasonInput = within(confirmForm).getByPlaceholderText(
+    "Why these starts are being stopped",
+  ) as HTMLInputElement;
+  fireEvent.change(reasonInput, { target: { value: "pause before deploy" } });
+  fireEvent.click(within(confirmForm).getByRole("button", { name: "Confirm stop starts" }));
+
+  // While pending, form stays open with the typed reason.
+  await vi.waitFor(() => expect(stopStartsCalls).toHaveLength(1));
+  expect(within(startsSection).getByRole("form", { name: "Confirm stop starts" })).toBeTruthy();
+  expect(reasonInput.value).toBe("pause before deploy");
+
+  // On failure, form stays open, typed reason stays, and error renders inside the form.
+  resolveStop([500, { message: "hub unavailable while stopping starts" }]);
+  const formAlert = await within(confirmForm).findByRole("alert");
+  expect(formAlert.textContent).toContain("hub unavailable while stopping starts");
+  expect(within(startsSection).getByRole("form", { name: "Confirm stop starts" })).toBeTruthy();
+  expect(
+    (
+      within(confirmForm).getByPlaceholderText(
+        "Why these starts are being stopped",
+      ) as HTMLInputElement
+    ).value,
+  ).toBe("pause before deploy");
+
+  // Retry succeeds -> form closes and reason is cleared when reopened.
+  stopStartsAnswer = () => {
+    const nextStarts = [
+      { ...currentProposal.starts![0]!, state: "stopped", state_reason: "approval_revoked" },
+      currentProposal.starts![1]!,
+    ];
+    currentProposal = { ...currentProposal, starts: nextStarts };
+    return [
+      200,
+      {
+        ok: true,
+        proposal_id: PID,
+        stopped_tasks: [500],
+        cancelled: [],
+        running: [{ task_id: 501, run_id: "run-live-1" }],
+        starts: nextStarts,
+      },
+    ];
+  };
+  fireEvent.click(within(confirmForm).getByRole("button", { name: "Confirm stop starts" }));
+  expect(await within(startsSection).findByText(/1 unspent start revoked/)).toBeTruthy();
+  expect(within(startsSection).queryByRole("form", { name: "Confirm stop starts" })).toBeNull();
+  expect(stopStartsCalls).toEqual([
+    { proposal_id: PID, reason: "pause before deploy" },
+    { proposal_id: PID, reason: "pause before deploy" },
+  ]);
+
+  // Reopening Stop starts (still available because start #2 is spent) has an empty reason field.
+  fireEvent.click(within(startsSection).getByRole("button", { name: "Stop starts" }));
+  const reopenedForm = within(startsSection).getByRole("form", { name: "Confirm stop starts" });
+  expect(
+    (
+      within(reopenedForm).getByPlaceholderText(
+        "Why these starts are being stopped",
+      ) as HTMLInputElement
+    ).value,
+  ).toBe("");
+});
+
+it("replaces 'Start this task' with the approved start state and run link, and restores 'Start this task' when ended without a run", async () => {
+  const baseItem = sampleProposal().items[0]!;
+  currentProposal = sampleProposal({
+    status: "approved",
+    items: [
+      { ...baseItem, index: 0, title: "Active start item", status: "approved", task_id: 500 },
+      { ...baseItem, index: 1, title: "Spent start item", status: "approved", task_id: 501 },
+      { ...baseItem, index: 2, title: "Stopped with run item", status: "approved", task_id: 502 },
+      { ...baseItem, index: 3, title: "Stopped without run item", status: "approved", task_id: 503 },
+      { ...baseItem, index: 4, title: "Expired without run item", status: "approved", task_id: 504 },
+      { ...baseItem, index: 5, title: "Void without run item", status: "approved", task_id: 505 },
+    ],
+    starts: [
+      {
+        index: 0,
+        task_id: 500,
+        approval_id: 70,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "active",
+        state_reason: null,
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 1,
+        task_id: 501,
+        approval_id: 71,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "spent",
+        state_reason: null,
+        run_id: "run-501",
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 2,
+        task_id: 502,
+        approval_id: 72,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "stopped",
+        state_reason: "stopped",
+        run_id: "run-502",
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 3,
+        task_id: 503,
+        approval_id: 73,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "stopped",
+        state_reason: "approval_revoked",
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 4,
+        task_id: 504,
+        approval_id: 74,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "expired",
+        state_reason: "expired",
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+      {
+        index: 5,
+        task_id: 505,
+        approval_id: 75,
+        lead: "lead-1",
+        agent: "builder-1",
+        node: "workstation",
+        state: "void",
+        state_reason: "<script>bad</script>",
+        run_id: null,
+        expires_at: "2026-12-30T22:00:00Z",
+      },
+    ],
+  });
+
+  openApp(`/ui/app/plans/${PID}`);
+
+  // Active start: shows state, hides 'Start this task', no run link.
+  const card1 = await screen.findByRole("article", { name: /#1.*Active start item/ });
+  expect(within(card1).getByText("active")).toBeTruthy();
+  expect(within(card1).queryByRole("link", { name: "Start this task" })).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Start this task" })).toBeNull();
+
+  // Spent start: shows state + run link, hides 'Start this task'.
+  const card2 = screen.getByRole("article", { name: /#2.*Spent start item/ });
+  expect(within(card2).getByText("spent")).toBeTruthy();
+  expect(within(card2).getByRole("link", { name: "Run run-501" }).getAttribute("href")).toBe(
+    "/ui/app/runs/run-501",
+  );
+  expect(within(card2).queryByRole("link", { name: "Start this task" })).toBeNull();
+
+  // Stopped start that already created a run: shows state + run link, hides 'Start this task'.
+  const card3 = screen.getByRole("article", { name: /#3.*Stopped with run item/ });
+  expect(within(card3).getByText("stopped")).toBeTruthy();
+  expect(within(card3).getByRole("link", { name: "Run run-502" }).getAttribute("href")).toBe(
+    "/ui/app/runs/run-502",
+  );
+  expect(within(card3).queryByRole("link", { name: "Start this task" })).toBeNull();
+
+  // Stopped, expired, and void starts without a run: show state and restore 'Start this task'.
+  const card4 = screen.getByRole("article", { name: /#4.*Stopped without run item/ });
+  expect(within(card4).getByText("stopped")).toBeTruthy();
+  expect(within(card4).getByRole("link", { name: "Start this task" })).toBeTruthy();
+
+  const card5 = screen.getByRole("article", { name: /#5.*Expired without run item/ });
+  expect(within(card5).getByText("expired")).toBeTruthy();
+  expect(within(card5).getByRole("link", { name: "Start this task" })).toBeTruthy();
+
+  const card6 = screen.getByRole("article", { name: /#6.*Void without run item/ });
+  expect(within(card6).getByText("void")).toBeTruthy();
+  expect(within(card6).getByText("<script>bad</script>")).toBeTruthy();
+  expect(within(card6).getByRole("link", { name: "Start this task" })).toBeTruthy();
+  expect(document.querySelector("script")).toBeNull();
 });
