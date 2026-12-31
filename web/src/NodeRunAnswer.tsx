@@ -127,6 +127,11 @@ export function NodeRunAnswer({
           <pre className="mt-2 overflow-x-auto rounded border border-line bg-raised p-2.5 font-sans text-sm whitespace-pre-wrap break-words">
             {summary.isLong && !expanded ? summary.previewText : summary.text}
           </pre>
+          {summary.reachedCharLimit && (
+            <p className="mt-1.5 text-xs text-warn">
+              This answer reached the 8,000-character limit, so its end is probably missing.
+            </p>
+          )}
           {summary.isLong && (
             <div className="mt-2">
               <button

@@ -13,17 +13,22 @@ import { AgentsPage } from "./AgentsPage";
 import { type AgentsSearch, parseAgentsSearch, validateAgentsSearch } from "./agents";
 import { parsePlansSearch, type PlansSearch, validatePlansSearch } from "./coord";
 import { NeedsYouQueue } from "./NeedsYouQueue";
+import { NodeRunAnswer } from "./NodeRunAnswer";
 import { PlanDetailPage } from "./PlanDetailPage";
 import { PlansPage } from "./PlansPage";
 import {
   buildProposalItemEdits,
   buildStartFromPlanSearch,
   findPlanStartForItem,
+  formatLocalDateTime,
   formatTimeoutLimit,
   isPlanStartEndedWithoutRun,
   isWorkProposalId,
+  planStartReasonLabel,
+  planStartStateLabel,
   type WorkProposalDetail,
 } from "./proposals";
+import { NODE_RECEIPT_ANSWER_LIMIT, summarizeNodeReceipt } from "./runs";
 
 const PID = "wp_0123456789ab";
 
@@ -90,6 +95,7 @@ let stopStartsAnswer: (
 ) => [number, unknown] | Promise<[number, unknown]>;
 let dispatchCalls: Array<Record<string, unknown>>;
 let approvalDetailBody: Record<string, unknown>;
+let nodeItemAnswer: ((itemId: string) => [number, unknown]) | null;
 
 beforeEach(() => {
   localStorage.clear();
@@ -97,6 +103,7 @@ beforeEach(() => {
   previewCalls = [];
   stopStartsCalls = [];
   dispatchCalls = [];
+  nodeItemAnswer = null;
   currentProposal = sampleProposal();
   sessionBody = {
     identity: "owner-1",
@@ -392,6 +399,10 @@ beforeEach(() => {
         { status: 202 },
       );
     }
+    if (tool === "node_items" && nodeItemAnswer) {
+      const [status, body] = nodeItemAnswer(String(args.item_id ?? ""));
+      return Response.json(body, { status });
+    }
     return Response.json({});
   });
 });
@@ -478,8 +489,21 @@ it("helper functions validate proposal ids, timeouts, edits, and Start prefill l
   expect(isWorkProposalId("wp_0123456789ab")).toBe(true);
   expect(isWorkProposalId("plan-alpha")).toBe(false);
   expect(isWorkProposalId("wp_0123456789AB")).toBe(false);
-  expect(formatTimeoutLimit(180)).toBe("3 min (180 s)");
-  expect(formatTimeoutLimit(45)).toBe("45 s");
+  expect(formatTimeoutLimit(180)).toBe("3 minutes");
+  expect(formatTimeoutLimit(60)).toBe("1 minute");
+  expect(formatTimeoutLimit(90)).toBe("1 minute 30 seconds");
+  expect(formatTimeoutLimit(45)).toBe("45 seconds");
+  expect(planStartStateLabel("active")).toBe("Ready to start");
+  expect(planStartStateLabel("spent")).toBe("Started");
+  expect(planStartStateLabel("stopped")).toBe("Stopped");
+  expect(planStartStateLabel("expired")).toBe("Expired");
+  expect(planStartStateLabel("void")).toBe("Cancelled: something changed");
+  expect(planStartReasonLabel("approval_revoked")).toBe("approval was revoked");
+  expect(planStartReasonLabel("node_changed")).toBe("computer settings changed");
+  expect(planStartReasonLabel("custom_reason")).toBe("custom_reason");
+  expect(formatLocalDateTime("2026-12-30T22:00:00Z")).toBe(
+    new Date("2026-12-30T22:00:00Z").toLocaleString(),
+  );
 
   const item = sampleProposal().items[0]!;
   expect(buildStartFromPlanSearch({ ...item, status: "approved", task_id: 500 })).toEqual({
@@ -500,9 +524,33 @@ it("helper functions validate proposal ids, timeouts, edits, and Start prefill l
     node: "workstation",
     backend: "agy",
     cwd: "relative/path",
-    timeoutText: "180",
+    timeoutText: "3",
   });
   expect(badCwd.ok).toBe(false);
+
+  const editedMinutes = buildProposalItemEdits(item, {
+    title: item.title,
+    notes: item.notes,
+    priority: item.priority,
+    hasPlannedRun: true,
+    agent: "builder-1",
+    node: "workstation",
+    backend: "agy",
+    cwd: "/srv/work/ua-rust",
+    timeoutText: "5",
+  });
+  expect(editedMinutes).toEqual({
+    ok: true,
+    edits: {
+      planned_run: {
+        agent: "builder-1",
+        node: "workstation",
+        backend: "agy",
+        cwd: "/srv/work/ua-rust",
+        timeout_s: 300,
+      },
+    },
+  });
 
   const cleared = buildProposalItemEdits(item, {
     title: item.title,
@@ -513,7 +561,7 @@ it("helper functions validate proposal ids, timeouts, edits, and Start prefill l
     node: "",
     backend: "agy",
     cwd: "",
-    timeoutText: "180",
+    timeoutText: "3",
   });
   expect(cleared).toEqual({ ok: true, edits: { clear_planned_run: true } });
 
@@ -554,7 +602,8 @@ it("lists Proposed plans on PlansPage as plain text and opens detail view", asyn
   expect(screen.getByText(/Approving creates tasks only — nothing starts automatically\./)).toBeTruthy();
   expect(screen.getByText(/Inspect <b>web\/src<\/b> and report sizes\./)).toBeTruthy();
   expect(screen.getByText("/srv/work/ua-rust")).toBeTruthy();
-  expect(screen.getByText("3 min (180 s)")).toBeTruthy();
+  expect(screen.getByText("3 minutes")).toBeTruthy();
+  expect(screen.queryByText(/reporting:\s*final_only/i)).toBeNull();
   expect(document.querySelector("script")).toBeNull();
 });
 
@@ -562,11 +611,16 @@ it("approves one item, edits then approves, rejects, and links approved items to
   openApp(`/ui/app/plans/${PID}`);
   const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
 
-  // Edit item #1 and save edits & approve.
+  // Edit item #1 (minutes in form, seconds sent to hub) and save edits & approve.
   fireEvent.click(within(item1).getByRole("button", { name: "Edit" }));
   const editForm = screen.getByRole("form", { name: "Edit proposed task #1" });
-  fireEvent.change(within(editForm).getByLabelText("Time limit (seconds, 1-21600)"), {
-    target: { value: "300" },
+  expect(within(editForm).getByLabelText("Computer")).toBeTruthy();
+  const timeoutInput = within(editForm).getByLabelText(
+    "Time limit (minutes, 1-360)",
+  ) as HTMLInputElement;
+  expect(timeoutInput.value).toBe("3");
+  fireEvent.change(timeoutInput, {
+    target: { value: "5" },
   });
   fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & approve" }));
 
@@ -652,8 +706,13 @@ it("shows a clear refusal banner (not dead buttons) when the caller cannot decid
   };
   openApp(`/ui/app/plans/${PID}`);
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toContain("research");
+  expect(alert.querySelector("p")?.textContent).not.toContain("work_proposal_decide");
   expect(alert.textContent).toContain("coordinator");
+  const alertDetails = alert.querySelector("details");
+  expect(alertDetails).toBeTruthy();
+  expect(alertDetails?.open).toBe(false);
+  expect(alertDetails?.textContent).toContain("research");
+  expect(alertDetails?.textContent).toContain("work_proposal_decide");
   expect((screen.getByRole("button", { name: "Approve all pending (2)" }) as HTMLButtonElement).disabled).toBe(true);
 
   cleanup();
@@ -678,8 +737,16 @@ it("shows a clear refusal banner (not dead buttons) when the caller cannot decid
   openApp(`/ui/app/plans/${PID}`);
   const startBtn = await screen.findByRole("button", { name: "Start this task" });
   expect((startBtn as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByText(/current profile \(operator\) does not include dispatch_task/i)).toBeTruthy();
-  expect(screen.getByText(/coordinator/i)).toBeTruthy();
+  const startDenial = document.getElementById("start-denied-0");
+  expect(startDenial).toBeTruthy();
+  expect(startDenial?.querySelector("p")?.textContent).toMatch(/coordinator/i);
+  expect(startDenial?.querySelector("p")?.textContent).not.toContain("dispatch_task");
+  const startDenialDetails = startDenial?.querySelector("details");
+  expect(startDenialDetails).toBeTruthy();
+  expect(startDenialDetails?.open).toBe(false);
+  expect(startDenialDetails?.textContent).toMatch(
+    /current profile \(operator\) does not include dispatch_task/i,
+  );
 });
 
 it("refreshes the proposal detail after a decide conflict so settled items do not keep live buttons", async () => {
@@ -831,9 +898,16 @@ it("previews full prompts and approves starts with expected_preview_sha256", asy
     valid_hours: 8,
   });
   expect(await within(previewRegion).findByText("sha-8h-v1")).toBeTruthy();
+  const techDetails = previewRegion.querySelector("details");
+  expect(techDetails).toBeTruthy();
+  expect(techDetails?.open).toBe(false);
+  expect(techDetails?.textContent).toContain("Technical details");
+  expect(techDetails?.textContent).toContain("sha-8h-v1");
+  expect(techDetails?.textContent).toContain("every result comes back to the approver");
+  expect(techDetails?.textContent).toContain("/srv/work/ua-rust");
   expect(within(previewRegion).getByText("builder-1")).toBeTruthy();
-  expect(within(previewRegion).getByText("/srv/work/ua-rust")).toBeTruthy();
-  expect(within(previewRegion).getByText("3 min (180 s)")).toBeTruthy();
+  expect(within(previewRegion).getAllByText("/srv/work/ua-rust")).toHaveLength(2);
+  expect(within(previewRegion).getByText("3 minutes")).toBeTruthy();
   expect(within(previewRegion).getByText(/Inspect <script>alert\(2\)<\/script> files\./)).toBeTruthy();
   expect(document.querySelector("script")).toBeNull();
 
@@ -866,7 +940,8 @@ it("previews full prompts and approves starts with expected_preview_sha256", asy
   ]);
 
   const startsSection = await screen.findByRole("region", { name: "Approved starts (1)" });
-  expect(within(startsSection).getByText("active")).toBeTruthy();
+  expect(within(startsSection).getByText("Ready to start")).toBeTruthy();
+  expect(within(startsSection).getByText(formatLocalDateTime("2026-12-30T22:00:00Z"))).toBeTruthy();
   expect(within(startsSection).getByRole("link", { name: "Approval #77" }).getAttribute("href")).toBe(
     "/ui/app/approvals/77",
   );
@@ -1009,6 +1084,11 @@ it("stops starts even when plan_start_approval_enabled is off and names already-
   const startsSection = await screen.findByRole("region", { name: "Approved starts (2)" });
   fireEvent.click(within(startsSection).getByRole("button", { name: "Stop starts" }));
   const confirmForm = within(startsSection).getByRole("form", { name: "Confirm stop starts" });
+  expect(
+    within(confirmForm).getByText(
+      "This cancels approved starts that have not begun. Work already in progress keeps running; stop it from its run page or the Agents page.",
+    ),
+  ).toBeTruthy();
   fireEvent.change(within(confirmForm).getByPlaceholderText("Why these starts are being stopped"), {
     target: { value: "hold for review" },
   });
@@ -1016,11 +1096,13 @@ it("stops starts even when plan_start_approval_enabled is off and names already-
 
   expect(await within(startsSection).findByText(/1 unspent start revoked, 1 queued run cancelled/)).toBeTruthy();
   expect(stopStartsCalls).toEqual([{ proposal_id: PID, reason: "hold for review" }]);
-  expect(within(startsSection).getByText(/Already running on a node/)).toBeTruthy();
+  expect(within(startsSection).getByText(/Already running on a computer/)).toBeTruthy();
+  expect(startsSection.textContent).not.toMatch(/dispatch cancel/i);
+  expect(startsSection.textContent).not.toMatch(/\bnode\b/i);
   const runLinks = within(startsSection).getAllByRole("link", { name: /run-live-1/ });
   expect(runLinks.some((a) => a.getAttribute("href") === "/ui/app/runs/run-live-1")).toBe(true);
-  expect(within(startsSection).getByText("stopped")).toBeTruthy();
-  expect(within(startsSection).getByText("approval_revoked")).toBeTruthy();
+  expect(within(startsSection).getByText("Stopped")).toBeTruthy();
+  expect(within(startsSection).getByText("approval was revoked")).toBeTruthy();
 });
 
 it("disables Approve and start with a clear profile hint when approval_resolve is missing", async () => {
@@ -1038,8 +1120,12 @@ it("disables Approve and start with a clear profile hint when approval_resolve i
   const btn = await screen.findByRole("button", { name: "Approve and start (1)" });
   expect((btn as HTMLButtonElement).disabled).toBe(true);
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toContain("approval_resolve");
-  expect(alert.textContent).toContain("coordinator");
+  expect(alert.querySelector("p")?.textContent).toContain("coordinator");
+  expect(alert.querySelector("p")?.textContent).not.toContain("approval_resolve");
+  const details = alert.querySelector("details");
+  expect(details).toBeTruthy();
+  expect(details?.open).toBe(false);
+  expect(details?.textContent).toContain("approval_resolve");
 });
 
 it("disables Confirm until Update preview is clicked when hours change, and shows prompt length with expand toggle", async () => {
@@ -1075,7 +1161,7 @@ it("disables Confirm until Update preview is clicked when hours change, and show
   expect(refreshedConfirm.disabled).toBe(false);
 });
 
-it("discards the open start preview when the item edit form is modified after Save edits & preview start", async () => {
+it("discards the open start preview when the item edit form is modified after Preview start with edits", async () => {
   sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
   openApp(`/ui/app/plans/${PID}`);
   const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
@@ -1085,7 +1171,7 @@ it("discards the open start preview when the item edit form is modified after Sa
   fireEvent.change(within(editForm).getByLabelText("Task title"), {
     target: { value: "First edited title" },
   });
-  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & preview start" }));
+  fireEvent.click(within(editForm).getByRole("button", { name: "Preview start with edits" }));
 
   const previewRegion = await screen.findByRole("region", { name: "Approve and start preview" });
   expect(await within(previewRegion).findByText("First edited title")).toBeTruthy();
@@ -1098,7 +1184,7 @@ it("discards the open start preview when the item edit form is modified after Sa
   expect(within(editForm).getByText(/Preview cleared after editing/)).toBeTruthy();
 
   // Re-previewing picks up the second edit and confirms it cleanly.
-  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & preview start" }));
+  fireEvent.click(within(editForm).getByRole("button", { name: "Preview start with edits" }));
   const freshPreview = await screen.findByRole("region", { name: "Approve and start preview" });
   expect(await within(freshPreview).findByText("Second edited title")).toBeTruthy();
   fireEvent.click(within(freshPreview).getByRole("button", { name: "Confirm approve and start" }));
@@ -1163,7 +1249,7 @@ it("refreshes the proposal detail page live when a start_spent event arrives (#3
 
   openApp(`/ui/app/plans/${PID}`);
   const startsSection = await screen.findByRole("region", { name: "Approved starts (1)" });
-  expect(within(startsSection).getByText("active")).toBeTruthy();
+  expect(within(startsSection).getByText("Ready to start")).toBeTruthy();
   expect(FakeProposalEventSource.instances).toHaveLength(1);
   const src = FakeProposalEventSource.instances[0]!;
   expect(src.url).toContain("agent.work_proposal.start_spent");
@@ -1184,9 +1270,9 @@ it("refreshes the proposal detail page live when a start_spent event arrives (#3
   };
   src.emitChannel("agent.work_proposal.start_spent");
 
-  // Debounced live refresh updates the start row to spent + run link without clicking Refresh.
+  // Debounced live refresh updates the start row to Started + run link without clicking Refresh.
   expect(
-    await within(startsSection).findByText("spent", {}, { timeout: 4000 }),
+    await within(startsSection).findByText("Started", {}, { timeout: 4000 }),
   ).toBeTruthy();
   expect(
     within(startsSection).getByRole("link", { name: /run-live-9/ }).getAttribute("href"),
@@ -1223,7 +1309,7 @@ it("disables the clicked preview button with 'Loading preview…', then focuses 
 
     openApp(`/ui/app/plans/${PID}`);
     const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
-    const itemStartBtn = within(item1).getByRole("button", { name: "Approve & start" });
+    const itemStartBtn = within(item1).getByRole("button", { name: "Approve and start" });
     fireEvent.click(itemStartBtn);
 
     // Clicked item button disables and shows Loading preview…; top batch button stays unchanged; panel waits until loaded.
@@ -1245,7 +1331,7 @@ it("disables the clicked preview button with 'Loading preview…', then focuses 
       expect(document.activeElement).toBe(heading);
       expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
     });
-    expect(within(item1).getByRole("button", { name: "Approve & start" })).toBeTruthy();
+    expect(within(item1).getByRole("button", { name: "Approve and start" })).toBeTruthy();
 
     // With prefers-reduced-motion: reduce, clicking the batch button shows Loading preview… and scrolls with behavior: "auto".
     scrollIntoView.mockClear();
@@ -1260,7 +1346,7 @@ it("disables the clicked preview button with 'Loading preview…', then focuses 
       name: "Loading preview…",
     }) as HTMLButtonElement;
     expect(loadingBatchBtn.disabled).toBe(true);
-    expect(within(item1).getByRole("button", { name: "Approve & start" })).toBeTruthy();
+    expect(within(item1).getByRole("button", { name: "Approve and start" })).toBeTruthy();
     await vi.waitFor(() => expect(previewCalls).toHaveLength(2));
 
     resolvePreview(
@@ -1304,21 +1390,21 @@ it("shows single-task approve, reject, edit, and preview errors on that task car
 
   // Single-task preview error on task #1 shows on card #1 and does not open an empty preview panel.
   previewAnswer = () => [400, { message: "preview task 1 failed" }];
-  fireEvent.click(within(item1).getByRole("button", { name: "Approve & start" }));
+  fireEvent.click(within(item1).getByRole("button", { name: "Approve and start" }));
   expect((await within(item1).findByRole("alert")).textContent).toContain("preview task 1 failed");
   expect(screen.queryByRole("region", { name: "Approve and start preview" })).toBeNull();
   expect(
     screen.getAllByRole("alert").every((el) => item1.contains(el) || item2.contains(el)),
   ).toBe(true);
 
-  // Edit & preview start / Save edits & approve errors on task #1 show on card #1 with draft kept.
+  // Preview start with edits / Save edits & approve errors on task #1 show on card #1 with draft kept.
   fireEvent.click(within(item1).getByRole("button", { name: "Edit" }));
   const editForm = within(item1).getByRole("form", { name: "Edit proposed task #1" });
   fireEvent.change(within(editForm).getByLabelText("Task title"), {
     target: { value: "Edited title for error check" },
   });
   previewAnswer = () => [400, { message: "edit preview task 1 failed" }];
-  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & preview start" }));
+  fireEvent.click(within(editForm).getByRole("button", { name: "Preview start with edits" }));
   expect((await within(item1).findByRole("alert")).textContent).toContain(
     "edit preview task 1 failed",
   );
@@ -1555,40 +1641,126 @@ it("replaces 'Start this task' with the approved start state and run link, and r
 
   openApp(`/ui/app/plans/${PID}`);
 
-  // Active start: shows state, hides 'Start this task', no run link.
+  // Active start: shows plain state, hides 'Start this task', no run link.
   const card1 = await screen.findByRole("article", { name: /#1.*Active start item/ });
-  expect(within(card1).getByText("active")).toBeTruthy();
+  expect(within(card1).getByText("Ready to start")).toBeTruthy();
   expect(within(card1).queryByRole("link", { name: "Start this task" })).toBeNull();
   expect(within(card1).queryByRole("button", { name: "Start this task" })).toBeNull();
 
-  // Spent start: shows state + run link, hides 'Start this task'.
+  // Spent start: shows plain state + run link, hides 'Start this task'.
   const card2 = screen.getByRole("article", { name: /#2.*Spent start item/ });
-  expect(within(card2).getByText("spent")).toBeTruthy();
+  expect(within(card2).getByText("Started")).toBeTruthy();
   expect(within(card2).getByRole("link", { name: "Run run-501" }).getAttribute("href")).toBe(
     "/ui/app/runs/run-501",
   );
   expect(within(card2).queryByRole("link", { name: "Start this task" })).toBeNull();
 
-  // Stopped start that already created a run: shows state + run link, hides 'Start this task'.
+  // Stopped start that already created a run: shows plain state + run link, hides 'Start this task'.
   const card3 = screen.getByRole("article", { name: /#3.*Stopped with run item/ });
-  expect(within(card3).getByText("stopped")).toBeTruthy();
+  expect(within(card3).getByText("Stopped")).toBeTruthy();
   expect(within(card3).getByRole("link", { name: "Run run-502" }).getAttribute("href")).toBe(
     "/ui/app/runs/run-502",
   );
   expect(within(card3).queryByRole("link", { name: "Start this task" })).toBeNull();
 
-  // Stopped, expired, and void starts without a run: show state and restore 'Start this task'.
+  // Stopped, expired, and void starts without a run: show plain state + reason and restore 'Start this task'.
   const card4 = screen.getByRole("article", { name: /#4.*Stopped without run item/ });
-  expect(within(card4).getByText("stopped")).toBeTruthy();
+  expect(within(card4).getByText("Stopped")).toBeTruthy();
+  expect(within(card4).getByText("approval was revoked")).toBeTruthy();
   expect(within(card4).getByRole("link", { name: "Start this task" })).toBeTruthy();
 
   const card5 = screen.getByRole("article", { name: /#5.*Expired without run item/ });
-  expect(within(card5).getByText("expired")).toBeTruthy();
+  expect(within(card5).getByText("Expired")).toBeTruthy();
   expect(within(card5).getByRole("link", { name: "Start this task" })).toBeTruthy();
 
   const card6 = screen.getByRole("article", { name: /#6.*Void without run item/ });
-  expect(within(card6).getByText("void")).toBeTruthy();
+  expect(within(card6).getByText("Cancelled: something changed")).toBeTruthy();
   expect(within(card6).getByText("<script>bad</script>")).toBeTruthy();
   expect(within(card6).getByRole("link", { name: "Start this task" })).toBeTruthy();
   expect(document.querySelector("script")).toBeNull();
+});
+
+it("shows the cut-off note under NodeRunAnswer only when an answer has exactly 8,000 characters", async () => {
+  const note = "This answer reached the 8,000-character limit, so its end is probably missing.";
+
+  expect(
+    summarizeNodeReceipt({
+      item_id: "nd-0123456789abcdef",
+      status: "finished",
+      receipt: { status: "finished", text: "a".repeat(NODE_RECEIPT_ANSWER_LIMIT - 1), exit_code: 0 },
+    }).reachedCharLimit,
+  ).toBe(false);
+  expect(
+    summarizeNodeReceipt({
+      item_id: "nd-0123456789abcdef",
+      status: "finished",
+      receipt: { status: "finished", text: "a".repeat(NODE_RECEIPT_ANSWER_LIMIT), exit_code: 0 },
+    }).reachedCharLimit,
+  ).toBe(true);
+  expect(
+    summarizeNodeReceipt({
+      item_id: "nd-0123456789abcdef",
+      status: "finished",
+      receipt: { status: "finished", text: "a".repeat(NODE_RECEIPT_ANSWER_LIMIT + 1), exit_code: 0 },
+    }).reachedCharLimit,
+  ).toBe(false);
+
+  const exactText = `<b>lead</b>${"x".repeat(NODE_RECEIPT_ANSWER_LIMIT - 11)}`;
+  nodeItemAnswer = (itemId) => [
+    200,
+    {
+      item: {
+        item_id: itemId,
+        status: "finished",
+        receipt: {
+          status: "finished",
+          text: exactText,
+          exit_code: 0,
+          files_modified: [],
+          truncated: false,
+        },
+      },
+    },
+  ];
+
+  const client1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client1}>
+      <NodeRunAnswer itemId="nd-0123456789abcdef" />
+    </QueryClientProvider>,
+  );
+
+  const region = await screen.findByRole("region", { name: "Run answer" });
+  expect(await within(region).findByText(note)).toBeTruthy();
+  expect(region.querySelector("pre")?.textContent).toContain("<b>lead</b>");
+  expect(region.querySelector("b")).toBeNull();
+
+  cleanup();
+  nodeItemAnswer = (itemId) => [
+    200,
+    {
+      item: {
+        item_id: itemId,
+        status: "finished",
+        receipt: {
+          status: "finished",
+          text: "y".repeat(NODE_RECEIPT_ANSWER_LIMIT - 1),
+          exit_code: 0,
+          files_modified: [],
+          truncated: false,
+        },
+      },
+    },
+  ];
+
+  const client2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client2}>
+      <NodeRunAnswer itemId="nd-0123456789abcdef" />
+    </QueryClientProvider>,
+  );
+
+  const shortRegion = await screen.findByRole("region", { name: "Run answer" });
+  expect(await within(shortRegion).findByText("exit code 0")).toBeTruthy();
+  expect(within(shortRegion).queryByText(note)).toBeNull();
 });

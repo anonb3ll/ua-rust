@@ -14,16 +14,21 @@ import {
   decideWorkProposal,
   draftFromProposalItem,
   findPlanStartForItem,
+  formatLocalDateTime,
+  formatStartTaskRefusal,
   formatTimeoutLimit,
   getPlanStartAccess,
   getProposalDecideAccess,
   isPlanStartEndedWithoutRun,
   MAX_PLAN_START_HOURS,
   MAX_PLAN_STARTS,
+  MAX_PLANNED_RUN_TIMEOUT_MIN,
   MAX_STOP_REASON_LEN,
   type PlanStartAccess,
   type PlanStartPreview,
   type PlanStartRow,
+  planStartReasonLabel,
+  planStartStateLabel,
   previewWorkProposalStarts,
   PROPOSAL_BACKENDS,
   type ProposalDecisionInput,
@@ -49,6 +54,38 @@ const LIVE_LABEL: Record<LiveState, string> = {
 
 function Words({ children }: { children: string }) {
   return <bdi className="break-words">{children}</bdi>;
+}
+
+function RefusalNotice({
+  id,
+  message,
+  technicalDetails,
+  compact = false,
+}: {
+  id?: string;
+  message: string;
+  technicalDetails?: string | null;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      id={id}
+      role={compact ? undefined : "alert"}
+      className={
+        compact
+          ? "m-0 text-xs text-warn"
+          : "mt-4 rounded-lg border border-warn bg-surface px-4 py-3 text-sm text-warn"
+      }
+    >
+      <p className="m-0">{message}</p>
+      {technicalDetails && (
+        <details className="mt-1.5 text-xs text-muted">
+          <summary className="cursor-pointer">Technical details</summary>
+          <p className="mt-1 mb-0">{technicalDetails}</p>
+        </details>
+      )}
+    </div>
+  );
 }
 
 function itemStatusChip(status: string): string {
@@ -565,10 +602,18 @@ function ProposalError({ error }: { error: Error }) {
     return (
       <>
         <h1 className="text-2xl font-semibold">Access denied</h1>
-        <p role="alert" className="my-3 text-sm text-danger">
-          <span className="chip chip-bad mr-2">403</span>
-          {error.message}
-        </p>
+        <div role="alert" className="my-3 text-sm text-danger">
+          <p className="m-0">
+            <span className="chip chip-bad mr-2">403</span>
+            You do not have permission to view this plan — ask your administrator for access.
+          </p>
+          {error.message && (
+            <details className="mt-1.5 text-xs text-muted">
+              <summary className="cursor-pointer">Technical details</summary>
+              <p className="mt-1 mb-0">{error.message}</p>
+            </details>
+          )}
+        </div>
       </>
     );
   }
@@ -693,8 +738,8 @@ function ProposalBody({
           Proposed by <Words>{proposal.proposer}</Words>
         </span>
         <span>·</span>
-        <time dateTime={proposal.created_at} title={proposal.created_at}>
-          {timeAgo(proposal.created_at) || proposal.created_at}
+        <time dateTime={proposal.created_at} title={formatLocalDateTime(proposal.created_at)}>
+          {timeAgo(proposal.created_at) || formatLocalDateTime(proposal.created_at)}
         </time>
         <span>·</span>
         <span>
@@ -702,8 +747,18 @@ function ProposalBody({
           {approvingCount > 0 ? ` · ${approvingCount} approval did not finish` : ""} · {approvedCount} approved ·{" "}
           {rejectedCount} rejected
         </span>
-        <span>·</span>
-        <span>reporting: {proposal.reporting_mode}</span>
+        {proposal.reporting_mode && proposal.reporting_mode !== "final_only" && (
+          <>
+            <span>·</span>
+            <span>
+              {proposal.reporting_mode === "milestones" ? (
+                "Updates at milestones"
+              ) : (
+                <Words>{proposal.reporting_mode}</Words>
+              )}
+            </span>
+          </>
+        )}
       </p>
 
       {(proposal.status === "approving" || approvingCount > 0) && (
@@ -753,18 +808,20 @@ function ProposalBody({
       </div>
 
       {!decideAccess.loading && !decideAccess.allowed && decideAccess.message && (
-        <p role="alert" className="mt-4 rounded-lg border border-warn bg-surface px-4 py-3 text-sm text-warn">
-          {decideAccess.message}
-        </p>
+        <RefusalNotice
+          message={decideAccess.message}
+          technicalDetails={decideAccess.technicalDetails}
+        />
       )}
 
       {decideAccess.allowed &&
         planStartAccess.visible &&
         !planStartAccess.allowed &&
         planStartAccess.message && (
-          <p role="alert" className="mt-4 rounded-lg border border-warn bg-surface px-4 py-3 text-sm text-warn">
-            {planStartAccess.message}
-          </p>
+          <RefusalNotice
+            message={planStartAccess.message}
+            technicalDetails={planStartAccess.technicalDetails}
+          />
         )}
 
       {notice && (
@@ -855,7 +912,7 @@ function ProposalBody({
           {planStartAccess.visible && tooManyForBatchStart && (
             <p className="m-0 text-xs text-muted">
               One decision can approve at most {MAX_PLAN_STARTS} starts. Approve items individually
-              using each item&apos;s Approve &amp; start button.
+              using each item&apos;s Approve and start button.
             </p>
           )}
           {planStartAccess.visible &&
@@ -1100,7 +1157,7 @@ function PlanStartPreviewPanel({
 
       {preview && (
         <>
-          <dl className="grid grid-cols-1 gap-x-4 gap-y-1 rounded-md border border-line bg-bg px-3 py-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <dl className="grid grid-cols-1 gap-x-4 gap-y-1 rounded-md border border-line bg-bg px-3 py-2 text-xs sm:grid-cols-3">
             <div>
               <dt className="inline text-muted">Lead agent: </dt>
               <dd className="inline font-medium">
@@ -1115,17 +1172,37 @@ function PlanStartPreviewPanel({
               <dt className="inline text-muted">Max live runs: </dt>
               <dd className="inline font-medium">{preview.max_live_per_plan}</dd>
             </div>
-            <div>
-              <dt className="inline text-muted">Review: </dt>
-              <dd className="inline">
-                <Words>{preview.review}</Words>
-              </dd>
-            </div>
-            <div className="sm:col-span-2 lg:col-span-4">
-              <dt className="inline text-muted">Preview SHA-256: </dt>
-              <dd className="inline font-mono break-all">{preview.preview_sha256}</dd>
-            </div>
           </dl>
+
+          <details className="rounded-md border border-line bg-bg px-3 py-2 text-xs">
+            <summary className="cursor-pointer text-muted">Technical details</summary>
+            <dl className="mt-2 grid gap-1">
+              <div>
+                <dt className="inline text-muted">Review: </dt>
+                <dd className="inline">
+                  <Words>{preview.review}</Words>
+                </dd>
+              </div>
+              <div>
+                <dt className="inline text-muted">Preview SHA-256: </dt>
+                <dd className="inline font-mono break-all">{preview.preview_sha256}</dd>
+              </div>
+              {preview.starts
+                .filter((s) => Boolean(s.cwd_realpath && s.cwd_realpath === s.cwd))
+                .map((s) => (
+                  <div key={s.index}>
+                    <dt className="inline text-muted">
+                      {preview.starts.length === 1
+                        ? "Resolved folder: "
+                        : `Resolved folder (#${s.index + 1}): `}
+                    </dt>
+                    <dd className="inline font-mono break-all">
+                      <Words>{s.cwd_realpath ?? s.cwd}</Words>
+                    </dd>
+                  </div>
+                ))}
+            </dl>
+          </details>
 
           <ol className="grid gap-3 list-none p-0 m-0">
             {preview.starts.map((s) => {
@@ -1275,9 +1352,9 @@ function PlanStartsSection({
             Approved starts ({starts.length})
           </h2>
           <p className="mt-0.5 text-xs text-muted">
-            One-shot starts approved with this plan. Stopping revokes unspent starts and cancels
-            queued runs; work a node has already started is stopped via dispatch cancel, and a
-            finished run is not affected.
+            One-shot starts approved with this plan. Stopping cancels approved starts that have not
+            begun; work already running on a computer keeps running until you stop it from its run
+            page or the Agents page, and finished runs are not affected.
           </p>
         </div>
         {hasStoppable && !confirmingStop && (
@@ -1298,6 +1375,10 @@ function PlanStartsSection({
           onSubmit={handleStopSubmit}
           className="grid gap-2 rounded-md border border-warn bg-bg p-3 text-sm"
         >
+          <p className="m-0 text-xs text-muted">
+            This cancels approved starts that have not begun. Work already in progress keeps
+            running; stop it from its run page or the Agents page.
+          </p>
           <label className="grid gap-1">
             <span className="text-xs text-muted">
               Reason (optional, up to {MAX_STOP_REASON_LEN} characters)
@@ -1344,14 +1425,14 @@ function PlanStartsSection({
           {stopReceipt.running.length > 0 && (
             <div role="alert" className="rounded border border-warn bg-surface p-2 text-xs text-warn">
               <p className="m-0 font-semibold">
-                Already running on a node (not stopped by Stop starts):
+                Already running on a computer (not stopped by Stop starts):
               </p>
               <p className="m-0 mt-1">
-                Use the run page or the{" "}
+                Stop it from its run page or the{" "}
                 <Link to="/agents" className="underline">
                   Agents page
-                </Link>{" "}
-                to cancel already-running work (dispatch cancel).
+                </Link>
+                .
               </p>
               <ul className="mt-1 mb-0 pl-4">
                 {stopReceipt.running.map((r) => (
@@ -1380,10 +1461,10 @@ function PlanStartsSection({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className={planStartChip(s.state)}>{s.state}</span>
+                  <span className={planStartChip(s.state)}>{planStartStateLabel(s.state)}</span>
                   {s.state_reason && s.state_reason !== s.state && (
                     <span className="text-muted">
-                      (<Words>{s.state_reason}</Words>)
+                      (<Words>{planStartReasonLabel(s.state_reason)}</Words>)
                     </span>
                   )}
                   <Link to="/work" search={{ task: s.task_id }} className="font-medium">
@@ -1415,9 +1496,7 @@ function PlanStartsSection({
                 {typeof timeoutS === "number" && <span>Time limit: {formatTimeoutLimit(timeoutS)}</span>}
                 <span>
                   Expires:{" "}
-                  <time dateTime={s.expires_at} title={s.expires_at}>
-                    {s.expires_at}
-                  </time>
+                  <time dateTime={s.expires_at}>{formatLocalDateTime(s.expires_at)}</time>
                 </span>
               </div>
             </li>
@@ -1479,6 +1558,7 @@ function ProposalItemCard({
   const showStartThisTask = Boolean(
     startSearch && (!itemStart || isPlanStartEndedWithoutRun(itemStart)),
   );
+  const startRefusal = showStartThisTask ? formatStartTaskRefusal(startAccess) : null;
 
   return (
     <article
@@ -1557,7 +1637,14 @@ function ProposalItemCard({
       {item.decided_by && (
         <p className="mt-2 text-xs text-muted">
           Decided by <Words>{item.decided_by}</Words>
-          {item.decided_at ? ` · ${timeAgo(item.decided_at) || item.decided_at}` : ""}
+          {item.decided_at && (
+            <>
+              {" · "}
+              <time dateTime={item.decided_at} title={formatLocalDateTime(item.decided_at)}>
+                {timeAgo(item.decided_at) || formatLocalDateTime(item.decided_at)}
+              </time>
+            </>
+          )}
         </p>
       )}
 
@@ -1573,7 +1660,7 @@ function ProposalItemCard({
               disabled={!canPlanStart || itemPreviewLoading}
               onClick={onApproveAndStart}
             >
-              {itemPreviewLoading ? "Loading preview…" : "Approve & start"}
+              {itemPreviewLoading ? "Loading preview…" : "Approve and start"}
             </button>
           )}
           <button type="button" className="btn" disabled={!canDecide} onClick={onEditOpen}>
@@ -1616,10 +1703,12 @@ function ProposalItemCard({
             {itemStart && (
               <span className="inline-flex flex-wrap items-center gap-1.5 text-xs">
                 <span className="text-muted">Approved start:</span>
-                <span className={planStartChip(itemStart.state)}>{itemStart.state}</span>
+                <span className={planStartChip(itemStart.state)}>
+                  {planStartStateLabel(itemStart.state)}
+                </span>
                 {itemStart.state_reason && itemStart.state_reason !== itemStart.state && (
                   <span className="text-muted">
-                    (<Words>{itemStart.state_reason}</Words>)
+                    (<Words>{planStartReasonLabel(itemStart.state_reason)}</Words>)
                   </span>
                 )}
                 {startRunId && (
@@ -1649,14 +1738,14 @@ function ProposalItemCard({
               </button>
             )}
           </div>
-          {showStartThisTask &&
-            !startAccess.allowed &&
-            startAccess.reason !== "loading" &&
-            startAccess.message && (
-              <p id={`start-denied-${item.index}`} className="m-0 text-xs text-warn">
-                {startAccess.message}
-              </p>
-            )}
+          {startRefusal && (
+            <RefusalNotice
+              id={`start-denied-${item.index}`}
+              message={startRefusal.message}
+              technicalDetails={startRefusal.technicalDetails}
+              compact
+            />
+          )}
         </div>
       )}
     </article>
@@ -1791,7 +1880,7 @@ function ItemEditForm({
             />
           </label>
           <label className="grid gap-1">
-            <span className="text-xs text-muted">Computer (node)</span>
+            <span className="text-xs text-muted">Computer</span>
             <input
               type="text"
               className="field"
@@ -1826,7 +1915,9 @@ function ItemEditForm({
             />
           </label>
           <label className="grid gap-1">
-            <span className="text-xs text-muted">Time limit (seconds, 1-21600)</span>
+            <span className="text-xs text-muted">
+              Time limit (minutes, 1-{MAX_PLANNED_RUN_TIMEOUT_MIN})
+            </span>
             <input
               type="text"
               inputMode="numeric"
@@ -1841,8 +1932,8 @@ function ItemEditForm({
 
       {previewClearedNote && (
         <p role="status" className="m-0 text-xs text-warn">
-          Preview cleared after editing — click Save edits &amp; preview start to preview the
-          updated changes.
+          Preview cleared after editing — click Preview start with edits to preview the updated
+          changes.
         </p>
       )}
 
@@ -1863,7 +1954,7 @@ function ItemEditForm({
             disabled={!canPlanStart || previewLoading}
             onClick={handlePreviewStartClick}
           >
-            {previewLoading ? "Loading preview…" : "Save edits & preview start"}
+            {previewLoading ? "Loading preview…" : "Preview start with edits"}
           </button>
         )}
         <button type="button" className="btn" disabled={busy} onClick={onCancel}>
