@@ -1011,3 +1011,71 @@ it("disables Approve and start with a clear profile hint when approval_resolve i
   expect(alert.textContent).toContain("approval_resolve");
   expect(alert.textContent).toContain("coordinator");
 });
+
+it("disables Confirm until Update preview is clicked when hours change, and shows prompt length with expand toggle", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
+  openApp(`/ui/app/plans/${PID}`);
+  fireEvent.click(await screen.findByRole("button", { name: "Approve and start (1)" }));
+  const previewRegion = await screen.findByRole("region", { name: "Approve and start preview" });
+  expect(await within(previewRegion).findByText("sha-8h-v1")).toBeTruthy();
+
+  // Prompt length and expand toggle are visible.
+  expect(within(previewRegion).getByText(/Full prompt \(\d+ characters, scroll or expand to read all\)/)).toBeTruthy();
+  const expandBtn = within(previewRegion).getByRole("button", { name: "Expand prompt" });
+  fireEvent.click(expandBtn);
+  expect(within(previewRegion).getByRole("button", { name: "Collapse prompt" })).toBeTruthy();
+
+  // Typing different hours disables Confirm and asks to update preview first.
+  const confirmBtn = within(previewRegion).getByRole("button", {
+    name: "Confirm approve and start",
+  }) as HTMLButtonElement;
+  expect(confirmBtn.disabled).toBe(false);
+  fireEvent.change(within(previewRegion).getByLabelText("Valid for (hours, 1-24)"), {
+    target: { value: "2" },
+  });
+  expect(confirmBtn.disabled).toBe(true);
+  expect(within(previewRegion).getByText(/Update preview first/i)).toBeTruthy();
+
+  // Updating preview refreshes to 2 h and re-enables Confirm.
+  fireEvent.click(within(previewRegion).getByRole("button", { name: "Update preview" }));
+  expect(await within(previewRegion).findByText("sha-2h-v1")).toBeTruthy();
+  const refreshedConfirm = within(previewRegion).getByRole("button", {
+    name: "Confirm approve and start",
+  }) as HTMLButtonElement;
+  expect(refreshedConfirm.disabled).toBe(false);
+});
+
+it("discards the open start preview when the item edit form is modified after Save edits & preview start", async () => {
+  sessionBody = { ...sessionBody, plan_start_approval_enabled: true };
+  openApp(`/ui/app/plans/${PID}`);
+  const item1 = await screen.findByRole("article", { name: /#1.*List large web\/src files/ });
+  fireEvent.click(within(item1).getByRole("button", { name: "Edit" }));
+  const editForm = screen.getByRole("form", { name: "Edit proposed task #1" });
+
+  fireEvent.change(within(editForm).getByLabelText("Task title"), {
+    target: { value: "First edited title" },
+  });
+  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & preview start" }));
+
+  const previewRegion = await screen.findByRole("region", { name: "Approve and start preview" });
+  expect(await within(previewRegion).findByText("First edited title")).toBeTruthy();
+
+  // Changing any field in the edit form discards the stale preview immediately.
+  fireEvent.change(within(editForm).getByLabelText("Task title"), {
+    target: { value: "Second edited title" },
+  });
+  expect(screen.queryByRole("region", { name: "Approve and start preview" })).toBeNull();
+  expect(within(editForm).getByText(/Preview cleared after editing/)).toBeTruthy();
+
+  // Re-previewing picks up the second edit and confirms it cleanly.
+  fireEvent.click(within(editForm).getByRole("button", { name: "Save edits & preview start" }));
+  const freshPreview = await screen.findByRole("region", { name: "Approve and start preview" });
+  expect(await within(freshPreview).findByText("Second edited title")).toBeTruthy();
+  fireEvent.click(within(freshPreview).getByRole("button", { name: "Confirm approve and start" }));
+  expect(await screen.findByText(/Approved and created task #500/)).toBeTruthy();
+  expect(decideCalls[0]).toEqual({
+    proposal_id: PID,
+    decisions: [{ index: 0, approve: true, edits: { title: "Second edited title" } }],
+    starts: { expected_preview_sha256: "sha-8h-v1", valid_hours: 8 },
+  });
+});

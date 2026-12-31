@@ -370,7 +370,13 @@ export function ProposalDetailPage({ id }: { id: string }) {
             decide.reset();
             setStartConflictError(null);
           }}
-          onEditCancel={() => setEditingIndex(null)}
+          onEditCancel={() => {
+            setEditingIndex(null);
+            handleCancelStartFlow();
+          }}
+          onEditDraftChanged={() => {
+            if (startFlow) handleCancelStartFlow();
+          }}
           onConfirmRejectAllChange={setConfirmRejectAll}
           onDecide={(decisions, label) => decide.mutate({ decisions, label })}
           onOpenStartPreview={(decisions, label, keepEditOpen) =>
@@ -449,6 +455,7 @@ function ProposalBody({
   stopReceipt,
   onEditOpen,
   onEditCancel,
+  onEditDraftChanged,
   onConfirmRejectAllChange,
   onDecide,
   onOpenStartPreview,
@@ -479,6 +486,7 @@ function ProposalBody({
   stopReceipt: WorkProposalStartsStopResponse | null;
   onEditOpen: (index: number) => void;
   onEditCancel: () => void;
+  onEditDraftChanged: () => void;
   onConfirmRejectAllChange: (v: boolean) => void;
   onDecide: (decisions: ProposalDecisionInput[], label: string) => void;
   onOpenStartPreview: (
@@ -724,8 +732,10 @@ function ProposalBody({
                 busy={busy}
                 startAccess={startAccess}
                 isEditing={editingIndex === item.index}
+                editPreviewOpen={editingIndex === item.index && startFlow !== null}
                 onEditOpen={() => onEditOpen(item.index)}
                 onEditCancel={onEditCancel}
+                onEditDraftChanged={onEditDraftChanged}
                 onApprove={() =>
                   onDecide([{ index: item.index, approve: true }], `Approve item #${item.index + 1}`)
                 }
@@ -778,7 +788,13 @@ function PlanStartPreviewPanel({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  const [expandedPrompts, setExpandedPrompts] = useState<Record<number, boolean>>({});
   const preview = flow.preview;
+  const hoursDirty = preview !== null && flow.validHoursText.trim() !== String(preview.valid_hours);
+
+  function togglePrompt(idx: number) {
+    setExpandedPrompts((cur) => ({ ...cur, [idx]: !cur[idx] }));
+  }
 
   return (
     <section
@@ -833,6 +849,12 @@ function PlanStartPreviewPanel({
         </p>
       )}
 
+      {hoursDirty && (
+        <p role="status" className="m-0 text-xs text-warn">
+          Hours changed — Update preview first before confirming.
+        </p>
+      )}
+
       {flow.changedNotice && (
         <p role="alert" className="m-0 rounded-md border border-warn bg-bg px-3 py-2 text-sm text-warn">
           {flow.changedNotice}
@@ -877,63 +899,88 @@ function PlanStartPreviewPanel({
           </dl>
 
           <ol className="grid gap-3 list-none p-0 m-0">
-            {preview.starts.map((s) => (
-              <li
-                key={s.index}
-                className="grid gap-2 rounded-md border border-line bg-bg p-3 text-sm"
-              >
-                <div className="font-semibold">
-                  <span className="mr-2 font-mono text-xs text-muted">#{s.index + 1}</span>
-                  <Words>{s.title}</Words>
-                </div>
-                <dl className="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            {preview.starts.map((s) => {
+              const charCount = Array.from(s.prompt).length;
+              const expanded = Boolean(expandedPrompts[s.index]);
+              return (
+                <li
+                  key={s.index}
+                  className="grid gap-2 rounded-md border border-line bg-bg p-3 text-sm"
+                >
+                  <div className="font-semibold">
+                    <span className="mr-2 font-mono text-xs text-muted">#{s.index + 1}</span>
+                    <Words>{s.title}</Words>
+                  </div>
+                  <dl className="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                    <div>
+                      <dt className="inline text-muted">Agent: </dt>
+                      <dd className="inline font-medium">
+                        <Words>{s.agent}</Words>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-muted">Computer: </dt>
+                      <dd className="inline font-medium">
+                        <Words>{s.node}</Words>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-muted">Backend: </dt>
+                      <dd className="inline font-mono">{s.backend}</dd>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <dt className="inline text-muted">Folder: </dt>
+                      <dd className="inline font-mono break-all">
+                        <Words>{s.cwd}</Words>
+                      </dd>
+                      {s.cwd_realpath && s.cwd_realpath !== s.cwd && (
+                        <span className="ml-1 text-muted">
+                          (resolved:{" "}
+                          <span className="font-mono">
+                            <Words>{s.cwd_realpath}</Words>
+                          </span>
+                          )
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <dt className="inline text-muted">Time limit: </dt>
+                      <dd className="inline">{formatTimeoutLimit(s.timeout_s)}</dd>
+                    </div>
+                  </dl>
                   <div>
-                    <dt className="inline text-muted">Agent: </dt>
-                    <dd className="inline font-medium">
-                      <Words>{s.agent}</Words>
-                    </dd>
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                      <p className="m-0 text-xs font-medium text-muted">
+                        Full prompt ({charCount} characters
+                        {expanded ? ", showing all" : ", scroll or expand to read all"})
+                      </p>
+                      <button
+                        type="button"
+                        className="btn text-xs"
+                        aria-expanded={expanded}
+                        onClick={() => togglePrompt(s.index)}
+                      >
+                        {expanded ? "Collapse prompt" : "Expand prompt"}
+                      </button>
+                    </div>
+                    <pre
+                      className={`m-0 overflow-auto rounded border border-line bg-surface p-2 font-mono text-xs whitespace-pre-wrap break-words ${
+                        expanded ? "" : "max-h-64"
+                      }`}
+                    >
+                      {s.prompt}
+                    </pre>
                   </div>
-                  <div>
-                    <dt className="inline text-muted">Computer: </dt>
-                    <dd className="inline font-medium">
-                      <Words>{s.node}</Words>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="inline text-muted">Backend: </dt>
-                    <dd className="inline font-mono">{s.backend}</dd>
-                  </div>
-                  <div className="sm:col-span-2">
-                    <dt className="inline text-muted">Folder: </dt>
-                    <dd className="inline font-mono break-all">
-                      <Words>{s.cwd}</Words>
-                    </dd>
-                    {s.cwd_realpath && s.cwd_realpath !== s.cwd && (
-                      <span className="ml-1 text-muted">
-                        (resolved: <span className="font-mono"><Words>{s.cwd_realpath}</Words></span>)
-                      </span>
-                    )}
-                  </div>
-                  <div>
-                    <dt className="inline text-muted">Time limit: </dt>
-                    <dd className="inline">{formatTimeoutLimit(s.timeout_s)}</dd>
-                  </div>
-                </dl>
-                <div>
-                  <p className="m-0 mb-1 text-xs font-medium text-muted">Full prompt</p>
-                  <pre className="m-0 max-h-64 overflow-auto rounded border border-line bg-surface p-2 font-mono text-xs whitespace-pre-wrap break-words">
-                    {s.prompt}
-                  </pre>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ol>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!canConfirm || flow.loading || flow.confirming}
+              disabled={!canConfirm || flow.loading || flow.confirming || hoursDirty}
               onClick={onConfirm}
             >
               {flow.confirming ? "Approving…" : "Confirm approve and start"}
@@ -994,7 +1041,8 @@ function PlanStartsSection({
           </h2>
           <p className="mt-0.5 text-xs text-muted">
             One-shot starts approved with this plan. Stopping revokes unspent starts and cancels
-            queued runs; work a node has already started is stopped via dispatch cancel.
+            queued runs; work a node has already started is stopped via dispatch cancel, and a
+            finished run is not affected.
           </p>
         </div>
         {hasStoppable && !confirmingStop && (
@@ -1052,7 +1100,7 @@ function PlanStartsSection({
           <p className="m-0">
             <strong>Stop starts complete:</strong>{" "}
             {stopReceipt.stopped_tasks.length === 0 && stopReceipt.cancelled.length === 0
-              ? "No unspent starts or queued runs remained to stop."
+              ? "No unspent starts or queued runs remained to stop (a finished run is not affected)."
               : `${stopReceipt.stopped_tasks.length} unspent ${
                   stopReceipt.stopped_tasks.length === 1 ? "start" : "starts"
                 } revoked, ${stopReceipt.cancelled.length} queued ${
@@ -1154,8 +1202,10 @@ function ProposalItemCard({
   busy,
   startAccess,
   isEditing,
+  editPreviewOpen,
   onEditOpen,
   onEditCancel,
+  onEditDraftChanged,
   onApprove,
   onApproveAndStart,
   onApproveWithEdits,
@@ -1169,8 +1219,10 @@ function ProposalItemCard({
   busy: boolean;
   startAccess: ReturnType<typeof getStartAccess>;
   isEditing: boolean;
+  editPreviewOpen: boolean;
   onEditOpen: () => void;
   onEditCancel: () => void;
+  onEditDraftChanged: () => void;
   onApprove: () => void;
   onApproveAndStart: () => void;
   onApproveWithEdits: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
@@ -1294,6 +1346,8 @@ function ProposalItemCard({
           canDecide={canDecide}
           showPlanStart={planStartAccess.visible}
           canPlanStart={canPlanStart}
+          previewOpen={editPreviewOpen}
+          onDraftChanged={onEditDraftChanged}
           onCancel={onEditCancel}
           onSubmit={onApproveWithEdits}
           onPreviewStart={onPreviewEditsAndStart}
@@ -1343,6 +1397,8 @@ function ItemEditForm({
   canDecide,
   showPlanStart,
   canPlanStart,
+  previewOpen,
+  onDraftChanged,
   onCancel,
   onSubmit,
   onPreviewStart,
@@ -1352,12 +1408,23 @@ function ItemEditForm({
   canDecide: boolean;
   showPlanStart: boolean;
   canPlanStart: boolean;
+  previewOpen: boolean;
+  onDraftChanged: () => void;
   onCancel: () => void;
   onSubmit: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
   onPreviewStart: (edits: NonNullable<ProposalDecisionInput["edits"]>) => void;
 }) {
   const [draft, setDraft] = useState<ProposalItemEditDraft>(() => draftFromProposalItem(item));
   const [error, setError] = useState<string | null>(null);
+  const [previewClearedNote, setPreviewClearedNote] = useState(false);
+
+  function updateDraft(patch: Partial<ProposalItemEditDraft>) {
+    setDraft((d) => ({ ...d, ...patch }));
+    if (previewOpen) {
+      onDraftChanged();
+      setPreviewClearedNote(true);
+    }
+  }
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -1367,6 +1434,7 @@ function ItemEditForm({
       return;
     }
     setError(null);
+    setPreviewClearedNote(false);
     onSubmit(res.edits);
   }
 
@@ -1377,6 +1445,7 @@ function ItemEditForm({
       return;
     }
     setError(null);
+    setPreviewClearedNote(false);
     onPreviewStart(res.edits);
   }
 
@@ -1394,7 +1463,7 @@ function ItemEditForm({
             className="field"
             value={draft.title}
             disabled={busy}
-            onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))}
+            onChange={(e) => updateDraft({ title: e.target.value })}
           />
         </label>
         <label className="grid gap-1">
@@ -1403,7 +1472,7 @@ function ItemEditForm({
             className="field"
             value={draft.priority}
             disabled={busy}
-            onChange={(e) => setDraft((d) => ({ ...d, priority: e.target.value }))}
+            onChange={(e) => updateDraft({ priority: e.target.value })}
           >
             {PRIORITIES.map((p) => (
               <option key={p} value={p}>
@@ -1421,7 +1490,7 @@ function ItemEditForm({
           className="field"
           value={draft.notes}
           disabled={busy}
-          onChange={(e) => setDraft((d) => ({ ...d, notes: e.target.value }))}
+          onChange={(e) => updateDraft({ notes: e.target.value })}
         />
       </label>
 
@@ -1430,7 +1499,7 @@ function ItemEditForm({
           type="checkbox"
           checked={draft.hasPlannedRun}
           disabled={busy}
-          onChange={(e) => setDraft((d) => ({ ...d, hasPlannedRun: e.target.checked }))}
+          onChange={(e) => updateDraft({ hasPlannedRun: e.target.checked })}
         />
         <span>Include planned run (agent, computer, backend, folder, time limit)</span>
       </label>
@@ -1444,7 +1513,7 @@ function ItemEditForm({
               className="field"
               value={draft.agent}
               disabled={busy}
-              onChange={(e) => setDraft((d) => ({ ...d, agent: e.target.value }))}
+              onChange={(e) => updateDraft({ agent: e.target.value })}
             />
           </label>
           <label className="grid gap-1">
@@ -1454,7 +1523,7 @@ function ItemEditForm({
               className="field"
               value={draft.node}
               disabled={busy}
-              onChange={(e) => setDraft((d) => ({ ...d, node: e.target.value }))}
+              onChange={(e) => updateDraft({ node: e.target.value })}
             />
           </label>
           <label className="grid gap-1">
@@ -1463,7 +1532,7 @@ function ItemEditForm({
               className="field"
               value={draft.backend}
               disabled={busy}
-              onChange={(e) => setDraft((d) => ({ ...d, backend: e.target.value }))}
+              onChange={(e) => updateDraft({ backend: e.target.value })}
             >
               {PROPOSAL_BACKENDS.map((b) => (
                 <option key={b} value={b}>
@@ -1479,7 +1548,7 @@ function ItemEditForm({
               className="field font-mono text-xs"
               value={draft.cwd}
               disabled={busy}
-              onChange={(e) => setDraft((d) => ({ ...d, cwd: e.target.value }))}
+              onChange={(e) => updateDraft({ cwd: e.target.value })}
             />
           </label>
           <label className="grid gap-1">
@@ -1490,10 +1559,17 @@ function ItemEditForm({
               className="field"
               value={draft.timeoutText}
               disabled={busy}
-              onChange={(e) => setDraft((d) => ({ ...d, timeoutText: e.target.value }))}
+              onChange={(e) => updateDraft({ timeoutText: e.target.value })}
             />
           </label>
         </div>
+      )}
+
+      {previewClearedNote && (
+        <p role="status" className="m-0 text-xs text-warn">
+          Preview cleared after editing — click Save edits &amp; preview start to preview the
+          updated changes.
+        </p>
       )}
 
       {error && (
