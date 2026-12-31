@@ -697,6 +697,12 @@ In `crates/ua-tools/src/families/tokens.rs`:
 value. On the hub host, `ua token revoke <label>` revokes every active token of
 an identity and `ua token revoke-id <token-id>` revokes only one.
 
+`ua token issue <label> --ttl-days <n>` issues a token that stops working after
+`n` days, by the same rule as `ttl_days` of `agent_token_issue`. The token is
+the only thing on stdout, and stderr gets one line,
+`token_id=<id> expires_at=<time>`, so a script can keep the id for
+`ua token revoke-id`. Without the option the token does not expire.
+
 ## Ledger events
 
 `agent.oauth.client_registered`, `agent.oauth.clients_pruned`, `agent.oauth.consent`,

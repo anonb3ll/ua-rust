@@ -979,7 +979,9 @@ predating bootstrap) is left live and reported explicitly in CLI output and the
 grant is never revoked. Without `--oauth-grants`, approved OAuth
 grants stay live until revoked. Agent tokens already issued before revocation
 stay live until `ua token revoke <label>`, or `ua token revoke-id <token-id>`
-for one of them. Without
+for one of them, or until their expiry if they were issued with `--ttl-days`
+(`ua token issue <label> --ttl-days <n>` prints the id and expiry on stderr).
+Without
 `--passkeys` a person who is no longer a hub owner can still sign in with a
 passkey, as a member. Keep the
 printed user id: it is how you restore the person later.
