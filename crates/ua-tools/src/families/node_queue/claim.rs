@@ -316,7 +316,7 @@ fn claim_once(
         match governance::plan_starts::claim_drift(tx, hub.cfg(), org, run_id) {
             Ok(None) => {}
             Ok(Some((start, why))) => {
-                ua_store::plan_starts::stop_spent(tx, &start, &why, &now())?;
+                ua_store::plan_starts::stop_spent(tx, &start, &why, "node-queue-claim", &now())?;
                 let reason = format!("the plan's approved start no longer holds: {why}");
                 cancel_item(tx, org, &item.id, "node-queue-claim", &reason)?;
             }

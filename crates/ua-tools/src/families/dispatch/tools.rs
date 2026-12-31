@@ -549,6 +549,10 @@ fn derive_run_id(tx: &rusqlite::Connection, org: &str, task_id: i64, agent: &str
 /// generated dispatch prompt before truncation.
 pub(crate) const NODE_PROMPT_MAX_NOTES_CHARS: usize = 8000;
 
+/// Characters a run on a node is asked to keep its final answer within: the
+/// node keeps the first 8000 and drops the rest without saying so.
+const NODE_ANSWER_MAX_CHARS: usize = 7000;
+
 /// The default prompt for a run routed to a node: the node's receipt
 /// reports the outcome, so the session is not asked to report it.
 fn node_prompt(task_id: i64, task: &Map<String, Value>, notes: &str, run_id: &str, node: &str) -> String {
@@ -561,7 +565,8 @@ pub(crate) fn node_prompt_text(task_id: &str, title: &str, notes: &str, run_id: 
     let notes: String = notes.chars().take(NODE_PROMPT_MAX_NOTES_CHARS).collect();
     format!(
         "Task #{task_id}: {title}\n\n{notes}\n\nYou are dispatch run {run_id} on node {node}. The hub records the \
-         outcome from this session's end; do the work and leave a clear final summary."
+         outcome from this session's end; do the work and leave a clear final summary of at most \
+         {NODE_ANSWER_MAX_CHARS} characters. A longer one is cut off."
     )
 }
 

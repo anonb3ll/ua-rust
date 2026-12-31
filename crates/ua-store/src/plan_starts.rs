@@ -516,14 +516,20 @@ pub fn item_of_run(c: &Connection, org: &str, run_id: &str) -> UaResult<Option<(
     .optional()?)
 }
 
-/// Mark a spent start stopped, so its queued item can no longer be claimed.
-pub fn stop_spent(tx: &mut WriteTx<'_>, s: &PlanStart, reason: &str, now: &str) -> UaResult<bool> {
+/// Mark a spent start stopped, so its queued item can no longer be claimed,
+/// ledgered as `agent.work_proposal.start_ended`. Returns `false`, and
+/// records nothing, when the row was not spent.
+pub fn stop_spent(tx: &mut WriteTx<'_>, s: &PlanStart, reason: &str, by: &str, now: &str) -> UaResult<bool> {
     let n = tx.execute(
         "UPDATE plan_starts SET state = 'stopped', state_reason = ?3, updated_at = ?4 \
          WHERE org_id = ?1 AND id = ?2 AND state = 'spent'",
         params![s.org_id, s.id, reason, now],
     )?;
-    Ok(n == 1)
+    if n != 1 {
+        return Ok(false);
+    }
+    append_event(tx, &s.org_id, "start_ended", event(s, "stopped", Some(reason)), by)?;
+    Ok(true)
 }
 
 /// Append `agent.work_proposal.<kind>` to the ledger of the starts' organization.

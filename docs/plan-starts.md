@@ -68,9 +68,9 @@ to any other `dispatch_task`.
 
 ## What ends a start
 
-The hub checks these when the lead starts the task, again when the node claims
-the queued run, and in its regular sweep. Any of them ends the start for good
-(`plan_start_ended`), even when the change is undone, and expires its approval:
+The hub checks these when the lead starts the task, in its regular sweep until
+then, and again when the node claims the queued run. A check that finds one of
+them ends the start for good and expires its unused approval:
 
 - its time is up, the owner stopped it, or its approval was revoked;
 - the switch was turned off;
@@ -78,13 +78,30 @@ the queued run, and in its regular sweep. Any of them ends the start for good
 - the owner is no longer a hub owner; the lead or the worker was renamed,
   retired, terminated or enrolled again;
 - the task's title, contract, folder or next owner changed; it was closed,
-  cancelled, parked, sent to review, or started by anyone else;
+  cancelled, blocked, parked, sent to review, or started by anyone else.
+  Another agent that claims the task becomes its next owner, so that ends the
+  start too; a claim by the worker does not;
 - the node was retired, forgotten or moved to another agent, or its code,
   backends, harnesses or folders changed. Registering again with the same
   facts is not a change.
 
-A run that was queued but not yet claimed is cancelled in the same way. Work a
-node has already begun is not stopped by any of this.
+Some changes are noted the moment they happen, so the start ends even when they
+are undone before the next check: the task left `open` and `doing` or was
+parked, and the node was retired, forgotten, moved to another agent or
+registered with different code, backends or harnesses. Any other change that is
+undone before a check sees it leaves the start as it was.
+
+A lead that calls `dispatch_task` for a start that has ended, or ends in that
+call, is refused with `plan_start_ended` and the reason. A lead that is itself
+an operator gets that answer once, when its call ends the start; after that its
+call is an ordinary `dispatch_task` that asks for its own approval. A wrong
+argument is reported first, as `plan_start_binding_changed`.
+
+A run that was queued but not yet claimed is checked when its node asks for
+work, not by the sweep: until then it stays queued, also when its start no
+longer holds. The claim then cancels it, names the reason on the item, and
+records the end of the start. Work a node has already begun is not stopped by
+any of this.
 
 `work_proposal_starts_stop` (`proposal_id`, `reason`; the people who may
 decide the plan) revokes every unspent start and cancels queued runs. It names
@@ -99,4 +116,5 @@ binds never changes, rows are never deleted, and a state only moves forward:
 The ledger carries `agent.approval.requested` (with `via: "plan_start"`) and
 `agent.approval.resolved` for the approval, and
 `agent.work_proposal.start_approved`, `start_spent`, `start_ended` and
-`starts_stopped` for the start: ids, digests and states, no text.
+`starts_stopped` for the start: ids, digests and states, no text. `start_ended`
+is written once for every start that ends, used or not, with the reason.
