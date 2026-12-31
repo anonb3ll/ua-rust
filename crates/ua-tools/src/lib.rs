@@ -611,6 +611,11 @@ pub fn schema_parts() -> Vec<Part> {
     // nullable columns; items without a planned run keep their contract digest
     // byte for byte.
     parts.push(families::governance::PROPOSAL_PLANNED_RUN_PART.into());
+    // One approved start per item of an approved plan
+    // (`governance.v7.plan_starts`, `docs/plan-starts.md`, task #3491). A new
+    // table and one nullable column; nothing existing is rewritten.
+    parts.push(ua_store::plan_starts::SCHEMA.into());
+    parts.push(ua_store::plan_starts::TENANT_PART.into());
     parts
 }
 

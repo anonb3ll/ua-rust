@@ -131,7 +131,7 @@ them: only the existing authentication, policy and rate rules bound them, and a
 reserve for control traffic is later work.
 
 - `approval_pending`, `approval_resolve`, `approval_pass_revoke`,
-  `policy_authorization_revoke`
+  `policy_authorization_revoke`, `agent_token_revoke`
 - `delegate_cancel`, `dispatch_cancel`, `dispatch_retry_cancellation`,
   `dispatch_confirm_cancellation`
 - `autonomous_cycle_kill`, `routine_pause` (to pause, not to resume),
@@ -147,7 +147,8 @@ reserve for control traffic is later work.
 - `config_revision_manage`: `capture`
 - `coordination_manage`: `session_credential_revoke`,
   `handoff_receipt_revoke`, `node_item_cancel`, `agent_pause`,
-  `agent_terminate`, `agent_retire`, and `task_hold` to pause or cancel
+  `agent_terminate`, `agent_retire`, `work_proposal_starts_stop`, and
+  `task_hold` to pause or cancel
 
 ## Problem and success criterion
 

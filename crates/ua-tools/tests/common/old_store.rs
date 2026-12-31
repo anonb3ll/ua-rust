@@ -145,5 +145,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::code::V7_SCHEMA.name);
     names.push(ua_store::task_review::TASK_REVIEW_PART.name);
     names.push(ua_tools::families::governance::PROPOSAL_PLANNED_RUN_PART.name);
+    names.push(ua_store::plan_starts::SCHEMA.name);
+    names.push(ua_store::plan_starts::TENANT_PART.name);
     names
 }

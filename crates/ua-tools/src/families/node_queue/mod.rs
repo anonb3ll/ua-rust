@@ -437,6 +437,8 @@ pub(crate) struct NodeRow {
     /// The owner's id (`nodes.agent_id`, slice I5b's dual-write), `NULL` on a
     /// legacy row. Ownership is checked by it when set (slice I7c).
     pub agent_id: Option<String>,
+    /// The node's own id (`nodes.node_id`), `NULL` on a legacy row.
+    pub node_id: Option<String>,
     pub facts: Map<String, Value>,
     pub last_heartbeat: Option<String>,
     pub heartbeat_floor: Option<String>,
@@ -478,7 +480,7 @@ impl NodeRow {
 /// answers exactly like a missing one.
 pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Option<NodeRow>> {
     Ok(c.query_row(
-        "SELECT node, agent, facts_json, last_heartbeat, heartbeat_floor, retired_at, org_id, agent_id FROM nodes \
+        "SELECT node, agent, facts_json, last_heartbeat, heartbeat_floor, retired_at, org_id, agent_id, node_id FROM nodes \
          WHERE node = ?1 AND org_id = ?2",
         params![node, org],
         |r| {
@@ -488,6 +490,7 @@ pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Optio
                 node: r.get(0)?,
                 agent: r.get(1)?,
                 agent_id: r.get(7)?,
+                node_id: r.get(8)?,
                 facts: serde_json::from_str::<Value>(&facts)
                     .ok()
                     .and_then(|v| v.as_object().cloned())
@@ -1711,7 +1714,11 @@ pub(crate) async fn node_item_restart(ctx: ToolCtx, a: ItemArgs) -> UaResult<Val
 /// organization.
 pub fn sweep(hub: &Hub, node: Option<(&str, &str)>) -> UaResult<Value> {
     let owned = node.map(|(org, name)| (org.to_string(), name.to_string()));
+    let cfg = hub.cfg().clone();
     let out = hub.db().write(move |tx| {
+        if owned.is_none() {
+            super::governance::plan_starts::sweep(tx, &cfg)?;
+        }
         sweep_tx(tx, owned.as_ref().map(|(org, name)| (org.as_str(), name.as_str())), "node-queue-sweep")
     })?;
     let scope = node.map_or(command::NoticeScope::All, |(org, name)| command::NoticeScope::Node(org, name));
